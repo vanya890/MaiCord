@@ -79,16 +79,19 @@ inline IMMDevice* endpoint(Runtime& r, Engine& e) noexcept {
     return device;
 }
 HRESULT initialize(Engine& e, bool processing, bool raw, u8 channels) noexcept {
-    // IAudioClient2 (Windows 8, below the floor) adds SetClientProperties; held for this call only.
+    // IAudioClient2 adds SetClientProperties. Some endpoint implementations may not expose it.
     IAudioClient2* client2 = nullptr;
-    e.client->QueryInterface(__uuidof(IAudioClient2), reinterpret_cast<void**>(&client2));
-    AudioClientProperties properties{};
-    properties.cbSize = sizeof(properties);
-    properties.eCategory = processing ? AudioCategory_Communications : AudioCategory_Other;
-    properties.Options = raw ? AUDCLNT_STREAMOPTIONS_RAW : AUDCLNT_STREAMOPTIONS_NONE;
-    const HRESULT h = client2->SetClientProperties(&properties);
-    client2->Release();
-    if (FAILED(h) && raw)
+    HRESULT h = e.client->QueryInterface(__uuidof(IAudioClient2), reinterpret_cast<void**>(&client2));
+    if (SUCCEEDED(h)) {
+        AudioClientProperties properties{};
+        properties.cbSize = sizeof(properties);
+        properties.eCategory = processing ? AudioCategory_Communications : AudioCategory_Other;
+        properties.Options = raw ? AUDCLNT_STREAMOPTIONS_RAW : AUDCLNT_STREAMOPTIONS_NONE;
+        h = client2->SetClientProperties(&properties);
+        client2->Release();
+        if (FAILED(h) && raw)
+            return h;
+    } else if (raw)
         return h;
     const u16 block_align = static_cast<u16>(sizeof(i16) * channels);
     const WAVEFORMATEX format{WAVE_FORMAT_PCM, channels, kRate, kRate * block_align, block_align, 16, 0};
@@ -108,6 +111,14 @@ HRESULT open_stream(Runtime& r, Engine& e) noexcept {
     // Raw bypasses the endpoint's processing; drivers without raw support
     // reject it, so retry with default processing on a fresh client.
     const bool raw = !r.processing;
+    if (SUCCEEDED(h) && r.channels == 2) {
+        WAVEFORMATEX* mix = nullptr;
+        h = e.client->GetMixFormat(&mix);
+        if (SUCCEEDED(h) && (!mix || mix->nChannels < 2))
+            h = E_INVALIDARG;
+        if (mix)
+            CoTaskMemFree(mix);
+    }
     if (SUCCEEDED(h)) {
         h = initialize(e, r.processing, raw, r.channels);
         if (FAILED(h) && raw && SUCCEEDED(activate(e, device)))
