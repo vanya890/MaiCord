@@ -1,4 +1,5 @@
 name: CI
+run-name: MaiCord build (${{ github.event_name }})
 
 # Documentation, issue forms, repository metadata and the workflows this one never runs don't affect the build.
 on:
