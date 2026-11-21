@@ -115,8 +115,9 @@ HRESULT open_stream(Runtime& r, Engine& e) noexcept {
     if (SUCCEEDED(h) && r.channels == 2) {
         WAVEFORMATEX* mix = nullptr;
         h = e.client->GetMixFormat(&mix);
-        if (SUCCEEDED(h) && (!mix || mix->nChannels < 2)) {
-            h = E_INVALIDARG;
+        if (FAILED(h) || !mix || mix->nChannels < 2) {
+            if (SUCCEEDED(h))
+                h = E_INVALIDARG;
             stereo_layout_rejected = true;
         }
         if (mix)
