@@ -111,17 +111,20 @@ HRESULT open_stream(Runtime& r, Engine& e) noexcept {
     // Raw bypasses the endpoint's processing; drivers without raw support
     // reject it, so retry with default processing on a fresh client.
     const bool raw = !r.processing;
+    bool stereo_layout_rejected = false;
     if (SUCCEEDED(h) && r.channels == 2) {
         WAVEFORMATEX* mix = nullptr;
         h = e.client->GetMixFormat(&mix);
-        if (SUCCEEDED(h) && (!mix || mix->nChannels < 2))
+        if (SUCCEEDED(h) && (!mix || mix->nChannels < 2)) {
             h = E_INVALIDARG;
+            stereo_layout_rejected = true;
+        }
         if (mix)
             CoTaskMemFree(mix);
     }
     if (SUCCEEDED(h)) {
         h = initialize(e, r.processing, raw, r.channels);
-        if (FAILED(h) && raw && SUCCEEDED(activate(e, device)))
+        if (FAILED(h) && raw && !stereo_layout_rejected && SUCCEEDED(activate(e, device)))
             h = initialize(e, false, false, r.channels);
     }
     com_release(device);
