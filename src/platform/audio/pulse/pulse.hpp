@@ -24,6 +24,8 @@ inline constexpr u32 kErrorPulse = kErrorNative | 0x1000u;
 inline constexpr u32 kErrorLibraryMissing = kErrorPulse | 0xFF0u;
 // A wait for the server passed its limit.
 inline constexpr u32 kErrorServerTimeout = kErrorPulse | 0xFF1u;
+// The selected source does not expose two channels for stereo capture.
+inline constexpr u32 kErrorStereoSourceMono = kErrorPulse | 0xFF3u;
 // The caller's stop event fired during a wait.
 inline constexpr u32 kErrorStopped = kErrorPulse | 0xFF2u;
 // The errors of a server that did not answer in time or refused the connection. WSLg's server stalls this way while
