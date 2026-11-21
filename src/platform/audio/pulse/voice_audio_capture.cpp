@@ -67,6 +67,31 @@ bool drain(Runtime& r, Engine& e) noexcept {
     }
 }
 
+struct SourceLayout {
+    const char* requested;
+    const char* default_name;
+    u8 requested_channels;
+    u8 default_channels;
+};
+
+void collect_source_layout(void* context, const pulse::DeviceInfo& device) noexcept {
+    auto& layout = *static_cast<SourceLayout*>(context);
+    if (device.monitor)
+        return;
+    auto equal = [](const char* a, const char* b) noexcept {
+        if (!a || !b)
+            return false;
+        u32 i = 0;
+        while (a[i] && a[i] == b[i])
+            ++i;
+        return a[i] == b[i];
+    };
+    if (equal(device.name, layout.requested))
+        layout.requested_channels = device.channels;
+    if (equal(device.name, layout.default_name))
+        layout.default_channels = device.channels;
+}
+
 bool open_stream(Runtime& r, Engine& e, u32* error) noexcept {
     if (e.session.loop && !pulse::session_ready(e.session))
         pulse::session_close(&e.session);
@@ -74,9 +99,28 @@ bool open_stream(Runtime& r, Engine& e, u32* error) noexcept {
         !pulse::session_open(&e.session, r.wake, "MaiCord", AudioFlow::capture, true, r.stop, kServerTimeoutMs, error))
         return false;
     // A missing chosen device falls back to the server's default source.
-    const char* device = r.device[0] && pulse::device_exists(&e.session, AudioFlow::capture, r.device, r.stop)
-                             ? r.device
-                             : nullptr;
+    const char* device = nullptr;
+    if (r.channels == 2) {
+        char default_name[kDeviceNameBytes]{};
+        SourceLayout layout{r.device, default_name, 0, 0};
+        if (!pulse::device_list(&e.session, AudioFlow::capture, r.stop, kServerTimeoutMs, collect_source_layout,
+                               &layout, default_name, sizeof(default_name))) {
+            if (error)
+                *error = pulse::kErrorServerTimeout;
+            return false;
+        }
+        const bool requested_found = r.device[0] && layout.requested_channels;
+        const u8 source_channels = requested_found ? layout.requested_channels : layout.default_channels;
+        if (source_channels < 2) {
+            if (error)
+                *error = pulse::kErrorStereoSourceMono;
+            return false;
+        }
+        device = requested_found ? r.device : (default_name[0] ? default_name : nullptr);
+    } else
+        device = r.device[0] && pulse::device_exists(&e.session, AudioFlow::capture, r.device, r.stop)
+                     ? r.device
+                     : nullptr;
     // Communications processing (echo cancellation, noise suppression) is not ours on Linux: it is the server's
     // module-echo-cancel or a PipeWire filter chain, which the user selects as the source.
     const pulse::TrackConfig config{
