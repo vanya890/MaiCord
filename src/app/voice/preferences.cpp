@@ -11,13 +11,13 @@ namespace maicord {
 namespace {
 constexpr u8 kMagic[8]{'M', 'A', 'I', 'V', 'O', 'I', 'C', 'E'};
 constexpr u32 kHeaderBytes = 40, kChecksumOffset = 32, kUserBytes = 11;
-// v4 ends with the connection sounds switch (0 or 1) and their volume, after the user table.
+// v4 and later end with the connection sounds switch (0 or 1) and their volume, after the user table.
 constexpr u32 kSoundBytes = 2;
 constexpr u8 kAutomatic = 1, kProcessing = 2, kSelfMute = 4, kSelfDeaf = 8, kSoundboardMuted = 16, kStreamMuted = 32,
              kStreamHidePreview = 64, kStreamUnlocked = 128;
 constexpr u8 kKnownFlags = 255, kVersion2Flags = 31;
-// Byte 27 (v3): the stream preset in bits 0-1, the resolution's index in kStreamResolutions in bits 2-4 and the frame
-// rate's index in kStreamFrameRates in bits 5-6.
+// Byte 27 (v3): the stream preset in bits 0-1, resolution in bits 2-4 and frame rate in bits 5-6;
+// bit 7 (v5) enables the stereo microphone.
 template <class T, usize N> u32 index_of(const T (&values)[N], T value) noexcept {
     for (u32 i = 0; i < N; ++i)
         if (values[i] == value)
@@ -125,7 +125,7 @@ u32 voice_preferences_encode(const VoicePreferences& p, Slice<u8> output) noexce
                             (p.stream_unlocked ? kStreamUnlocked : 0));
     r[26] = p.soundboard_volume;
     r[27] = static_cast<u8>(p.stream_preset | (index_of(kStreamResolutions, p.stream_resolution) << 2) |
-                            (index_of(kStreamFrameRates, p.stream_fps) << 5));
+                            (index_of(kStreamFrameRates, p.stream_fps) << 5) | (a.stereo ? 0x80 : 0));
     byte_store_le16(r + 28, static_cast<u16>(input));
     byte_store_le16(r + 30, static_cast<u16>(speaker));
     u32 at = kHeaderBytes;
@@ -154,7 +154,7 @@ bool voice_preferences_decode(ConstSlice<u8> record, VoicePreferences* preferenc
     if (version < 2 || version > kVoicePreferencesVersion || byte_load_le32(r + 12) != record.count ||
         byte_load_le64(r + kChecksumOffset) != checksum(record) ||
         (r[25] & ~(version == 2 ? kVersion2Flags : kKnownFlags)) || (version == 2 && r[27]) || r[26] > 100 ||
-        (r[27] & 0x80))
+        (version < 5 && (r[27] & 0x80)))
         return false;
     const u32 input = byte_load_le16(r + 28), speaker = byte_load_le16(r + 30);
     if (input >= kVoiceDeviceIdCharacters || speaker >= kVoiceDeviceIdCharacters ||
@@ -170,6 +170,7 @@ bool voice_preferences_decode(ConstSlice<u8> record, VoicePreferences* preferenc
     a.push_to_talk_key = r[24];
     a.auto_sensitivity = (r[25] & kAutomatic) != 0;
     a.voice_processing = (r[25] & kProcessing) != 0;
+    a.stereo = version >= 5 && (r[27] & 0x80) != 0;
     decoded.self_mute = (r[25] & kSelfMute) != 0;
     decoded.self_deaf = (r[25] & kSelfDeaf) != 0;
     decoded.soundboard_muted = (r[25] & kSoundboardMuted) != 0;
@@ -192,7 +193,7 @@ bool voice_preferences_decode(ConstSlice<u8> record, VoicePreferences* preferenc
         a.output_device[i] = static_cast<wchar_t>(byte_load_le16(r + at));
     decoded.user_count = byte_load_le16(r + at);
     at += 2;
-    const u32 sounds = version == kVoicePreferencesVersion ? kSoundBytes : 0;
+    const u32 sounds = version >= 4 ? kSoundBytes : 0;
     if (decoded.user_count > kVoicePreferenceUsers || at + decoded.user_count * kUserBytes + sounds != record.count)
         return false;
     for (u32 i = 0; i < decoded.user_count; ++i, at += kUserBytes) {

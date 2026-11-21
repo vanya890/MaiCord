@@ -367,6 +367,10 @@ static constexpr UiSettingsSchemaNode voice_nodes[]{
     node(utf8_literal("voice.input_device"), K::choice, utf8_literal("Microphone"),
          utf8_literal("The microphone used in voice channels."), utf8_literal("microphone mic input headset"),
          SettingBinding::voice_input_device, {}, none, {}, dynamic),
+    node(utf8_literal("voice.stereo"), K::toggle, utf8_literal("Stereo Microphone"),
+         utf8_literal("Capture and send distinct left and right microphone channels. Your input device must provide "
+                      "a stereo signal; mono sources cannot create real spatial audio."),
+         utf8_literal("stereo spatial left right two channel microphone"), SettingBinding::voice_stereo),
     node(utf8_literal("voice.output_device"), K::choice, utf8_literal("Speaker"),
          utf8_literal("Speakers or headphones for voice channels."), utf8_literal("speakers headphones output audio"),
          SettingBinding::voice_output_device, {}, none, {}, dynamic),
