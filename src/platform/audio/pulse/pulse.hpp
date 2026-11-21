@@ -133,6 +133,7 @@ struct DeviceInfo {
     const char* name;        // The ID: stable, ASCII.
     const char* description; // UTF-8, for people.
     bool monitor;            // A source that records a sink's output.
+    u8 channels;             // The source/sink channel map reported by the server.
 };
 using DeviceVisitor = void (*)(void* context, const DeviceInfo& device) noexcept;
 // Asks the server for the default device name and then the list, calling `visitor` for each device on libpulse's
