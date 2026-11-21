@@ -525,6 +525,7 @@ SettingBackend settings_binding_backend(SettingBinding binding) noexcept {
     case SettingBinding::voice_push_to_talk_key:
     case SettingBinding::voice_push_to_talk_release:
     case SettingBinding::voice_processing:
+    case SettingBinding::voice_stereo:
     case SettingBinding::voice_soundboard_volume:
     case SettingBinding::voice_soundboard_muted:
     case SettingBinding::voice_connection_sounds:

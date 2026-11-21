@@ -24,6 +24,8 @@ inline constexpr u32 kErrorPulse = kErrorNative | 0x1000u;
 inline constexpr u32 kErrorLibraryMissing = kErrorPulse | 0xFF0u;
 // A wait for the server passed its limit.
 inline constexpr u32 kErrorServerTimeout = kErrorPulse | 0xFF1u;
+// The selected source does not expose two channels for stereo capture.
+inline constexpr u32 kErrorStereoSourceMono = kErrorPulse | 0xFF3u;
 // The caller's stop event fired during a wait.
 inline constexpr u32 kErrorStopped = kErrorPulse | 0xFF2u;
 // The errors of a server that did not answer in time or refused the connection. WSLg's server stalls this way while
@@ -133,6 +135,7 @@ struct DeviceInfo {
     const char* name;        // The ID: stable, ASCII.
     const char* description; // UTF-8, for people.
     bool monitor;            // A source that records a sink's output.
+    u8 channels;             // The source/sink channel map reported by the server.
 };
 using DeviceVisitor = void (*)(void* context, const DeviceInfo& device) noexcept;
 // Asks the server for the default device name and then the list, calling `visitor` for each device on libpulse's

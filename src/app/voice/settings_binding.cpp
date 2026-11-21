@@ -31,6 +31,9 @@ bool voice_settings_read(const VoicePreferences& p, SettingBinding binding, Sett
     case SettingBinding::voice_processing:
         value->checked = a.voice_processing;
         return true;
+    case SettingBinding::voice_stereo:
+        value->checked = a.stereo;
+        return true;
     case SettingBinding::voice_soundboard_volume:
         value->choice = p.soundboard_volume;
         return true;
@@ -83,6 +86,9 @@ bool voice_settings_write(VoicePreferences* p, SettingBinding binding, SettingVa
         return true;
     case SettingBinding::voice_processing:
         a.voice_processing = value.checked;
+        return true;
+    case SettingBinding::voice_stereo:
+        a.stereo = value.checked;
         return true;
     case SettingBinding::voice_soundboard_volume:
         if (value.choice > 100)

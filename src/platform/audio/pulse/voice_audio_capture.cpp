@@ -1,4 +1,4 @@
-// Voice capture on Linux: a PulseAudio record stream of 48 kHz mono PCM16 on its own thread, and the device lists
+// Voice capture on Linux: a PulseAudio record stream of 48 kHz mono/stereo PCM16 on its own thread, and the device lists
 // of the settings selectors. The counterpart of the WASAPI loop in src/platform/audio/voice_audio_capture.cpp.
 #include "maicord/platform/audio/voice_audio_capture.hpp"
 #include "maicord/core/memory.hpp"
@@ -28,7 +28,8 @@ struct Runtime {
     volatile LONG state, native_error;
     // The source name; empty selects the server's default.
     char device[kDeviceNameBytes];
-    i16 silence[kFrameSamples]; // Zero (pages): fed in place of holes in the recording.
+    u8 channels;
+    i16 silence[kFrameSamples * 2]; // Zero (pages): fed in place of holes in the recording.
 };
 struct Engine {
     pulse::Session session;
@@ -55,14 +56,40 @@ bool drain(Runtime& r, Engine& e) noexcept {
         if (!bytes)
             return true;
         const u64 now = now_us();
-        const u32 frames = static_cast<u32>(bytes / kFrameBytes);
+        const u32 frames = static_cast<u32>(bytes / (kFrameBytes * r.channels));
         if (!data) {
             for (u32 at = 0; at < frames; at += kFrameSamples)
-                r.sink(r.context, {r.silence, pulse::capture_piece(frames, at, kFrameSamples)}, now);
+                r.sink(r.context, {r.silence, pulse::capture_piece(frames, at, kFrameSamples) * r.channels},
+                       r.channels, now);
         } else if (frames)
-            r.sink(r.context, {static_cast<const i16*>(data), frames}, now);
+            r.sink(r.context, {static_cast<const i16*>(data), frames * r.channels}, r.channels, now);
         pulse::track_drop(&e.track);
     }
+}
+
+struct SourceLayout {
+    const char* requested;
+    const char* default_name;
+    u8 requested_channels;
+    u8 default_channels;
+};
+
+void collect_source_layout(void* context, const pulse::DeviceInfo& device) noexcept {
+    auto& layout = *static_cast<SourceLayout*>(context);
+    if (device.monitor)
+        return;
+    auto equal = [](const char* a, const char* b) noexcept {
+        if (!a || !b)
+            return false;
+        u32 i = 0;
+        while (a[i] && a[i] == b[i])
+            ++i;
+        return a[i] == b[i];
+    };
+    if (equal(device.name, layout.requested))
+        layout.requested_channels = device.channels;
+    if (equal(device.name, layout.default_name))
+        layout.default_channels = device.channels;
 }
 
 bool open_stream(Runtime& r, Engine& e, u32* error) noexcept {
@@ -72,17 +99,36 @@ bool open_stream(Runtime& r, Engine& e, u32* error) noexcept {
         !pulse::session_open(&e.session, r.wake, "MaiCord", AudioFlow::capture, true, r.stop, kServerTimeoutMs, error))
         return false;
     // A missing chosen device falls back to the server's default source.
-    const char* device = r.device[0] && pulse::device_exists(&e.session, AudioFlow::capture, r.device, r.stop)
-                             ? r.device
-                             : nullptr;
+    const char* device = nullptr;
+    if (r.channels == 2) {
+        char default_name[kDeviceNameBytes]{};
+        SourceLayout layout{r.device, default_name, 0, 0};
+        if (!pulse::device_list(&e.session, AudioFlow::capture, r.stop, kServerTimeoutMs, collect_source_layout,
+                               &layout, default_name, sizeof(default_name))) {
+            if (error)
+                *error = pulse::kErrorServerTimeout;
+            return false;
+        }
+        const bool requested_found = r.device[0] && layout.requested_channels;
+        const u8 source_channels = requested_found ? layout.requested_channels : layout.default_channels;
+        if (source_channels < 2) {
+            if (error)
+                *error = pulse::kErrorStereoSourceMono;
+            return false;
+        }
+        device = requested_found ? r.device : (default_name[0] ? default_name : nullptr);
+    } else
+        device = r.device[0] && pulse::device_exists(&e.session, AudioFlow::capture, r.device, r.stop)
+                     ? r.device
+                     : nullptr;
     // Communications processing (echo cancellation, noise suppression) is not ours on Linux: it is the server's
     // module-echo-cancel or a PipeWire filter chain, which the user selects as the source.
     const pulse::TrackConfig config{
         "MaiCord voice input",
         "phone",
-        {pulse::kSampleS16LE, kRate, 1},
+        {pulse::kSampleS16LE, kRate, r.channels},
         device,
-        pulse::record_attributes(kRate, kFrameBytes, pulse::kCaptureBufferMs, pulse::kVoicePeriodMs),
+        pulse::record_attributes(kRate, kFrameBytes * r.channels, pulse::kCaptureBufferMs, pulse::kVoicePeriodMs),
         pulse::kStreamInterpolateTiming | pulse::kStreamAutoTimingUpdate | pulse::kStreamAdjustLatency,
         -1.0f};
     if (!pulse::track_open_record(&e.session, &e.track, config, error) ||
@@ -180,9 +226,10 @@ void collect(void* context, const pulse::DeviceInfo& device) noexcept {
 } // namespace
 
 bool voice_audio_capture_start(VoiceAudioCapture* capture, const wchar_t* device_id, bool communications,
-                               VoiceAudioCaptureSink sink, VoiceAudioCaptureTick tick, void* context) noexcept {
+                               u8 channels, VoiceAudioCaptureSink sink, VoiceAudioCaptureTick tick,
+                               void* context) noexcept {
     (void)communications;
-    if (!capture || capture->runtime || !sink || !tick)
+    if (!capture || capture->runtime || !sink || !tick || (channels != 1 && channels != 2))
         return false;
     auto* r = commit_pages<Runtime>();
     if (!r)
@@ -190,6 +237,7 @@ bool voice_audio_capture_start(VoiceAudioCapture* capture, const wchar_t* device
     r->sink = sink;
     r->tick = tick;
     r->context = context;
+    r->channels = channels;
     // An ID that is not a PulseAudio name (a Windows endpoint ID in shared settings) selects the default.
     if (!device_id || !pulse::device_name_from_id(device_id, r->device, sizeof(r->device)))
         r->device[0] = 0;

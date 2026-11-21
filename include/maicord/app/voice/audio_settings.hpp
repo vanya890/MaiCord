@@ -24,7 +24,8 @@ struct VoiceAudioSettings {
     bool auto_sensitivity;   // Track the noise floor instead of the fixed threshold.
     bool voice_processing;   // Windows communications effects (echo, noise, gain).
     bool monitor;            // Keep the microphone open for the settings level meter.
-    u8 reserved[4];
+    bool stereo;             // Capture and send two distinct microphone channels.
+    u8 reserved[3];
 };
 static_assert(sizeof(VoiceAudioSettings) == 528);
 // Endpoint IDs are equal up to the first NUL or the buffer end.

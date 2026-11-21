@@ -7,9 +7,9 @@ namespace maicord {
 // settings, self mute/deafen and per-user playback volume. Separate from
 // preferences.bin so device IDs and the user table can grow independently.
 inline constexpr u32 kVoicePreferenceUsers = 256;
-// v2 adds the soundboard volume and mute; v3 the Go Live stream settings; v4 the connection sounds (an older record
-// loads with the defaults of the fields it lacks). v1, which no release wrote, is refused.
-inline constexpr u32 kVoicePreferencesVersion = 4;
+// v2 adds soundboard settings; v3 adds Go Live settings; v4 adds connection sounds; v5 adds stereo microphone
+// (bit 7 of the existing stream-settings byte, so the record size stays unchanged). Older records load with stereo off.
+inline constexpr u32 kVoicePreferencesVersion = 5;
 struct VoiceUserVolume {
     u64 user_id;
     u16 gain_percent; // 0..200.

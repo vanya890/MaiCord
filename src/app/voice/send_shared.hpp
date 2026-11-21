@@ -15,6 +15,6 @@ struct VoiceSendShared {
     VoicePushToTalk push_to_talk;
     VoiceTransmitter transmitter;
     u64 wake_us;
-    i16 frame[kVoiceFrameSamples];
+    i16 frame[kVoiceFrameSamples * 2];
 };
 } // namespace maicord

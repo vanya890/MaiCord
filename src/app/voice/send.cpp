@@ -35,9 +35,10 @@ void process(VoiceSend& send, u64 now_us) noexcept {
     const bool down = c.mode == VoiceInputMode::push_to_talk && key_down(c.key);
     bool queued = false;
     u64 index = 0;
-    while (voice_framer_pop(&s.framer, now_us, {s.frame, kVoiceFrameSamples}, &index, &s.wake_us)) {
-        voice_apply_gain({s.frame, kVoiceFrameSamples}, c.gain_percent);
-        const u32 level = voice_level({s.frame, kVoiceFrameSamples});
+    const u32 frame_samples = kVoiceFrameSamples * (s.framer.channels ? s.framer.channels : 1);
+    while (voice_framer_pop(&s.framer, now_us, {s.frame, frame_samples}, &index, &s.wake_us)) {
+        voice_apply_gain({s.frame, frame_samples}, c.gain_percent);
+        const u32 level = voice_level({s.frame, frame_samples});
         const bool active = voice_activity_update(&s.activity, level, c.sensitivity, c.automatic);
         const bool held = voice_push_to_talk_update(&s.push_to_talk, down, now_us, c.release_ms);
         const bool want = c.send && (c.mode == VoiceInputMode::push_to_talk ? held : active);
@@ -63,6 +64,11 @@ void process(VoiceSend& send, u64 now_us) noexcept {
         packet.bytes = 0;
         if (action == VoiceTransmitAction::start || action == VoiceTransmitAction::voice)
             packet.bytes = static_cast<u16>(opus_encode(&s.encoder, s.frame, packet.opus));
+        else if (s.framer.channels == 2) {
+            // Stereo silence must retain an Opus stereo TOC; the fixed three-byte mono silence frame is not enough.
+            clear_bytes(s.frame, frame_samples * static_cast<u32>(sizeof(i16)));
+            packet.bytes = static_cast<u16>(opus_encode(&s.encoder, s.frame, packet.opus));
+        }
         if (!packet.bytes) {
             copy_bytes(packet.opus, kVoiceSilenceFrame, sizeof(kVoiceSilenceFrame));
             packet.bytes = sizeof(kVoiceSilenceFrame);
@@ -84,6 +90,7 @@ void stop_capture(VoiceSend& send) noexcept {
     // A wedged driver keeps the thread (and its view of the block) alive.
     if (voice_audio_capture_running(send.capture))
         return;
+    send.capture_channels = 0;
     voice_send_close(&send);
 }
 u64 tick(void* context, u64 now_us) noexcept {
@@ -96,8 +103,10 @@ inline bool start_capture(VoiceSend& send) noexcept {
         return false;
     copy_bytes(send.capture_device, send.applied.input_device, sizeof(send.capture_device));
     send.capture_processing = send.applied.voice_processing;
-    if (!voice_audio_capture_start(&send.capture, send.capture_device, send.capture_processing, voice_send_push, tick,
-                                   &send)) {
+    send.capture_channels = send.applied.stereo ? 2 : 1;
+    if (!voice_audio_capture_start(&send.capture, send.capture_device, send.capture_processing,
+                                   send.capture_channels, voice_send_push, tick, &send)) {
+        send.capture_channels = 0;
         voice_send_close(&send);
         return false;
     }
@@ -128,7 +137,11 @@ bool voice_send_open(VoiceSend* send) noexcept {
     auto* shared = static_cast<VoiceSendShared*>(commit_pages(sizeof(VoiceSendShared)));
     if (!shared)
         return false;
-    opus_encoder_start(&shared->encoder, {}); // mono, the profile's defaults
+    OpusEncoderProfile profile{};
+    profile.channels = send->applied.stereo ? 2 : 1;
+    profile.bitrate = 64'000; // Keep the total uplink rate unchanged in stereo mode.
+    opus_encoder_start(&shared->encoder, profile);
+    shared->framer.channels = profile.channels;
     send->shared = shared;
     return true;
 }
@@ -151,9 +164,11 @@ void voice_send_set_control(VoiceSend* send, const VoiceSendControl& control) no
     write_release(&send->shared->control, word);
 }
 
-void voice_send_push(void* context, ConstSlice<i16> mono, u64 now_us) noexcept {
+void voice_send_push(void* context, ConstSlice<i16> interleaved, u8 channels, u64 now_us) noexcept {
     auto& send = *static_cast<VoiceSend*>(context);
-    voice_framer_push(&send.shared->framer, mono);
+    if (!send.shared || channels != send.shared->framer.channels)
+        return;
+    voice_framer_push(&send.shared->framer, interleaved, channels);
     process(send, now_us);
 }
 
@@ -276,6 +291,7 @@ void voice_send_drive(VoiceSend* send, VoiceConnection* connection, const Gatewa
     const bool want = sending || a.monitor || tail;
     const bool running = voice_audio_capture_running(send->capture);
     if (running && (!want || send->capture_processing != a.voice_processing ||
+                    send->capture_channels != (a.stereo ? 2 : 1) ||
                     !voice_device_id_equal(send->capture_device, a.input_device)))
         stop_capture(*send);
     if (want && !voice_audio_capture_running(send->capture))

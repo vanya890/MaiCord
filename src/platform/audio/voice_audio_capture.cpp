@@ -24,7 +24,8 @@ struct Runtime {
     volatile LONG state, native_error;
     wchar_t device[kVoiceDeviceIdCharacters];
     bool processing;
-    i16 silence[480]; // Zero (VirtualAlloc): fed in place of buffers the engine flags silent.
+    u8 channels;
+    i16 silence[480 * 2]; // Zero (VirtualAlloc): mono or interleaved stereo silence.
 };
 struct Engine {
     IMMDeviceEnumerator* enumerator;
@@ -57,9 +58,9 @@ HRESULT drain(Runtime& r, Engine& e) noexcept {
         const u64 now = now_us();
         if (flags & AUDCLNT_BUFFERFLAGS_SILENT) {
             for (u32 at = 0; at < frames; at += 480)
-                r.sink(r.context, {r.silence, minimum(480u, frames - at)}, now);
+                r.sink(r.context, {r.silence, minimum(480u, frames - at) * r.channels}, r.channels, now);
         } else if (frames)
-            r.sink(r.context, {reinterpret_cast<const i16*>(data), frames}, now);
+            r.sink(r.context, {reinterpret_cast<const i16*>(data), frames * r.channels}, r.channels, now);
         h = e.capture->ReleaseBuffer(frames);
         if (FAILED(h))
             return h;
@@ -77,19 +78,23 @@ inline IMMDevice* endpoint(Runtime& r, Engine& e) noexcept {
     e.enumerator->GetDefaultAudioEndpoint(eCapture, eCommunications, &device);
     return device;
 }
-HRESULT initialize(Engine& e, bool processing, bool raw) noexcept {
-    // IAudioClient2 (Windows 8, below the floor) adds SetClientProperties; held for this call only.
+HRESULT initialize(Engine& e, bool processing, bool raw, u8 channels) noexcept {
+    // IAudioClient2 adds SetClientProperties. Some endpoint implementations may not expose it.
     IAudioClient2* client2 = nullptr;
-    e.client->QueryInterface(__uuidof(IAudioClient2), reinterpret_cast<void**>(&client2));
-    AudioClientProperties properties{};
-    properties.cbSize = sizeof(properties);
-    properties.eCategory = processing ? AudioCategory_Communications : AudioCategory_Other;
-    properties.Options = raw ? AUDCLNT_STREAMOPTIONS_RAW : AUDCLNT_STREAMOPTIONS_NONE;
-    const HRESULT h = client2->SetClientProperties(&properties);
-    client2->Release();
-    if (FAILED(h) && raw)
+    HRESULT h = e.client->QueryInterface(__uuidof(IAudioClient2), reinterpret_cast<void**>(&client2));
+    if (SUCCEEDED(h)) {
+        AudioClientProperties properties{};
+        properties.cbSize = sizeof(properties);
+        properties.eCategory = processing ? AudioCategory_Communications : AudioCategory_Other;
+        properties.Options = raw ? AUDCLNT_STREAMOPTIONS_RAW : AUDCLNT_STREAMOPTIONS_NONE;
+        h = client2->SetClientProperties(&properties);
+        client2->Release();
+        if (FAILED(h) && raw)
+            return h;
+    } else if (raw)
         return h;
-    constexpr WAVEFORMATEX format{WAVE_FORMAT_PCM, 1, kRate, kRate * 2, 2, 16, 0};
+    const u16 block_align = static_cast<u16>(sizeof(i16) * channels);
+    const WAVEFORMATEX format{WAVE_FORMAT_PCM, channels, kRate, kRate * block_align, block_align, 16, 0};
     return e.client->Initialize(AUDCLNT_SHAREMODE_SHARED,
                                 AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
                                     AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY | AUDCLNT_STREAMFLAGS_NOPERSIST,
@@ -106,10 +111,22 @@ HRESULT open_stream(Runtime& r, Engine& e) noexcept {
     // Raw bypasses the endpoint's processing; drivers without raw support
     // reject it, so retry with default processing on a fresh client.
     const bool raw = !r.processing;
+    bool stereo_layout_rejected = false;
+    if (SUCCEEDED(h) && r.channels == 2) {
+        WAVEFORMATEX* mix = nullptr;
+        h = e.client->GetMixFormat(&mix);
+        if (FAILED(h) || !mix || mix->nChannels < 2) {
+            if (SUCCEEDED(h))
+                h = E_INVALIDARG;
+            stereo_layout_rejected = true;
+        }
+        if (mix)
+            CoTaskMemFree(mix);
+    }
     if (SUCCEEDED(h)) {
-        h = initialize(e, r.processing, raw);
-        if (FAILED(h) && raw && SUCCEEDED(activate(e, device)))
-            h = initialize(e, false, false);
+        h = initialize(e, r.processing, raw, r.channels);
+        if (FAILED(h) && raw && !stereo_layout_rejected && SUCCEEDED(activate(e, device)))
+            h = initialize(e, false, false, r.channels);
     }
     com_release(device);
     if (SUCCEEDED(h))
@@ -186,8 +203,9 @@ void free_runtime(Runtime* r) noexcept {
 } // namespace
 
 bool voice_audio_capture_start(VoiceAudioCapture* capture, const wchar_t* device_id, bool communications,
-                               VoiceAudioCaptureSink sink, VoiceAudioCaptureTick tick, void* context) noexcept {
-    if (!capture || capture->runtime || !sink || !tick)
+                               u8 channels, VoiceAudioCaptureSink sink, VoiceAudioCaptureTick tick,
+                               void* context) noexcept {
+    if (!capture || capture->runtime || !sink || !tick || (channels != 1 && channels != 2))
         return false;
     auto* r = commit_pages<Runtime>();
     if (!r)
@@ -196,6 +214,7 @@ bool voice_audio_capture_start(VoiceAudioCapture* capture, const wchar_t* device
     r->tick = tick;
     r->context = context;
     r->processing = communications;
+    r->channels = channels;
     for (u32 i = 0; device_id && i + 1 < kVoiceDeviceIdCharacters && device_id[i]; ++i)
         r->device[i] = device_id[i];
     r->stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);

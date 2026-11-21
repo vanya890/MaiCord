@@ -6,7 +6,7 @@ namespace maicord {
 // Send-side building blocks shared by the capture thread and tests: 20 ms
 // framing with pacing, level metering, voice activity, push-to-talk, the
 // speaking/silence-tail state machine and RTP headers. No I/O, no threads.
-inline constexpr u32 kVoiceFrameSamples = 960; // 20 ms of 48 kHz mono.
+inline constexpr u32 kVoiceFrameSamples = 960; // 20 ms per channel at 48 kHz.
 inline constexpr u64 kVoiceFrameUs = 20'000;
 inline constexpr u32 kVoiceRtpHeaderBytes = 12;
 inline constexpr u8 kVoiceOpusPayloadType = 120;
@@ -29,11 +29,12 @@ inline constexpr u32 kVoiceFramerFrames = 8;
 inline constexpr u32 kVoiceFramerBacklog = 2;
 inline constexpr u64 kVoicePacingToleranceUs = 2'000;
 struct VoiceFramer {
-    i16 samples[kVoiceFramerFrames * kVoiceFrameSamples];
-    u32 read, count;
+    i16 samples[kVoiceFramerFrames * kVoiceFrameSamples * 2]; // Interleaved; capacity for stereo.
+    u32 read, count; // Frame positions, not individual channel samples.
     u64 index, next_due_us;
+    u8 channels;
 };
-void voice_framer_push(VoiceFramer* framer, ConstSlice<i16> mono) noexcept;
+void voice_framer_push(VoiceFramer* framer, ConstSlice<i16> interleaved, u8 channels) noexcept;
 // One frame when a whole frame is buffered and pacing allows it at now_us.
 // Otherwise false; *wake_us is when pacing next allows one (0 = wait for audio).
 bool voice_framer_pop(VoiceFramer* framer, u64 now_us, Slice<i16> frame, u64* index, u64* wake_us) noexcept;

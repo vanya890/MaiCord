@@ -451,7 +451,8 @@ void sink_info(Context*, const SinkInfo* info, i32 end_of_list, void* userdata) 
         return;
     }
     if (info && info->name && list->visitor)
-        list->visitor(list->context, {info->name, info->description ? info->description : info->name, false});
+        list->visitor(list->context, {info->name, info->description ? info->description : info->name, false,
+                                             info->channel_map.channels});
 }
 
 void source_info(Context*, const SourceInfo* info, i32 end_of_list, void* userdata) noexcept {
@@ -463,7 +464,7 @@ void source_info(Context*, const SourceInfo* info, i32 end_of_list, void* userda
     }
     if (info && info->name && list->visitor)
         list->visitor(list->context, {info->name, info->description ? info->description : info->name,
-                                      info->monitor_of_sink != kInvalid});
+                                      info->monitor_of_sink != kInvalid, info->channel_map.channels});
 }
 
 } // namespace

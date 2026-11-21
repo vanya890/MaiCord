@@ -88,10 +88,18 @@ MAICORD_HASWELL void voice_apply_gain(Slice<i16> pcm, u32 gain_percent) noexcept
     }
 }
 
-void voice_framer_push(VoiceFramer* framer, ConstSlice<i16> mono) noexcept {
-    if (!mono.data)
+void voice_framer_push(VoiceFramer* framer, ConstSlice<i16> interleaved, u8 channels) noexcept {
+    if (!interleaved.data || !interleaved.count || (channels != 1 && channels != 2) ||
+        interleaved.count % channels)
         return;
-    for (u32 at = 0; at < mono.count;) {
+    if (framer->channels != channels) {
+        // A source can change layout only after its old buffered frames are discarded.
+        framer->read = framer->count = 0;
+        framer->next_due_us = 0;
+        framer->channels = channels;
+    }
+    const u32 input_frames = interleaved.count / channels;
+    for (u32 at = 0; at < input_frames;) {
         if (framer->count == kFramerSamples) {
             // Stalled consumer: drop the oldest frame and keep time moving.
             framer->read = (framer->read + kVoiceFrameSamples) % kFramerSamples;
@@ -99,8 +107,10 @@ void voice_framer_push(VoiceFramer* framer, ConstSlice<i16> mono) noexcept {
             ++framer->index;
         }
         const u32 write = (framer->read + framer->count) % kFramerSamples;
-        const u32 take = minimum(minimum(mono.count - at, kFramerSamples - framer->count), kFramerSamples - write);
-        copy_bytes(framer->samples + write, mono.data + at, take * static_cast<u32>(sizeof(i16)));
+        const u32 take = minimum(minimum(input_frames - at, kFramerSamples - framer->count),
+                                 kFramerSamples - write);
+        copy_bytes(framer->samples + write * channels, interleaved.data + at * channels,
+                   take * channels * static_cast<u32>(sizeof(i16)));
         framer->count += take;
         at += take;
     }
@@ -108,7 +118,9 @@ void voice_framer_push(VoiceFramer* framer, ConstSlice<i16> mono) noexcept {
 
 bool voice_framer_pop(VoiceFramer* framer, u64 now_us, Slice<i16> frame, u64* index, u64* wake_us) noexcept {
     *wake_us = 0;
-    if (framer->count < kVoiceFrameSamples)
+    const u32 channels = framer->channels ? framer->channels : 1;
+    const u32 samples = kVoiceFrameSamples * channels;
+    if (framer->count < kVoiceFrameSamples || !frame.data || frame.count < samples)
         return false;
     const u32 waiting = framer->count / kVoiceFrameSamples;
     // Re-anchor after a pause so a stale schedule cannot release a burst.
@@ -118,8 +130,8 @@ bool voice_framer_pop(VoiceFramer* framer, u64 now_us, Slice<i16> frame, u64* in
         *wake_us = framer->next_due_us;
         return false;
     }
-    // Frames sit on 960-sample boundaries of the ring (read only ever advances by one frame), so one never wraps.
-    copy_bytes(frame.data, framer->samples + framer->read, kVoiceFrameSamples * static_cast<u32>(sizeof(i16)));
+    // Frames sit on 960-frame boundaries of the ring, so one never wraps.
+    copy_bytes(frame.data, framer->samples + framer->read * channels, samples * static_cast<u32>(sizeof(i16)));
     framer->read = (framer->read + kVoiceFrameSamples) % kFramerSamples;
     framer->count -= kVoiceFrameSamples;
     *index = framer->index;

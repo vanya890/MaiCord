@@ -49,6 +49,7 @@ struct VoiceSend {
     // Worker-owned.
     VoiceAudioSettings applied;
     bool capture_processing, speaking_on, speaking_off_pending, configured;
+    u8 capture_channels;
     wchar_t capture_device[kVoiceDeviceIdCharacters];
     u64 session;
     u32 timestamp_base;
@@ -94,5 +95,5 @@ void voice_send_flush(VoiceSend* send, const VoiceSendTransport& transport) noex
 bool voice_send_open(VoiceSend* send) noexcept;
 void voice_send_close(VoiceSend* send) noexcept;
 void voice_send_set_control(VoiceSend* send, const VoiceSendControl& control) noexcept;
-void voice_send_push(void* send, ConstSlice<i16> mono, u64 now_us) noexcept;
+void voice_send_push(void* send, ConstSlice<i16> interleaved, u8 channels, u64 now_us) noexcept;
 } // namespace maicord
