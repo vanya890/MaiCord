@@ -4,6 +4,7 @@
 
 #include "maicord/core/deadline.hpp"
 #include "maicord/core/log.hpp"
+#include "maicord/core/log_event.hpp"
 #include "maicord/render/effects/colr_program.hpp"
 #include "maicord/render/effects/lottie_program.hpp"
 #include "maicord/ui/text/regional_flag.hpp"
@@ -23,7 +24,15 @@ void log_media_upload_failure(const MediaAtlasGpuResult& result, const char* eve
     // logging it here would repeat on every render wake.
     if (result.error == MediaAtlasGpuError::atlas_failure &&
         result.allocation.error == MediaAtlasError::no_capacity) return;
-    log_write(LogLevel::error, "render", event);
+    LogEvent line(event);
+    line.field("gpu_error", static_cast<u64>(result.error))
+        .field("gpu_status", static_cast<u64>(static_cast<u32>(result.native_error)))
+        .field("atlas_error", static_cast<u64>(result.allocation.error))
+        .field("width", result.allocation.width)
+        .field("height", result.allocation.height)
+        .field("evicted_entries", result.allocation.evicted_entries)
+        .field("atlas_reset", result.allocation.atlas_reset);
+    line.write(LogLevel::error, "render");
 }
 
 void note_media_mutation(D3D11Renderer* renderer, MediaAtlasHandle handle, u8 domain = 0) noexcept {
