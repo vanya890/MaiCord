@@ -14,7 +14,7 @@ struct VoiceSendShared {
     OpusDecoder monitor_decoder;
     i16 monitor_frame[kVoiceFrameSamples * 2];
     i16 monitor_samples[16 * 1024]; // SPSC worker -> audio thread, interleaved stereo samples.
-    volatile LONG monitor_write, monitor_read;
+    volatile LONG monitor_write, monitor_read, monitor_enabled;
     bool monitor_decoder_active, monitor_decoder_test_mode;
     VoiceFramer framer;
     VoiceActivity activity;
