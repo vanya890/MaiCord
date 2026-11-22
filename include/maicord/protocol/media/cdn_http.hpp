@@ -77,7 +77,7 @@ using CdnRequestResult = ByteResult<CdnHttpError>;
 // API.
 CdnRequestResult write_static_cdn_get_request(CdnImageType image_type, CdnHost host, ConstSlice<u8> target,
                                               ConstSlice<u8> etag, Slice<u8> output,
-                                              CdnByteRange range = {}) noexcept;
+                                              CdnByteRange range = {}, bool close_connection = false) noexcept;
 // A static-host range is accepted only for MP4/M4A and never with an ETag.
 // Native MPEG-TS uses the separately admitted provider request path.
 

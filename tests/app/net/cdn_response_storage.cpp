@@ -5,6 +5,74 @@
 
 namespace maicord {
 void test_cdn_response_storage(void (*check)(bool, const char*) noexcept) noexcept {
+    const bool retry_classes =
+        retryable_transport_error(CdnClientError::resolve) &&
+        retryable_transport_error(CdnClientError::connect) &&
+        retryable_transport_error(CdnClientError::send) &&
+        retryable_transport_error(CdnClientError::receive) &&
+        !retryable_transport_error(CdnClientError::tls) &&
+        !retryable_transport_error(CdnClientError::response) &&
+        !retryable_transport_error(CdnClientError::timeout) &&
+        !retryable_transport_error(CdnClientError::cancelled);
+    const u32 retry_one = transport_retry_delay_ms(1, 0x123456789ABCDEF0ull);
+    const u32 retry_two = transport_retry_delay_ms(2, 0x123456789ABCDEF0ull);
+    check(retry_classes && retry_one >= 250 && retry_one < 400 &&
+              retry_two >= 500 && retry_two < 650 &&
+              transport_retry_delay_ms(0, 1) == 0 &&
+              transport_retry_delay_ms(3, 1) == 0,
+          "cdn_transport_retry_policy_is_bounded_exponential_and_excludes_permanent_failures");
+
+    // Drive the production drain/retry state machine without opening a socket.
+    CdnClient retry_client{};
+    CdnClientRuntime retry_runtime{};
+    retry_client.request_state = request_state_active;
+    retry_runtime.command.request_id = 0x123456789ABCDEF0ull;
+    retry_runtime.deadline_ms = 10'000;
+    retry_runtime.pending_error = CdnClientError::receive;
+    retry_runtime.pending_native_error = 121; // ERROR_SEM_TIMEOUT
+    retry_runtime.draining = true;
+    const auto first_retry = finish_drain(&retry_client, &retry_runtime, 1'000);
+    const u64 first_retry_at = retry_runtime.retry_at_ms;
+    const bool first_retry_valid =
+        first_retry.wait_milliseconds == first_retry_at - 1'000 &&
+        retry_runtime.retry_attempts == 1 && first_retry_at > 1'000 &&
+        first_retry_at < retry_runtime.deadline_ms && retry_runtime.deadline_ms == 10'000 &&
+        retry_runtime.pending_error == CdnClientError::none &&
+        retry_runtime.pending_native_error == 0 && !retry_runtime.draining &&
+        retry_client.request_state == request_state_active;
+    retry_runtime.pending_error = CdnClientError::receive;
+    retry_runtime.pending_native_error = 121;
+    retry_runtime.draining = true;
+    const auto second_retry = finish_drain(&retry_client, &retry_runtime, first_retry_at);
+    const bool second_retry_valid =
+        second_retry.wait_milliseconds == retry_runtime.retry_at_ms - first_retry_at &&
+        retry_runtime.retry_attempts == 2 &&
+        retry_runtime.retry_at_ms > first_retry_at &&
+        retry_runtime.retry_at_ms < retry_runtime.deadline_ms &&
+        retry_runtime.deadline_ms == 10'000 &&
+        retry_client.request_state == request_state_active;
+    check(first_retry_valid && second_retry_valid,
+          "cdn_transport_failure_retries_twice_without_extending_request_deadline");
+
+
+    constexpr char target[] = "/attachments/1/2/test.png";
+    constexpr char keep_alive_header[] = "Connection: keep-alive\r\n";
+    constexpr char close_header[] = "Connection: close\r\n";
+    u8 request_head[kCdnMaximumRequestHeadBytes]{};
+    const auto keep_alive = write_static_cdn_get_request(
+        CdnImageType::png, CdnHost::cdn, {reinterpret_cast<const u8*>(target), sizeof(target) - 1},
+        {}, {request_head, sizeof(request_head)});
+    bool keep_alive_seen = false;
+    for (u32 i = 0; keep_alive.ok() && i + sizeof(keep_alive_header) - 1 <= keep_alive.bytes; ++i)
+        keep_alive_seen |= bytes_equal(request_head + i, keep_alive_header, sizeof(keep_alive_header) - 1);
+    const auto close = write_static_cdn_get_request(
+        CdnImageType::png, CdnHost::cdn, {reinterpret_cast<const u8*>(target), sizeof(target) - 1},
+        {}, {request_head, sizeof(request_head)}, {}, true);
+    bool close_seen = false;
+    for (u32 i = 0; close.ok() && i + sizeof(close_header) - 1 <= close.bytes; ++i)
+        close_seen |= bytes_equal(request_head + i, close_header, sizeof(close_header) - 1);
+    check(keep_alive.ok() && close.ok() && keep_alive_seen && close_seen,
+          "cdn_retry_request_uses_connection_close_without_changing_default_keep_alive");
     constexpr char audio_head[] = "HTTP/1.1 200 OK\r\nContent-Length: 120\r\nContent-Type: audio/ogg\r\n\r\n";
     constexpr char codec_head[] = "HTTP/1.1 200 OK\r\nContent-Length: 120\r\nContent-Type: audio/ogg; codecs=opus\r\n\r\n";
     const auto audio_policy = validate_static_image_response(CdnImageType::ogg_opus,

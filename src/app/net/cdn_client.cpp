@@ -28,6 +28,9 @@ inline constexpr u32 kRequestHeadBytes = kCdnMaximumRequestHeadBytes;
 inline constexpr u32 kRequestSignalValue = 0x43444E52u;
 inline constexpr u32 kCancelSignalValue = 0x43444E43u;
 inline constexpr u32 kMaximumRequestTimeoutMs = 10 * 60 * 1000;
+inline constexpr u32 kMaximumTransportRetries = 2;
+inline constexpr u32 kTransportRetryBaseDelayMs = 250;
+inline constexpr u32 kTransportRetryJitterMs = 150;
 
 struct CdnClientCommand {
     u64 request_id;
@@ -61,6 +64,7 @@ struct CdnClientRuntime {
     u8* response_head;
     u8* response_body;
     u64 deadline_ms;
+    u64 retry_at_ms;
     u64 transport_idle_since_ms;
     u32 allocation_bytes;
     u32 storage_committed_bytes;
@@ -68,6 +72,7 @@ struct CdnClientRuntime {
     u32 request_bytes;
     u32 committed_bytes;
     u32 connection_request_count;
+    u32 retry_attempts;
     u32 pending_native_error;
     CdnClientError pending_error;
     CdnHttpError pending_http_error;
@@ -233,10 +238,12 @@ bool transport_drained(CdnClientRuntime* runtime) noexcept {
 }
 
 u32 next_wait(const CdnClientRuntime* runtime, u64 now_ms) noexcept {
-    if (runtime->stopping || runtime->draining || runtime->deadline_ms == 0) {
-        return INFINITE;
-    }
-    return wait_milliseconds_until(now_ms, runtime->deadline_ms);
+    if (runtime->stopping || runtime->draining) return INFINITE;
+    u64 next_deadline = runtime->deadline_ms;
+    if (runtime->retry_at_ms != 0 &&
+        (next_deadline == 0 || runtime->retry_at_ms < next_deadline))
+        next_deadline = runtime->retry_at_ms;
+    return next_deadline == 0 ? INFINITE : wait_milliseconds_until(now_ms, next_deadline);
 }
 
 void copy_policy_metadata(CdnClientRuntime* runtime, CdnClientResponse* response) noexcept {
@@ -284,6 +291,8 @@ void publish_completed(CdnClient* client, CdnClientRuntime* runtime, CdnClientEr
     response.request_id = runtime->command.request_id;
     copy_value(&response.requested_range, runtime->command.range);
     runtime->deadline_ms = 0;
+    runtime->retry_at_ms = 0;
+    runtime->retry_attempts = 0;
     erase_command(runtime);
     increment_single_writer(&client->responses); // worker thread only
     InterlockedExchange(&client->request_state, request_state_ready);
@@ -298,11 +307,15 @@ void publish_request_error(CdnClient* client, CdnClientRuntime* runtime,
     publish_completed(client, runtime, error, http_error, native_error);
 }
 
+bool retryable_transport_error(CdnClientError error) noexcept;
+u32 transport_retry_delay_ms(u32 attempt, u64 request_id) noexcept;
+
 void begin_drain(CdnClient* client, CdnClientRuntime* runtime, CdnClientError error,
                  CdnHttpError http_error, u32 native_error) noexcept {
     if (runtime->draining || runtime->stopping) {
         return;
     }
+    runtime->retry_at_ms = 0;
     runtime->pending_error = error;
     runtime->pending_http_error = http_error;
     runtime->pending_native_error = native_error;
@@ -313,12 +326,32 @@ void begin_drain(CdnClient* client, CdnClientRuntime* runtime, CdnClientError er
     secure_clear_bytes(runtime->request_head, kRequestHeadBytes);
 }
 
-NetworkWorkerStep finish_drain(CdnClient* client, CdnClientRuntime* runtime) noexcept {
-    if (!transport_drained(runtime)) {
-        return NetworkWorkerStep{INFINITE, false};
-    }
-    if (runtime->stopping) {
-        return NetworkWorkerStep{INFINITE, true};
+NetworkWorkerStep finish_drain(CdnClient* client, CdnClientRuntime* runtime,
+                               u64 now_ms) noexcept {
+    if (!transport_drained(runtime)) return NetworkWorkerStep{INFINITE, false};
+    if (runtime->stopping) return NetworkWorkerStep{INFINITE, true};
+    // GET requests are safe to replay. Discard a partial response and retry on a
+    // fresh TLS connection, without extending the original request deadline.
+    if (!runtime->response_callback_failed &&
+        read_acquire(&client->request_state) == request_state_active &&
+        runtime->retry_attempts < kMaximumTransportRetries &&
+        retryable_transport_error(runtime->pending_error)) {
+        const u32 attempt = runtime->retry_attempts + 1;
+        const u32 delay_ms = transport_retry_delay_ms(attempt, runtime->command.request_id);
+        const u64 retry_at = deadline_after(now_ms, delay_ms);
+        if (runtime->deadline_ms != 0 && retry_at < runtime->deadline_ms) {
+            ++runtime->retry_attempts;
+            runtime->retry_at_ms = retry_at;
+            runtime->pending_error = CdnClientError::none;
+            runtime->pending_http_error = CdnHttpError::none;
+            runtime->pending_native_error = 0;
+            runtime->draining = false;
+            runtime->request_bytes = 0;
+            runtime->committed_bytes = 0;
+            erase_response(runtime);
+            publish_phase(client, CdnClientPhase::queued);
+            return NetworkWorkerStep{wait_milliseconds_until(now_ms, retry_at), false};
+        }
     }
     const CdnClientError error = runtime->pending_error;
     const CdnHttpError http_error = runtime->pending_http_error;
@@ -326,6 +359,7 @@ NetworkWorkerStep finish_drain(CdnClient* client, CdnClientRuntime* runtime) noe
     runtime->pending_error = CdnClientError::none;
     runtime->pending_http_error = CdnHttpError::none;
     runtime->pending_native_error = 0;
+    runtime->retry_at_ms = 0;
     runtime->draining = false;
     publish_request_error(client, runtime, error, http_error, native_error);
     return NetworkWorkerStep{INFINITE, false};
@@ -374,6 +408,20 @@ TlsStreamReadAction response_plaintext(void* opaque, ConstSlice<u8> plaintext, b
         return TlsStreamReadAction::reject;
     }
     return TlsStreamReadAction::continue_read;
+}
+
+bool retryable_transport_error(CdnClientError error) noexcept {
+    return error == CdnClientError::resolve || error == CdnClientError::connect ||
+           error == CdnClientError::send || error == CdnClientError::receive;
+}
+
+u32 transport_retry_delay_ms(u32 attempt, u64 request_id) noexcept {
+    if (attempt == 0 || attempt > kMaximumTransportRetries) return 0;
+    const u32 base_delay = kTransportRetryBaseDelayMs << (attempt - 1);
+    const u32 jitter = static_cast<u32>(
+        (request_id ^ (request_id >> 32) ^
+         (static_cast<u64>(attempt) * 0x9E3779B97F4A7C15ull)) % kTransportRetryJitterMs);
+    return base_delay + jitter;
 }
 
 CdnClientError transport_error(const CdnClientRuntime* runtime,
@@ -467,7 +515,8 @@ TlsStreamEvent begin_http_send(CdnClient* client, CdnClientRuntime* runtime) noe
         runtime->command.image_type, runtime->command.host,
         ConstSlice<u8>{runtime->request_target, runtime->command.target_bytes},
         ConstSlice<u8>{runtime->conditional_etag, runtime->command.etag_bytes},
-        Slice<u8>{runtime->request_head, kRequestHeadBytes}, runtime->command.range);
+        Slice<u8>{runtime->request_head, kRequestHeadBytes}, runtime->command.range,
+        runtime->retry_attempts != 0);
     const u32 body_capacity = embed_audio_preview_limit(runtime->command.host)
         ? minimum(runtime->response_capacity, embed_audio_preview_limit(runtime->command.host))
         : embed_playlist_host(runtime->command.host)
@@ -536,7 +585,8 @@ bool finish_http_response(CdnClient* client, CdnClientRuntime* runtime, NetworkL
     runtime->transport_idle_since_ms = now_ms;
     ++runtime->connection_request_count;
     const bool reusable =
-        runtime->response.connection_reusable && runtime->transport.state == TlsStreamState::ready;
+        runtime->retry_attempts == 0 && runtime->response.connection_reusable &&
+        runtime->transport.state == TlsStreamState::ready;
     if (runtime->policy.disposition == CdnResponseDisposition::redirect) {
         if (runtime->command.image_type == CdnImageType::lottie_json) {
             begin_drain(client, runtime, CdnClientError::redirect,
@@ -638,6 +688,8 @@ void activate_request(CdnClient* client, CdnClientRuntime* runtime, NetworkLoop*
     }
     runtime->request_started_counter = clock_now();
     runtime->deadline_ms = deadline_after(now_ms, runtime->command.timeout_ms);
+    runtime->retry_at_ms = 0;
+    runtime->retry_attempts = 0;
     runtime->redirects = 0;
     retire_idle_transport(runtime, now_ms);
     runtime->logical_reused_connection = runtime->transport_ready &&
@@ -663,11 +715,11 @@ NetworkWorkerStep handle_completion(CdnClient* client, CdnClientRuntime* runtime
     const TlsStreamEvent transport_event =
         tls_stream_handle_completion(&runtime->transport, loop, event.poll.completion);
     if (runtime->stopping || runtime->draining) {
-        return finish_drain(client, runtime);
+        return finish_drain(client, runtime, event.now_ms);
     }
     drive_transport_event(client, runtime, loop, transport_event, event.now_ms);
     if (runtime->draining) {
-        return finish_drain(client, runtime);
+        return finish_drain(client, runtime, event.now_ms);
     }
     return NetworkWorkerStep{next_wait(runtime, event.now_ms), false};
 }
@@ -689,19 +741,30 @@ NetworkWorkerStep worker_handler(void* opaque, NetworkLoop* loop,
     }
     if (event.kind == NetworkWorkerEventKind::stop_requested) {
         begin_shutdown(client, runtime);
-        return finish_drain(client, runtime);
+        return finish_drain(client, runtime, event.now_ms);
     }
     if (event.kind == NetworkWorkerEventKind::poll_error) {
         publish_client_failure(client, CdnClientError::worker,
                                static_cast<u32>(event.poll.completion.native_error));
         begin_shutdown(client, runtime);
-        return finish_drain(client, runtime);
+        return finish_drain(client, runtime, event.now_ms);
     }
     if (event.kind == NetworkWorkerEventKind::deadline) {
         if (runtime->deadline_ms != 0 && event.now_ms >= runtime->deadline_ms) {
             begin_drain(client, runtime, CdnClientError::timeout, CdnHttpError::none,
                         WAIT_TIMEOUT);
-            return finish_drain(client, runtime);
+            return finish_drain(client, runtime, event.now_ms);
+        }
+        if (runtime->retry_at_ms != 0 && event.now_ms >= runtime->retry_at_ms) {
+            if (read_acquire(&client->request_state) != request_state_active) {
+                begin_drain(client, runtime, CdnClientError::cancelled, CdnHttpError::none,
+                            ERROR_OPERATION_ABORTED);
+                return finish_drain(client, runtime, event.now_ms);
+            }
+            runtime->retry_at_ms = 0;
+            drive_transport_event(client, runtime, loop,
+                                  begin_exchange(client, runtime, loop), event.now_ms);
+            if (runtime->draining) return finish_drain(client, runtime, event.now_ms);
         }
         return NetworkWorkerStep{next_wait(runtime, event.now_ms), false};
     }
@@ -714,7 +777,7 @@ NetworkWorkerStep worker_handler(void* opaque, NetworkLoop* loop,
             cancel_request(client, runtime);
         }
         if (runtime->draining) {
-            return finish_drain(client, runtime);
+            return finish_drain(client, runtime, event.now_ms);
         }
         return NetworkWorkerStep{next_wait(runtime, event.now_ms), false};
     }

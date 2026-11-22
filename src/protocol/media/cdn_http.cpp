@@ -207,7 +207,7 @@ CdnResponseResult validate_response(CdnImageType image_type, ConstSlice<u8> resp
 CdnRequestResult write_static_cdn_get_request(CdnImageType image_type,
                                               CdnHost host, ConstSlice<u8> target,
                                               ConstSlice<u8> etag, Slice<u8> output,
-                                              CdnByteRange range) noexcept {
+                                              CdnByteRange range, bool close_connection) noexcept {
     if (image_type == CdnImageType::hls_playlist || image_type == CdnImageType::mpeg_ts) return {0, CdnHttpError::invalid_input};
     if (range.bytes && ((image_type != CdnImageType::mp4 && image_type != CdnImageType::m4a) || etag.count ||
                         range.bytes > kMediaMaximumProgressiveVideoBytes ||
@@ -246,7 +246,8 @@ CdnRequestResult write_static_cdn_get_request(CdnImageType image_type,
     }
     const bool written =
         protocol_write(&writer, "GET ", target, " HTTP/1.1\r\nHost: ", host_name, "\r\nUser-Agent: ", kClientUserAgent,
-                       "\r\nAccept: ", accept, "\r\nAccept-Encoding: identity\r\nConnection: keep-alive\r\n") &&
+                       "\r\nAccept: ", accept, "\r\nAccept-Encoding: identity\r\nConnection: ",
+                       close_connection ? "close" : "keep-alive", "\r\n") &&
         (etag.count == 0 || protocol_write(&writer, "If-None-Match: ", etag, "\r\n")) &&
         (range.bytes == 0 ||
          protocol_write(&writer, "Range: bytes=", range.first, '-', range.first + range.bytes - 1, "\r\n")) &&
