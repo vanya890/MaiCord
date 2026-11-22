@@ -54,6 +54,28 @@ void test_cdn_response_storage(void (*check)(bool, const char*) noexcept) noexce
     check(first_retry_valid && second_retry_valid,
           "cdn_transport_failure_retries_twice_without_extending_request_deadline");
 
+    CdnClientRuntime idle_runtime{};
+    idle_runtime.deadline_ms = 20'000;
+    idle_runtime.idle_deadline_ms = 4'000;
+    const u32 idle_wait = next_wait(&idle_runtime, 1'000);
+    idle_runtime.retry_at_ms = 2'500;
+    const u32 retry_wait = next_wait(&idle_runtime, 1'000);
+    idle_runtime.transport.state = TlsStreamState::reading;
+    const bool idle_phase_error = transport_idle_error(&idle_runtime) == CdnClientError::receive;
+    NetworkCompletion progress{};
+    progress.kind = NetworkOperationKind::receive;
+    progress.connection = &idle_runtime.transport.connection;
+    progress.transferred = 4096;
+    progress.succeeded = true;
+    note_transport_progress(&idle_runtime, progress, 4'000);
+    const bool progress_resets_idle = idle_runtime.idle_deadline_ms ==
+                                      4'000 + kCdnTransportIdleTimeoutMs;
+    progress.transferred = 0;
+    const u64 after_progress = idle_runtime.idle_deadline_ms;
+    note_transport_progress(&idle_runtime, progress, 5'000);
+    check(idle_wait == 3'000 && retry_wait == 1'500 && idle_phase_error &&
+              progress_resets_idle && idle_runtime.idle_deadline_ms == after_progress,
+          "cdn_transport_idle_deadline_tracks_only_real_progress_and_respects_request_deadline");
 
     constexpr char target[] = "/attachments/1/2/test.png";
     constexpr char keep_alive_header[] = "Connection: keep-alive\r\n";
