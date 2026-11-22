@@ -5,6 +5,22 @@
 
 namespace maicord {
 void test_cdn_response_storage(void (*check)(bool, const char*) noexcept) noexcept {
+    const bool retry_classes =
+        retryable_transport_error(CdnClientError::resolve) &&
+        retryable_transport_error(CdnClientError::connect) &&
+        retryable_transport_error(CdnClientError::send) &&
+        retryable_transport_error(CdnClientError::receive) &&
+        !retryable_transport_error(CdnClientError::tls) &&
+        !retryable_transport_error(CdnClientError::response) &&
+        !retryable_transport_error(CdnClientError::timeout) &&
+        !retryable_transport_error(CdnClientError::cancelled);
+    const u32 retry_one = transport_retry_delay_ms(1, 0x123456789ABCDEF0ull);
+    const u32 retry_two = transport_retry_delay_ms(2, 0x123456789ABCDEF0ull);
+    check(retry_classes && retry_one >= 250 && retry_one < 400 &&
+              retry_two >= 500 && retry_two < 650 &&
+              transport_retry_delay_ms(0, 1) == 0 &&
+              transport_retry_delay_ms(3, 1) == 0,
+          "cdn_transport_retry_policy_is_bounded_exponential_and_excludes_permanent_failures");
     constexpr char audio_head[] = "HTTP/1.1 200 OK\r\nContent-Length: 120\r\nContent-Type: audio/ogg\r\n\r\n";
     constexpr char codec_head[] = "HTTP/1.1 200 OK\r\nContent-Length: 120\r\nContent-Type: audio/ogg; codecs=opus\r\n\r\n";
     const auto audio_policy = validate_static_image_response(CdnImageType::ogg_opus,
