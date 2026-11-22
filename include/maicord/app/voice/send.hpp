@@ -20,10 +20,8 @@ struct VoiceSendPacket {
     u64 frame; // Capture frame index: the RTP timestamp is base + frame * 960.
     u16 bytes;
     VoiceTransmitAction action;
-    u16 monitor_samples; // Interleaved stereo PCM samples decoded from this exact Opus packet.
-    bool monitor_test;   // A settings test frame must never leak into a later call.
+    bool monitor_test; // A settings test frame must never leak into a later call.
     u8 opus[kOpusEncoderMaximumPacketBytes];
-    i16 monitor_pcm[kVoiceFrameSamples * 2];
 };
 // Worker -> capture thread: one word, which the capture thread reads once per frame without a lock.
 struct VoiceSendControl {
