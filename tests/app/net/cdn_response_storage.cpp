@@ -22,6 +22,39 @@ void test_cdn_response_storage(void (*check)(bool, const char*) noexcept) noexce
               transport_retry_delay_ms(3, 1) == 0,
           "cdn_transport_retry_policy_is_bounded_exponential_and_excludes_permanent_failures");
 
+    // Drive the production drain/retry state machine without opening a socket.
+    CdnClient retry_client{};
+    CdnClientRuntime retry_runtime{};
+    retry_client.request_state = request_state_active;
+    retry_runtime.command.request_id = 0x123456789ABCDEF0ull;
+    retry_runtime.deadline_ms = 10'000;
+    retry_runtime.pending_error = CdnClientError::receive;
+    retry_runtime.pending_native_error = 121; // ERROR_SEM_TIMEOUT
+    retry_runtime.draining = true;
+    const auto first_retry = finish_drain(&retry_client, &retry_runtime, 1'000);
+    const u64 first_retry_at = retry_runtime.retry_at_ms;
+    const bool first_retry_valid =
+        first_retry.wait_milliseconds == first_retry_at - 1'000 &&
+        retry_runtime.retry_attempts == 1 && first_retry_at > 1'000 &&
+        first_retry_at < retry_runtime.deadline_ms && retry_runtime.deadline_ms == 10'000 &&
+        retry_runtime.pending_error == CdnClientError::none &&
+        retry_runtime.pending_native_error == 0 && !retry_runtime.draining &&
+        retry_client.request_state == request_state_active;
+    retry_runtime.pending_error = CdnClientError::receive;
+    retry_runtime.pending_native_error = 121;
+    retry_runtime.draining = true;
+    const auto second_retry = finish_drain(&retry_client, &retry_runtime, first_retry_at);
+    const bool second_retry_valid =
+        second_retry.wait_milliseconds == retry_runtime.retry_at_ms - first_retry_at &&
+        retry_runtime.retry_attempts == 2 &&
+        retry_runtime.retry_at_ms > first_retry_at &&
+        retry_runtime.retry_at_ms < retry_runtime.deadline_ms &&
+        retry_runtime.deadline_ms == 10'000 &&
+        retry_client.request_state == request_state_active;
+    check(first_retry_valid && second_retry_valid,
+          "cdn_transport_failure_retries_twice_without_extending_request_deadline");
+
+
     constexpr char target[] = "/attachments/1/2/test.png";
     constexpr char keep_alive_header[] = "Connection: keep-alive\r\n";
     constexpr char close_header[] = "Connection: close\r\n";
