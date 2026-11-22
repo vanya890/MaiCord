@@ -391,6 +391,10 @@ static constexpr UiSettingsSchemaNode voice_nodes[]{
          utf8_literal("Sound above the marker is sent. The bar shows your microphone level."),
          utf8_literal("vad threshold level meter mic test"), SettingBinding::voice_sensitivity,
          {decibel_labels.values, 101}, none, {}, dynamic),
+    node(utf8_literal("voice.self_monitor"), K::toggle, utf8_literal("Hear my microphone"),
+         utf8_literal("Play back the processed Opus audio MaiCord sends, including stereo channels and voice activity. "
+                      "Use headphones to avoid acoustic feedback."),
+         utf8_literal("microphone test monitor sidetone loopback opus stereo"), SettingBinding::voice_self_monitor),
     node(utf8_literal("voice.push_to_talk_key"), K::action, utf8_literal("Push to Talk Keybind"),
          utf8_literal("Hold this key to talk, even while MaiCord is in the background."),
          utf8_literal("ptt keybind hotkey key shortcut"), SettingBinding::voice_push_to_talk_key, {}, none,
