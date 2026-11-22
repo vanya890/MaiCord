@@ -225,8 +225,15 @@ bool consume_response(void* opaque, const CdnClientResponse& response,
             auto failure = result(AccountMediaRequestState::failed,
                                   response.transport_ok() ? AccountMediaError::http : AccountMediaError::client);
             failure.client_error = response.error;
-            failure.client_native_error = response.native_error;
             failure.http_error = response.http_error;
+            if (!response.transport_ok()) {
+            LogEvent("cdn_media_transport_failure")
+                .field("request_id", response.request_id)
+                .field("client_error", static_cast<u64>(response.error))
+                .field("client_native_error", response.native_error)
+                .field("http_error", static_cast<u64>(response.http_error))
+                .write(LogLevel::warning, "media");
+            }
             return fail(failure);
         }
         // The server ignored Range and sent the whole bounded entity.
@@ -235,8 +242,13 @@ bool consume_response(void* opaque, const CdnClientResponse& response,
         AccountMediaRequestResult failure =
             result(AccountMediaRequestState::failed, AccountMediaError::client);
         failure.client_error = response.error;
-        failure.client_native_error = response.native_error;
         failure.http_error = response.http_error;
+            LogEvent("cdn_media_transport_failure")
+                .field("request_id", response.request_id)
+                .field("client_error", static_cast<u64>(response.error))
+                .field("client_native_error", response.native_error)
+                .field("http_error", static_cast<u64>(response.http_error))
+                .write(LogLevel::warning, "media");
         return fail(failure);
     }
     const CdnResponseResult policy = cdn_client_response_policy(response);
