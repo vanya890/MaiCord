@@ -1,7 +1,7 @@
 name: CI
 run-name: MaiCord build (${{ github.event_name }})
 
-# Documentation, issue forms, repository metadata and the workflows this one never runs don't affect the build.
+# Build and test code changes on master, including forks; publication jobs are gated to the upstream repository below.
 on:
   push:
     branches: [master]
