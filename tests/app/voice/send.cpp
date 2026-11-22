@@ -309,6 +309,7 @@ void test_monitor(Check check) noexcept {
     send.capture_processing = false;
     send.monitor_output.runtime = &output_marker; // voice_audio_output_running() test seam.
     check(voice_send_open(&send), "Voice monitor: allocate stereo Opus sender and decoder");
+    write_release(&send.shared->monitor_enabled, 1);
 
     GatewayVoiceControl voice{};
     voice_send_drive(&send, nullptr, voice, false, nullptr, nullptr);
