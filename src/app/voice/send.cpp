@@ -143,7 +143,8 @@ void monitor_test_flush(VoiceSend& send) noexcept {
         if (read == static_cast<u32>(read_acquire(&shared->write)))
             break;
         const auto& packet = shared->packets[read % kVoiceSendQueue];
-        if (packet.monitor_test && send.applied.self_monitor && voice_audio_output_running(send.monitor_output))
+        if (packet.monitor_test && send.applied.self_monitor && shared->monitor_enabled &&
+            voice_audio_output_running(send.monitor_output))
             monitor_decode_enqueue(*shared, packet, true);
         write_release(&shared->read, static_cast<LONG>(read + 1));
     }
@@ -355,11 +356,14 @@ void voice_send_flush(VoiceSend* send, const VoiceSendTransport& t) noexcept {
                 if (sent == VoiceUdpMediaSend::accepted) {
                     ++send->sequence;
                     increment_single_writer(&send->sent_packets); // worker only; the UI status read is lock-free
-                    if (send->applied.self_monitor && voice_audio_output_running(send->monitor_output))
+                    if (send->applied.self_monitor && read_acquire(&s->monitor_enabled) &&
+                        voice_audio_output_running(send->monitor_output))
                         monitor_decode_enqueue(*s, packet, false); // Decode only after transport accepts this exact Opus payload.
-                } else if (sent == VoiceUdpMediaSend::invalid && voice_audio_output_running(send->monitor_output))
+                } else if (sent == VoiceUdpMediaSend::invalid && send->applied.self_monitor &&
+                           read_acquire(&s->monitor_enabled) && voice_audio_output_running(send->monitor_output))
                     monitor_decode_lost(*s);
-            } else if (send->applied.self_monitor && voice_audio_output_running(send->monitor_output))
+            } else if (send->applied.self_monitor && read_acquire(&s->monitor_enabled) &&
+                       voice_audio_output_running(send->monitor_output))
                 monitor_decode_lost(*s);
         }
         if (packet.action == VoiceTransmitAction::tail_end)
