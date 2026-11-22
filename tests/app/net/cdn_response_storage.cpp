@@ -21,6 +21,25 @@ void test_cdn_response_storage(void (*check)(bool, const char*) noexcept) noexce
               transport_retry_delay_ms(0, 1) == 0 &&
               transport_retry_delay_ms(3, 1) == 0,
           "cdn_transport_retry_policy_is_bounded_exponential_and_excludes_permanent_failures");
+
+    constexpr char target[] = "/attachments/1/2/test.png";
+    constexpr char keep_alive_header[] = "Connection: keep-alive\\r\\n";
+    constexpr char close_header[] = "Connection: close\\r\\n";
+    u8 request_head[kCdnMaximumRequestHeadBytes]{};
+    const auto keep_alive = write_static_cdn_get_request(
+        CdnImageType::png, CdnHost::cdn, {reinterpret_cast<const u8*>(target), sizeof(target) - 1},
+        {}, {request_head, sizeof(request_head)});
+    bool keep_alive_seen = false;
+    for (u32 i = 0; keep_alive.ok() && i + sizeof(keep_alive_header) - 1 <= keep_alive.bytes; ++i)
+        keep_alive_seen |= bytes_equal(request_head + i, keep_alive_header, sizeof(keep_alive_header) - 1);
+    const auto close = write_static_cdn_get_request(
+        CdnImageType::png, CdnHost::cdn, {reinterpret_cast<const u8*>(target), sizeof(target) - 1},
+        {}, {request_head, sizeof(request_head)}, {}, true);
+    bool close_seen = false;
+    for (u32 i = 0; close.ok() && i + sizeof(close_header) - 1 <= close.bytes; ++i)
+        close_seen |= bytes_equal(request_head + i, close_header, sizeof(close_header) - 1);
+    check(keep_alive.ok() && close.ok() && keep_alive_seen && close_seen,
+          "cdn_retry_request_uses_connection_close_without_changing_default_keep_alive");
     constexpr char audio_head[] = "HTTP/1.1 200 OK\r\nContent-Length: 120\r\nContent-Type: audio/ogg\r\n\r\n";
     constexpr char codec_head[] = "HTTP/1.1 200 OK\r\nContent-Length: 120\r\nContent-Type: audio/ogg; codecs=opus\r\n\r\n";
     const auto audio_policy = validate_static_image_response(CdnImageType::ogg_opus,
