@@ -195,6 +195,31 @@ void test_cdn_response_storage(void (*check)(bool, const char*) noexcept) noexce
     client.runtime = runtime;
     client.response_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     bool valid = client.response_event != nullptr;
+
+    constexpr char truncated_head[] = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n";
+    constexpr u8 partial_body[]{0x11, 0x22, 0x33, 0x44};
+    bool truncated_response_retryable = valid && http_response_decoder_initialize(
+        &runtime->response, {runtime->response_input, kResponseInputBytes},
+        {runtime->response_head, kCdnMaximumResponseHeaderBytes},
+        {runtime->response_body, 1024}, kCdnMaximumResponseHeaderBytes, kCdnMaximumResponseFields);
+    runtime->response_callback_failed = false;
+    if (truncated_response_retryable) {
+        const auto head_action = response_plaintext(
+            runtime, {reinterpret_cast<const u8*>(truncated_head), sizeof(truncated_head) - 1}, false);
+        const auto body_action = response_plaintext(runtime, {partial_body, sizeof(partial_body)}, false);
+        const auto eof_action = response_plaintext(runtime, {nullptr, 0}, true);
+        truncated_response_retryable =
+            head_action == TlsStreamReadAction::continue_read &&
+            body_action == TlsStreamReadAction::continue_read &&
+            eof_action == TlsStreamReadAction::continue_read &&
+            !runtime->response_callback_failed &&
+            runtime->response_step.error == HttpResponseDecoderError::unexpected_close &&
+            runtime->response_step.state == HttpResponseDecoderState::failed &&
+            runtime->response.body_bytes == sizeof(partial_body);
+    }
+    check(truncated_response_retryable,
+          "cdn_truncated_http_body_eof_remains_a_retryable_transport_failure");
+
     u8 chunk[16 * 1024];
     for (auto& byte : chunk)
         byte = 0xA5;

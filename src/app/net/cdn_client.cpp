@@ -437,6 +437,11 @@ TlsStreamReadAction response_plaintext(void* opaque, ConstSlice<u8> plaintext, b
         runtime->storage_committed_bytes = required;
     }
     runtime->response_step = http_response_decoder_feed(&runtime->response, plaintext, peer_closed);
+    if (peer_closed && runtime->response_step.error == HttpResponseDecoderError::unexpected_close) {
+        // The decoder distinguishes a truncated message from malformed HTTP. Let tls_stream
+        // report this premature EOF as TlsStreamError::receive so the bounded GET retry can run.
+        return TlsStreamReadAction::continue_read;
+    }
     if (!runtime->response_step.ok() ||
         (runtime->response_step.state == HttpResponseDecoderState::complete &&
          runtime->response_step.extra_bytes != 0)) {
@@ -445,10 +450,6 @@ TlsStreamReadAction response_plaintext(void* opaque, ConstSlice<u8> plaintext, b
     }
     if (runtime->response_step.state == HttpResponseDecoderState::complete) {
         return TlsStreamReadAction::complete;
-    }
-    if (peer_closed) {
-        runtime->response_callback_failed = true;
-        return TlsStreamReadAction::reject;
     }
     return TlsStreamReadAction::continue_read;
 }
