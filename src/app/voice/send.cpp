@@ -69,7 +69,6 @@ void process(VoiceSend& send, u64 now_us) noexcept {
         packet.frame = index;
         packet.action = action;
         packet.bytes = 0;
-        packet.monitor_samples = 0;
         packet.monitor_test = c.monitor && c.test_monitor;
         if (action == VoiceTransmitAction::start || action == VoiceTransmitAction::voice)
             packet.bytes = static_cast<u16>(opus_encode(&s.encoder, s.frame, packet.opus));
@@ -81,21 +80,6 @@ void process(VoiceSend& send, u64 now_us) noexcept {
         if (!packet.bytes) {
             copy_bytes(packet.opus, kVoiceSilenceFrame, sizeof(kVoiceSilenceFrame));
             packet.bytes = sizeof(kVoiceSilenceFrame);
-        }
-        if (c.monitor) {
-            const u32 decoded = opus_decode(&s.monitor_decoder, {packet.opus, packet.bytes},
-                                            {s.monitor_frame, frame_samples});
-            if (decoded != kVoiceFrameSamples)
-                clear_bytes(s.monitor_frame, frame_samples * static_cast<u32>(sizeof(i16)));
-            for (u32 i = 0; i < kVoiceFrameSamples; ++i) {
-                if (s.framer.channels == 2) {
-                    packet.monitor_pcm[i * 2] = s.monitor_frame[i * 2];
-                    packet.monitor_pcm[i * 2 + 1] = s.monitor_frame[i * 2 + 1];
-                } else {
-                    packet.monitor_pcm[i * 2] = packet.monitor_pcm[i * 2 + 1] = s.monitor_frame[i];
-                }
-            }
-            packet.monitor_samples = kVoiceFrameSamples * 2;
         }
         InterlockedExchange(&s.write, static_cast<LONG>(write + 1));
         queued = true;
@@ -117,17 +101,43 @@ void monitor_render(void* context, Slice<i16> pcm, u64) noexcept {
         pcm[i] = shared->monitor_samples[(read + i) & (kVoiceMonitorSampleCapacity - 1)];
     write_release(&shared->monitor_read, static_cast<LONG>(read + count));
 }
-void monitor_enqueue(VoiceSendShared& shared, const VoiceSendPacket& packet) noexcept {
-    const u32 count = packet.monitor_samples;
-    if (!count)
+void monitor_enqueue(VoiceSendShared& shared, ConstSlice<i16> pcm, u32 frames, u8 channels) noexcept {
+    const u32 count = frames * 2;
+    if (!frames || !pcm.data || (channels != 1 && channels != 2))
         return;
     const u32 read = static_cast<u32>(read_acquire(&shared.monitor_read));
     const u32 write = static_cast<u32>(read_acquire(&shared.monitor_write));
     if (count > kVoiceMonitorSampleCapacity - (write - read))
         return; // Drop a whole frame rather than block either real-time thread.
-    for (u32 i = 0; i < count; ++i)
-        shared.monitor_samples[(write + i) & (kVoiceMonitorSampleCapacity - 1)] = packet.monitor_pcm[i];
+    for (u32 i = 0; i < frames; ++i) {
+        const i16 left = pcm[i * channels];
+        const i16 right = channels == 2 ? pcm[i * 2 + 1] : left;
+        shared.monitor_samples[(write + i * 2) & (kVoiceMonitorSampleCapacity - 1)] = left;
+        shared.monitor_samples[(write + i * 2 + 1) & (kVoiceMonitorSampleCapacity - 1)] = right;
+    }
     write_release(&shared.monitor_write, static_cast<LONG>(write + count));
+}
+void monitor_decode_enqueue(VoiceSendShared& shared, const VoiceSendPacket& packet, bool test_mode) noexcept {
+    if (!shared.monitor_decoder_active || shared.monitor_decoder_test_mode != test_mode) {
+        opus_decoder_start(&shared.monitor_decoder, shared.framer.channels);
+        shared.monitor_decoder_active = true;
+        shared.monitor_decoder_test_mode = test_mode;
+    }
+    const u32 samples = kVoiceFrameSamples * shared.framer.channels;
+    const u32 frames = opus_decode(&shared.monitor_decoder, {packet.opus, packet.bytes},
+                                   {shared.monitor_frame, samples});
+    if (frames != kVoiceFrameSamples)
+        clear_bytes(shared.monitor_frame, samples * sizeof(i16));
+    monitor_enqueue(shared, {shared.monitor_frame, samples}, kVoiceFrameSamples, shared.framer.channels);
+}
+void monitor_decode_lost(VoiceSendShared& shared) noexcept {
+    if (!shared.monitor_decoder_active || shared.monitor_decoder_test_mode)
+        return;
+    const u32 samples = kVoiceFrameSamples * shared.framer.channels;
+    const u32 frames = opus_decode_lost(&shared.monitor_decoder, {}, kVoiceFrameSamples,
+                                         {shared.monitor_frame, samples});
+    if (frames == kVoiceFrameSamples)
+        monitor_enqueue(shared, {shared.monitor_frame, samples}, frames, shared.framer.channels);
 }
 void monitor_test_flush(VoiceSend& send) noexcept {
     auto* shared = send.shared;
@@ -137,7 +147,7 @@ void monitor_test_flush(VoiceSend& send) noexcept {
             break;
         const auto& packet = shared->packets[read % kVoiceSendQueue];
         if (packet.monitor_test && voice_audio_output_running(send.monitor_output))
-            monitor_enqueue(*shared, packet);
+            monitor_decode_enqueue(*shared, packet, true);
         write_release(&shared->read, static_cast<LONG>(read + 1));
     }
 }
@@ -152,11 +162,13 @@ void monitor_output_configure(VoiceSend& send, const VoiceAudioSettings& setting
         if (send.shared) {
             write_release(&send.shared->monitor_read, 0);
             write_release(&send.shared->monitor_write, 0);
+            send.shared->monitor_decoder_active = false;
         }
     }
     if (settings.self_monitor && send.shared && !voice_audio_output_running(send.monitor_output)) {
         write_release(&send.shared->monitor_read, 0);
         write_release(&send.shared->monitor_write, 0);
+        send.shared->monitor_decoder_active = false;
         if (voice_audio_output_start_device(&send.monitor_output, settings.output_device, monitor_render, &send))
             copy_bytes(send.monitor_output_device, settings.output_device, sizeof(send.monitor_output_device));
     }
@@ -336,8 +348,9 @@ void voice_send_flush(VoiceSend* send, const VoiceSendTransport& t) noexcept {
                     ++send->sequence;
                     increment_single_writer(&send->sent_packets); // worker only; the UI status read is lock-free
                     if (voice_audio_output_running(send->monitor_output))
-                        monitor_enqueue(*s, packet); // Play the decoded form of the exact accepted Opus payload.
-                }
+                        monitor_decode_enqueue(*s, packet, false); // Decode only after transport accepts this exact Opus payload.
+                } else if (sent == VoiceUdpMediaSend::invalid && voice_audio_output_running(send->monitor_output))
+                    monitor_decode_lost(*s);
             }
         }
         if (packet.action == VoiceTransmitAction::tail_end)
