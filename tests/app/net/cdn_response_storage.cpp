@@ -23,8 +23,8 @@ void test_cdn_response_storage(void (*check)(bool, const char*) noexcept) noexce
           "cdn_transport_retry_policy_is_bounded_exponential_and_excludes_permanent_failures");
 
     constexpr char target[] = "/attachments/1/2/test.png";
-    constexpr char keep_alive_header[] = "Connection: keep-alive\\r\\n";
-    constexpr char close_header[] = "Connection: close\\r\\n";
+    constexpr char keep_alive_header[] = "Connection: keep-alive\r\n";
+    constexpr char close_header[] = "Connection: close\r\n";
     u8 request_head[kCdnMaximumRequestHeadBytes]{};
     const auto keep_alive = write_static_cdn_get_request(
         CdnImageType::png, CdnHost::cdn, {reinterpret_cast<const u8*>(target), sizeof(target) - 1},
