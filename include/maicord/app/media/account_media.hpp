@@ -75,7 +75,6 @@ enum class AccountMediaVideoFailure : u8 {
 struct AccountMediaRequestResult {
     u64 retry_at_ms;
     CdnClientError client_error;
-    u32 client_native_error;
     CdnHttpError http_error;
     PngError png_error;
     WebpError webp_error;
