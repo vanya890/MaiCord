@@ -95,6 +95,9 @@ bool application_voice_settings_project(SettingBinding binding, UiSettingsContro
     }
     case SettingBinding::voice_auto_sensitivity:
         return !push_to_talk;
+    case SettingBinding::voice_self_monitor:
+        control->checked = application_voice_self_monitor();
+        return true;
     case SettingBinding::voice_sensitivity: {
         // Automatic mode shows (and locks) the threshold it chose.
         const auto status = application_voice_status();
@@ -138,6 +141,9 @@ bool application_voice_settings_activate(SettingBinding binding, bool checked, u
             copy_bytes(id, list.devices[choice - 1].id, kVoiceDeviceIdCharacters * sizeof(wchar_t));
         break;
     }
+    case SettingBinding::voice_self_monitor:
+        application_voice_set_self_monitor(checked);
+        return true;
     case SettingBinding::voice_push_to_talk_key:
         if (page.recorder.active)
             page.recorder.active = false;
@@ -169,6 +175,8 @@ bool application_voice_settings_activate(SettingBinding binding, bool checked, u
 void application_voice_settings_visible(bool visible) noexcept {
     if (page.visible == visible)
         return;
+    if (!visible)
+        application_voice_set_self_monitor(false);
     page.visible = visible;
     page.recorder.active = false;
     // Re-read endpoints each time the page opens (devices come and go).
