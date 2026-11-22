@@ -48,6 +48,7 @@ enum class SettingBinding : u16 {
     voice_push_to_talk_release,
     voice_processing,
     voice_stereo,
+    voice_self_monitor,
     voice_soundboard_volume,
     voice_soundboard_muted,
     // Voice & Video's connection sounds: the switch and their volume (voice.bin).
