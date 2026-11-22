@@ -143,7 +143,7 @@ void monitor_test_flush(VoiceSend& send) noexcept {
         if (read == static_cast<u32>(read_acquire(&shared->write)))
             break;
         const auto& packet = shared->packets[read % kVoiceSendQueue];
-        if (packet.monitor_test && send.applied.self_monitor && shared->monitor_enabled &&
+        if (packet.monitor_test && send.applied.self_monitor && read_acquire(&shared->monitor_enabled) &&
             voice_audio_output_running(send.monitor_output))
             monitor_decode_enqueue(*shared, packet, true);
         write_release(&shared->read, static_cast<LONG>(read + 1));
