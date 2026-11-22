@@ -32,13 +32,6 @@ void process(VoiceSend& send, u64 now_us) noexcept {
     const LONG64 word = read_acquire(&s.control);
     VoiceSendControl c;
     copy_bytes(&c, &word, sizeof(c));
-    if (c.monitor && !s.monitor_decoder_active) {
-        opus_decoder_start(&s.monitor_decoder, s.framer.channels);
-        s.monitor_decoder_active = true;
-    } else if (!c.monitor && s.monitor_decoder_active) {
-        opus_decoder_reset(&s.monitor_decoder);
-        s.monitor_decoder_active = false;
-    }
     const bool down = c.mode == VoiceInputMode::push_to_talk && key_down(c.key);
     bool queued = false;
     u64 index = 0;
