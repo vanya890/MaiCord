@@ -5,6 +5,7 @@
 #include "maicord/core/deadline.hpp"
 #include "maicord/core/memory.hpp"
 #include "maicord/core/time.hpp"
+#include "maicord/core/log_event.hpp"
 #include "maicord/platform/net/tls_stream.hpp"
 #include "maicord/protocol/http/http1.hpp"
 #include "maicord/protocol/media/embed_player.hpp"
@@ -30,6 +31,8 @@ inline constexpr u32 kCancelSignalValue = 0x43444E43u;
 inline constexpr u32 kMaximumRequestTimeoutMs = 10 * 60 * 1000;
 // A request may be slow, but a live transfer must make progress within this window.
 inline constexpr u32 kCdnTransportIdleTimeoutMs = 10 * 1000;
+inline constexpr u32 kCdnKeepAliveCooldownMs = 60 * 1000;
+inline constexpr u32 kCdnHostCooldownCount = static_cast<u32>(CdnHost::track_art) + 1;
 inline constexpr u32 kMaximumTransportRetries = 2;
 inline constexpr u32 kTransportRetryBaseDelayMs = 250;
 inline constexpr u32 kTransportRetryJitterMs = 150;
@@ -69,6 +72,7 @@ struct CdnClientRuntime {
     u64 idle_deadline_ms;
     u64 retry_at_ms;
     u64 transport_idle_since_ms;
+    u64 keep_alive_suppressed_until[kCdnHostCooldownCount];
     u32 allocation_bytes;
     u32 storage_committed_bytes;
     u32 response_capacity;
@@ -85,6 +89,8 @@ struct CdnClientRuntime {
     bool transport_ready;
     bool response_callback_failed;
     bool logical_reused_connection;
+    bool attempt_reused_connection;
+    bool force_close_connection;
     bool draining;
     bool stopping;
 };
@@ -175,6 +181,25 @@ const wchar_t* host_wide(CdnHost host) noexcept {
     case CdnHost::web_asset: return L"discord.com";
     case CdnHost::track_art: return L"i.ytimg.com";
     default: return nullptr;
+    }
+}
+
+bool host_keep_alive_suppressed(const CdnClientRuntime* runtime, CdnHost host,
+                                u64 now_ms) noexcept {
+    const u32 index = static_cast<u32>(host);
+    return host_wide(host) && index < kCdnHostCooldownCount &&
+           runtime->keep_alive_suppressed_until[index] > now_ms;
+}
+
+void suppress_host_keep_alive(CdnClientRuntime* runtime, CdnHost host,
+                              u64 now_ms) noexcept {
+    const u32 index = static_cast<u32>(host);
+    if (host_wide(host) && index < kCdnHostCooldownCount) {
+        runtime->keep_alive_suppressed_until[index] = deadline_after(now_ms, kCdnKeepAliveCooldownMs);
+        LogEvent("cdn_keep_alive_cooldown")
+            .field("host_id", static_cast<u64>(index))
+            .field("duration_ms", static_cast<u64>(kCdnKeepAliveCooldownMs))
+            .write(LogLevel::warning, "media");
     }
 }
 
@@ -300,6 +325,8 @@ void publish_completed(CdnClient* client, CdnClientRuntime* runtime, CdnClientEr
     runtime->idle_deadline_ms = 0;
     runtime->retry_at_ms = 0;
     runtime->retry_attempts = 0;
+    runtime->attempt_reused_connection = false;
+    runtime->force_close_connection = false;
     erase_command(runtime);
     increment_single_writer(&client->responses); // worker thread only
     InterlockedExchange(&client->request_state, request_state_ready);
@@ -315,6 +342,7 @@ void publish_request_error(CdnClient* client, CdnClientRuntime* runtime,
 }
 
 bool retryable_transport_error(CdnClientError error) noexcept;
+bool transport_retry_allowed(const CdnClient* client, const CdnClientRuntime* runtime) noexcept;
 u32 transport_retry_delay_ms(u32 attempt, u64 request_id) noexcept;
 
 void begin_drain(CdnClient* client, CdnClientRuntime* runtime, CdnClientError error,
@@ -340,15 +368,21 @@ NetworkWorkerStep finish_drain(CdnClient* client, CdnClientRuntime* runtime,
     if (runtime->stopping) return NetworkWorkerStep{INFINITE, true};
     // GET requests are safe to replay. Discard a partial response and retry on a
     // fresh TLS connection, without extending the original request deadline.
-    if (!runtime->response_callback_failed &&
-        read_acquire(&client->request_state) == request_state_active &&
-        runtime->retry_attempts < kMaximumTransportRetries &&
-        retryable_transport_error(runtime->pending_error)) {
+    if (transport_retry_allowed(client, runtime)) {
         const u32 attempt = runtime->retry_attempts + 1;
         const u32 delay_ms = transport_retry_delay_ms(attempt, runtime->command.request_id);
         const u64 retry_at = deadline_after(now_ms, delay_ms);
         if (runtime->deadline_ms != 0 && retry_at < runtime->deadline_ms) {
+            LogEvent("cdn_transport_retry")
+                .field("attempt", static_cast<u64>(attempt))
+                .field("reason", static_cast<u64>(runtime->pending_error))
+                .error("native_error", runtime->pending_native_error)
+                .field("delay_ms", static_cast<u64>(delay_ms))
+                .field("remaining_ms", runtime->deadline_ms - now_ms)
+                .field("reused_connection", runtime->attempt_reused_connection ? 1u : 0u)
+                .write(LogLevel::warning, "media");
             ++runtime->retry_attempts;
+            runtime->attempt_reused_connection = false;
             runtime->retry_at_ms = retry_at;
             runtime->idle_deadline_ms = 0;
             runtime->pending_error = CdnClientError::none;
@@ -455,6 +489,20 @@ void note_transport_progress(CdnClientRuntime* runtime, const NetworkCompletion&
         runtime->idle_deadline_ms = deadline_after(now_ms, kCdnTransportIdleTimeoutMs);
 }
 
+void note_reused_transport_failure(CdnClientRuntime* runtime, CdnClientError error,
+                                   u64 now_ms) noexcept {
+    if (runtime->attempt_reused_connection && runtime->retry_attempts == 0 &&
+        retryable_transport_error(error))
+        suppress_host_keep_alive(runtime, runtime->command.host, now_ms);
+}
+
+bool transport_retry_allowed(const CdnClient* client, const CdnClientRuntime* runtime) noexcept {
+    return !runtime->response_callback_failed &&
+           read_acquire(&client->request_state) == request_state_active &&
+           runtime->retry_attempts < kMaximumTransportRetries &&
+           retryable_transport_error(runtime->pending_error);
+}
+
 u32 transport_retry_delay_ms(u32 attempt, u64 request_id) noexcept {
     if (attempt == 0 || attempt > kMaximumTransportRetries) return 0;
     const u32 base_delay = kTransportRetryBaseDelayMs << (attempt - 1);
@@ -556,7 +604,7 @@ TlsStreamEvent begin_http_send(CdnClient* client, CdnClientRuntime* runtime) noe
         ConstSlice<u8>{runtime->request_target, runtime->command.target_bytes},
         ConstSlice<u8>{runtime->conditional_etag, runtime->command.etag_bytes},
         Slice<u8>{runtime->request_head, kRequestHeadBytes}, runtime->command.range,
-        runtime->retry_attempts != 0);
+        runtime->retry_attempts != 0 || runtime->force_close_connection);
     const u32 body_capacity = embed_audio_preview_limit(runtime->command.host)
         ? minimum(runtime->response_capacity, embed_audio_preview_limit(runtime->command.host))
         : embed_playlist_host(runtime->command.host)
@@ -593,8 +641,8 @@ TlsStreamEvent begin_exchange(CdnClient* client, CdnClientRuntime* runtime,
             same_provider = runtime->provider_host[i] == static_cast<wchar_t>(ascii_lower(location.host.data[i]));
         same_provider = same_provider && !runtime->provider_host[location.host.bytes];
     }
-    if (same_provider && runtime->transport_ready && runtime->transport_host == runtime->command.host &&
-        runtime->transport.state == TlsStreamState::ready) {
+    if (!runtime->force_close_connection && same_provider && runtime->transport_ready &&
+        runtime->transport_host == runtime->command.host && runtime->transport.state == TlsStreamState::ready) {
         return begin_http_send(client, runtime);
     }
     if (!initialize_transport(runtime, runtime->command.host)) {
@@ -625,7 +673,8 @@ bool finish_http_response(CdnClient* client, CdnClientRuntime* runtime, NetworkL
     runtime->transport_idle_since_ms = now_ms;
     ++runtime->connection_request_count;
     const bool reusable =
-        runtime->retry_attempts == 0 && runtime->response.connection_reusable &&
+        runtime->retry_attempts == 0 && !runtime->force_close_connection &&
+        runtime->response.connection_reusable &&
         runtime->transport.state == TlsStreamState::ready;
     if (runtime->policy.disposition == CdnResponseDisposition::redirect) {
         if (runtime->command.image_type == CdnImageType::lottie_json) {
@@ -648,6 +697,9 @@ bool finish_http_response(CdnClient* client, CdnClientRuntime* runtime, NetworkL
         ++runtime->redirects;
         const bool same_host = redirected.host == runtime->command.host;
         runtime->command.host = redirected.host;
+        runtime->attempt_reused_connection = reusable && same_host;
+        runtime->force_close_connection = runtime->retry_attempts != 0 ||
+            host_keep_alive_suppressed(runtime, runtime->command.host, now_ms);
         runtime->command.target_bytes = redirected.target_bytes;
         if (!reusable || !same_host) {
             close_transport(runtime);
@@ -675,8 +727,9 @@ bool drive_transport_event(CdnClient* client, CdnClientRuntime* runtime, Network
                             static_cast<u32>(runtime->response_step.error));
                 return false;
             }
-            begin_drain(client, runtime, transport_error(runtime, current.error), CdnHttpError::none,
-                        current.native_error);
+            const CdnClientError error = transport_error(runtime, current.error);
+            note_reused_transport_failure(runtime, error, now_ms);
+            begin_drain(client, runtime, error, CdnHttpError::none, current.native_error);
             return false;
         }
         if (current.kind == TlsStreamEventKind::waiting) {
@@ -733,9 +786,11 @@ void activate_request(CdnClient* client, CdnClientRuntime* runtime, NetworkLoop*
     runtime->retry_attempts = 0;
     runtime->redirects = 0;
     retire_idle_transport(runtime, now_ms);
-    runtime->logical_reused_connection = runtime->transport_ready &&
+    runtime->force_close_connection = host_keep_alive_suppressed(runtime, runtime->command.host, now_ms);
+    runtime->logical_reused_connection = !runtime->force_close_connection && runtime->transport_ready &&
                                          runtime->transport_host == runtime->command.host &&
                                          runtime->connection_request_count != 0;
+    runtime->attempt_reused_connection = runtime->logical_reused_connection;
     increment_single_writer(&client->requests);
     if (runtime->logical_reused_connection) {
         increment_single_writer(&client->reused_requests);
@@ -810,8 +865,9 @@ NetworkWorkerStep worker_handler(void* opaque, NetworkLoop* loop,
             if (runtime->draining) return finish_drain(client, runtime, event.now_ms);
         }
         if (runtime->idle_deadline_ms != 0 && event.now_ms >= runtime->idle_deadline_ms) {
-            begin_drain(client, runtime, transport_idle_error(runtime), CdnHttpError::none,
-                        WAIT_TIMEOUT);
+            const CdnClientError error = transport_idle_error(runtime);
+            note_reused_transport_failure(runtime, error, event.now_ms);
+            begin_drain(client, runtime, error, CdnHttpError::none, WAIT_TIMEOUT);
             return finish_drain(client, runtime, event.now_ms);
         }
         return NetworkWorkerStep{next_wait(runtime, event.now_ms), false};
