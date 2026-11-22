@@ -62,6 +62,11 @@ void test_cdn_response_storage(void (*check)(bool, const char*) noexcept) noexce
     const u32 retry_wait = next_wait(&idle_runtime, 1'000);
     idle_runtime.transport.state = TlsStreamState::reading;
     const bool idle_phase_error = transport_idle_error(&idle_runtime) == CdnClientError::receive;
+    idle_runtime.transport.state = TlsStreamState::handshake;
+    idle_runtime.transport.connection.send_pending = false;
+    const bool handshake_receive_error = transport_idle_error(&idle_runtime) == CdnClientError::receive;
+    idle_runtime.transport.connection.send_pending = true;
+    const bool handshake_send_error = transport_idle_error(&idle_runtime) == CdnClientError::send;
     NetworkCompletion progress{};
     progress.kind = NetworkOperationKind::receive;
     progress.connection = &idle_runtime.transport.connection;
@@ -74,7 +79,7 @@ void test_cdn_response_storage(void (*check)(bool, const char*) noexcept) noexce
     const u64 after_progress = idle_runtime.idle_deadline_ms;
     note_transport_progress(&idle_runtime, progress, 5'000);
     check(idle_wait == 3'000 && retry_wait == 1'500 && idle_phase_error &&
-              progress_resets_idle && idle_runtime.idle_deadline_ms == after_progress,
+              handshake_receive_error && handshake_send_error && progress_resets_idle && idle_runtime.idle_deadline_ms == after_progress,
           "cdn_transport_idle_deadline_tracks_only_real_progress_and_respects_request_deadline");
 
     constexpr char target[] = "/attachments/1/2/test.png";

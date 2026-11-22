@@ -431,7 +431,7 @@ CdnClientError transport_idle_error(const CdnClientRuntime* runtime) noexcept {
     case TlsStreamState::writing: return CdnClientError::send;
     case TlsStreamState::reading: return CdnClientError::receive;
     case TlsStreamState::handshake:
-        return runtime->transport.handshake_send ? CdnClientError::send : CdnClientError::receive;
+        return runtime->transport.connection.send_pending ? CdnClientError::send : CdnClientError::receive;
     default: return CdnClientError::receive;
     }
 }
