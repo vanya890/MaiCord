@@ -512,7 +512,8 @@ TlsStreamEvent begin_http_send(CdnClient* client, CdnClientRuntime* runtime) noe
         runtime->command.image_type, runtime->command.host,
         ConstSlice<u8>{runtime->request_target, runtime->command.target_bytes},
         ConstSlice<u8>{runtime->conditional_etag, runtime->command.etag_bytes},
-        Slice<u8>{runtime->request_head, kRequestHeadBytes}, runtime->command.range);
+        Slice<u8>{runtime->request_head, kRequestHeadBytes}, runtime->command.range,
+        runtime->retry_attempts != 0);
     const u32 body_capacity = embed_audio_preview_limit(runtime->command.host)
         ? minimum(runtime->response_capacity, embed_audio_preview_limit(runtime->command.host))
         : embed_playlist_host(runtime->command.host)
@@ -581,7 +582,8 @@ bool finish_http_response(CdnClient* client, CdnClientRuntime* runtime, NetworkL
     runtime->transport_idle_since_ms = now_ms;
     ++runtime->connection_request_count;
     const bool reusable =
-        runtime->response.connection_reusable && runtime->transport.state == TlsStreamState::ready;
+        runtime->retry_attempts == 0 && runtime->response.connection_reusable &&
+        runtime->transport.state == TlsStreamState::ready;
     if (runtime->policy.disposition == CdnResponseDisposition::redirect) {
         if (runtime->command.image_type == CdnImageType::lottie_json) {
             begin_drain(client, runtime, CdnClientError::redirect,
