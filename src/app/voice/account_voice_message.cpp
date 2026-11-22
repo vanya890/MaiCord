@@ -11,7 +11,7 @@ constexpr u32 kAccessDenied = 0x80070005u; // E_ACCESSDENIED: Windows microphone
 
 bool wasapi_start(void* self, const wchar_t* device, bool processing, VoiceAudioCaptureSink sink,
                   VoiceAudioCaptureTick tick, void* context) noexcept {
-    return voice_audio_capture_start(static_cast<VoiceAudioCapture*>(self), device, processing, sink, tick, context);
+    return voice_audio_capture_start(static_cast<VoiceAudioCapture*>(self), device, processing, 1, sink, tick, context);
 }
 void wasapi_stop(void* self) noexcept {
     voice_audio_capture_stop(static_cast<VoiceAudioCapture*>(self));
@@ -67,7 +67,9 @@ void fail(AccountVoiceMessage* v, VoiceMessageFailure failure, u32 native_error 
     v->native_error = native_error;
     ReleaseSRWLockExclusive(v->lock.native());
 }
-void sink(void* context, ConstSlice<i16> mono, u64) noexcept {
+void sink(void* context, ConstSlice<i16> mono, u8 channels, u64) noexcept {
+    if (channels != 1)
+        return;
     auto* v = static_cast<AccountVoiceMessage*>(context);
     AcquireSRWLockExclusive(v->lock.native());
     if (v->state == VoiceMessageState::recording && v->recorder.block)
