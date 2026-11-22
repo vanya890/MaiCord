@@ -225,6 +225,7 @@ bool consume_response(void* opaque, const CdnClientResponse& response,
             auto failure = result(AccountMediaRequestState::failed,
                                   response.transport_ok() ? AccountMediaError::http : AccountMediaError::client);
             failure.client_error = response.error;
+            failure.client_native_error = response.native_error;
             failure.http_error = response.http_error;
             return fail(failure);
         }
@@ -234,6 +235,7 @@ bool consume_response(void* opaque, const CdnClientResponse& response,
         AccountMediaRequestResult failure =
             result(AccountMediaRequestState::failed, AccountMediaError::client);
         failure.client_error = response.error;
+        failure.client_native_error = response.native_error;
         failure.http_error = response.http_error;
         return fail(failure);
     }
