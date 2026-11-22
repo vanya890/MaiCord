@@ -332,16 +332,10 @@ NetworkWorkerStep finish_drain(CdnClient* client, CdnClientRuntime* runtime,
     if (!runtime->response_callback_failed &&
         read_acquire(&client->request_state) == request_state_active &&
         runtime->retry_attempts < kMaximumTransportRetries &&
-        (runtime->pending_error == CdnClientError::resolve ||
-         runtime->pending_error == CdnClientError::connect ||
-         runtime->pending_error == CdnClientError::send ||
-         runtime->pending_error == CdnClientError::receive)) {
+        retryable_transport_error(runtime->pending_error)) {
         const u32 attempt = runtime->retry_attempts + 1;
-        const u32 base_delay = kTransportRetryBaseDelayMs << (attempt - 1);
-        const u32 jitter = static_cast<u32>(
-            (runtime->command.request_id ^ (runtime->command.request_id >> 32) ^
-             (static_cast<u64>(attempt) * 0x9E3779B97F4A7C15ull)) % kTransportRetryJitterMs);
-        const u64 retry_at = deadline_after(now_ms, base_delay + jitter);
+        const u32 delay_ms = transport_retry_delay_ms(attempt, runtime->command.request_id);
+        const u64 retry_at = deadline_after(now_ms, delay_ms);
         if (runtime->deadline_ms != 0 && retry_at < runtime->deadline_ms) {
             ++runtime->retry_attempts;
             runtime->retry_at_ms = retry_at;
@@ -411,6 +405,20 @@ TlsStreamReadAction response_plaintext(void* opaque, ConstSlice<u8> plaintext, b
         return TlsStreamReadAction::reject;
     }
     return TlsStreamReadAction::continue_read;
+}
+
+bool retryable_transport_error(CdnClientError error) noexcept {
+    return error == CdnClientError::resolve || error == CdnClientError::connect ||
+           error == CdnClientError::send || error == CdnClientError::receive;
+}
+
+u32 transport_retry_delay_ms(u32 attempt, u64 request_id) noexcept {
+    if (attempt == 0 || attempt > kMaximumTransportRetries) return 0;
+    const u32 base_delay = kTransportRetryBaseDelayMs << (attempt - 1);
+    const u32 jitter = static_cast<u32>(
+        (request_id ^ (request_id >> 32) ^
+         (static_cast<u64>(attempt) * 0x9E3779B97F4A7C15ull)) % kTransportRetryJitterMs);
+    return base_delay + jitter;
 }
 
 CdnClientError transport_error(const CdnClientRuntime* runtime,
