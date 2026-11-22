@@ -87,6 +87,10 @@ void monitor_render(void* context, Slice<i16> pcm, u64) noexcept {
     auto* shared = send.shared;
     if (!shared || !pcm.data || !pcm.count)
         return;
+    if (!read_acquire(&shared->monitor_enabled)) {
+        write_release(&shared->monitor_read, read_acquire(&shared->monitor_write));
+        return;
+    }
     const u32 read = static_cast<u32>(read_acquire(&shared->monitor_read));
     const u32 write = static_cast<u32>(read_acquire(&shared->monitor_write));
     const u32 count = minimum(pcm.count, write - read);
@@ -139,7 +143,7 @@ void monitor_test_flush(VoiceSend& send) noexcept {
         if (read == static_cast<u32>(read_acquire(&shared->write)))
             break;
         const auto& packet = shared->packets[read % kVoiceSendQueue];
-        if (packet.monitor_test && voice_audio_output_running(send.monitor_output))
+        if (packet.monitor_test && send.applied.self_monitor && voice_audio_output_running(send.monitor_output))
             monitor_decode_enqueue(*shared, packet, true);
         write_release(&shared->read, static_cast<LONG>(read + 1));
     }
@@ -147,7 +151,11 @@ void monitor_test_flush(VoiceSend& send) noexcept {
 void monitor_output_configure(VoiceSend& send, const VoiceAudioSettings& settings) noexcept {
     const bool running = voice_audio_output_running(send.monitor_output);
     const bool changed = running && !voice_device_id_equal(send.monitor_output_device, settings.output_device);
-    if (running && (!settings.self_monitor || changed)) {
+    const bool restart = running && settings.self_monitor && send.shared &&
+                         !read_acquire(&send.shared->monitor_enabled);
+    if (running && (!settings.self_monitor || changed || restart)) {
+        if (send.shared)
+            write_release(&send.shared->monitor_enabled, 0);
         voice_audio_output_stop(&send.monitor_output);
         if (voice_audio_output_running(send.monitor_output))
             return; // A wedged output driver still owns the shared queue.
@@ -162,8 +170,11 @@ void monitor_output_configure(VoiceSend& send, const VoiceAudioSettings& setting
         write_release(&send.shared->monitor_read, 0);
         write_release(&send.shared->monitor_write, 0);
         send.shared->monitor_decoder_active = false;
+        write_release(&send.shared->monitor_enabled, 1);
         if (voice_audio_output_start_device(&send.monitor_output, settings.output_device, monitor_render, &send))
             copy_bytes(send.monitor_output_device, settings.output_device, sizeof(send.monitor_output_device));
+        else
+            write_release(&send.shared->monitor_enabled, 0);
     }
 }
 
@@ -236,6 +247,8 @@ bool voice_send_open(VoiceSend* send) noexcept {
 }
 
 void voice_send_close(VoiceSend* send) noexcept {
+    if (send->shared)
+        write_release(&send->shared->monitor_enabled, 0);
     voice_audio_output_stop(&send->monitor_output);
     if (voice_audio_output_running(send->monitor_output) || !send->shared)
         return;
@@ -340,7 +353,7 @@ void voice_send_flush(VoiceSend* send, const VoiceSendTransport& t) noexcept {
                 if (sent == VoiceUdpMediaSend::accepted) {
                     ++send->sequence;
                     increment_single_writer(&send->sent_packets); // worker only; the UI status read is lock-free
-                    if (voice_audio_output_running(send->monitor_output))
+                    if (send->applied.self_monitor && voice_audio_output_running(send->monitor_output))
                         monitor_decode_enqueue(*s, packet, false); // Decode only after transport accepts this exact Opus payload.
                 } else if (sent == VoiceUdpMediaSend::invalid && voice_audio_output_running(send->monitor_output))
                     monitor_decode_lost(*s);
