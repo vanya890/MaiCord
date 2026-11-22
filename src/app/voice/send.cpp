@@ -359,7 +359,8 @@ void voice_send_flush(VoiceSend* send, const VoiceSendTransport& t) noexcept {
                         monitor_decode_enqueue(*s, packet, false); // Decode only after transport accepts this exact Opus payload.
                 } else if (sent == VoiceUdpMediaSend::invalid && voice_audio_output_running(send->monitor_output))
                     monitor_decode_lost(*s);
-            }
+            } else if (send->applied.self_monitor && voice_audio_output_running(send->monitor_output))
+                monitor_decode_lost(*s);
         }
         if (packet.action == VoiceTransmitAction::tail_end)
             send->speaking_off_pending = send->speaking_on;
