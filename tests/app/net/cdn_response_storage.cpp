@@ -30,6 +30,7 @@ void test_cdn_response_storage(void (*check)(bool, const char*) noexcept) noexce
     retry_runtime.deadline_ms = 10'000;
     retry_runtime.pending_error = CdnClientError::receive;
     retry_runtime.pending_native_error = 121; // ERROR_SEM_TIMEOUT
+    retry_runtime.response.body_bytes = 64; // A partially received response must not survive a retry.
     retry_runtime.draining = true;
     const auto first_retry = finish_drain(&retry_client, &retry_runtime, 1'000);
     const u64 first_retry_at = retry_runtime.retry_at_ms;
@@ -39,6 +40,7 @@ void test_cdn_response_storage(void (*check)(bool, const char*) noexcept) noexce
         first_retry_at < retry_runtime.deadline_ms && retry_runtime.deadline_ms == 10'000 &&
         retry_runtime.pending_error == CdnClientError::none &&
         retry_runtime.pending_native_error == 0 && !retry_runtime.draining &&
+        retry_runtime.response.body_bytes == 0 &&
         retry_client.request_state == request_state_active;
     retry_runtime.pending_error = CdnClientError::receive;
     retry_runtime.pending_native_error = 121;
@@ -53,6 +55,17 @@ void test_cdn_response_storage(void (*check)(bool, const char*) noexcept) noexce
         retry_client.request_state == request_state_active;
     check(first_retry_valid && second_retry_valid,
           "cdn_transport_failure_retries_twice_without_extending_request_deadline");
+    retry_runtime.pending_error = CdnClientError::receive;
+    const bool retry_cap_enforced = !transport_retry_allowed(&retry_client, &retry_runtime);
+    retry_runtime.retry_attempts = 0;
+    retry_runtime.response_callback_failed = true;
+    const bool callback_failure_not_retried = !transport_retry_allowed(&retry_client, &retry_runtime);
+    retry_runtime.response_callback_failed = false;
+    retry_client.request_state = request_state_cancel_active;
+    const bool cancellation_not_retried = !transport_retry_allowed(&retry_client, &retry_runtime);
+    retry_client.request_state = request_state_active;
+    check(retry_cap_enforced && callback_failure_not_retried && cancellation_not_retried,
+          "cdn_transport_retry_policy_rejects_exhaustion_callback_failure_and_cancellation");
 
     CdnClientRuntime idle_runtime{};
     idle_runtime.deadline_ms = 20'000;
@@ -81,6 +94,27 @@ void test_cdn_response_storage(void (*check)(bool, const char*) noexcept) noexce
     check(idle_wait == 3'000 && retry_wait == 1'500 && idle_phase_error &&
               handshake_receive_error && handshake_send_error && progress_resets_idle && idle_runtime.idle_deadline_ms == after_progress,
           "cdn_transport_idle_deadline_tracks_only_real_progress_and_respects_request_deadline");
+
+    CdnClientRuntime cooldown_runtime{};
+    cooldown_runtime.command.host = CdnHost::cdn;
+    cooldown_runtime.attempt_reused_connection = true;
+    note_reused_transport_failure(&cooldown_runtime, CdnClientError::receive, 1'000);
+    const bool cooldown_active = host_keep_alive_suppressed(&cooldown_runtime, CdnHost::cdn, 1'000) &&
+                                 host_keep_alive_suppressed(&cooldown_runtime, CdnHost::cdn, 60'999);
+    const bool cooldown_is_host_scoped =
+        !host_keep_alive_suppressed(&cooldown_runtime, CdnHost::media, 1'000);
+    const bool cooldown_expires =
+        !host_keep_alive_suppressed(&cooldown_runtime, CdnHost::cdn, 61'000);
+    const bool dynamic_hosts_excluded =
+        !host_keep_alive_suppressed(&cooldown_runtime, CdnHost::google_video, 1'000);
+    CdnClientRuntime fresh_runtime{};
+    fresh_runtime.command.host = CdnHost::cdn;
+    note_reused_transport_failure(&fresh_runtime, CdnClientError::receive, 1'000);
+    const bool fresh_connection_not_suppressed =
+        !host_keep_alive_suppressed(&fresh_runtime, CdnHost::cdn, 1'000);
+    check(cooldown_active && cooldown_is_host_scoped && cooldown_expires && dynamic_hosts_excluded &&
+              fresh_connection_not_suppressed,
+          "cdn_keep_alive_suppression_is_host_scoped_bounded_and_limited_to_static_hosts");
 
     constexpr char target[] = "/attachments/1/2/test.png";
     constexpr char keep_alive_header[] = "Connection: keep-alive\r\n";
