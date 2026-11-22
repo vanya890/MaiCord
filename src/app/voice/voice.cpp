@@ -42,7 +42,7 @@ struct VoiceUi {
     u64 pushed_user;
     u64 status_at_ms;
     u64 menu_user;
-    bool loaded, dirty, monitor, mute_before_deafen, menu_dragging;
+    bool loaded, dirty, monitor, self_monitor, mute_before_deafen, menu_dragging;
     VoiceSaveWait save_wait;
     VoiceConnectionSoundTracker sound;
     char menu_label[48];
@@ -97,6 +97,7 @@ void push() noexcept {
         return;
     VoiceAudioSettings settings = voice.preferences.audio;
     settings.monitor = voice.monitor;
+    settings.self_monitor = voice.self_monitor;
     const u64 user = g_app.account_ui ? g_app.account_ui->voice_session.user_id : 0;
     if (!voice.dirty && h.instance == voice.pushed_instance && user == voice.pushed_user)
         return;
@@ -579,6 +580,18 @@ void application_voice_set_monitor(bool enabled) noexcept {
     voice.dirty = true;
     voice.status_at_ms = 0;
     push();
+}
+
+void application_voice_set_self_monitor(bool enabled) noexcept {
+    if (voice.self_monitor == enabled)
+        return;
+    voice.self_monitor = enabled;
+    voice.dirty = true;
+    push();
+}
+
+bool application_voice_self_monitor() noexcept {
+    return voice.self_monitor;
 }
 
 VoiceAudioStatus application_voice_status() noexcept {
