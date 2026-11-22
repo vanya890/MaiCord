@@ -66,7 +66,9 @@ volatile LONG g_reset;        // 1 asks the sink to start the recording again; t
 volatile LONG g_sink_calls;
 volatile LONG g_largest_piece;
 
-void record_sink(void*, ConstSlice<i16> mono, u64) noexcept {
+void record_sink(void*, ConstSlice<i16> mono, u8 channels, u64) noexcept {
+    if (channels != 1)
+        return;
     InterlockedIncrement(&g_sink_calls);
     if (static_cast<LONG>(mono.count) > InterlockedCompareExchange(&g_largest_piece, 0, 0))
         InterlockedExchange(&g_largest_piece, static_cast<LONG>(mono.count));
@@ -645,7 +647,7 @@ MAICORD_TEST_ENTRY(maicord_pulse_loopback_entry) {
         skip("the null sink has no monitor source");
     devices(session);
     buffers(session);
-    check(voice_audio_capture_start(&capture, monitor_id, false, record_sink, record_tick, nullptr),
+    check(voice_audio_capture_start(&capture, monitor_id, false, 1, record_sink, record_tick, nullptr),
           "voice capture: the worker starts on the sink's monitor");
     check(wait_until([&]() noexcept { return voice_audio_capture_status(capture).state == VoiceCaptureState::capturing; }, 5000) &&
               voice_audio_capture_status(capture).native_error == 0,
