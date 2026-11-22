@@ -73,5 +73,7 @@ VoicePreferences& application_voice_preferences() noexcept;
 void application_voice_settings_changed(bool persist) noexcept;
 // Keeps the microphone open for the input meter while the page is visible.
 void application_voice_set_monitor(bool enabled) noexcept;
+void application_voice_set_self_monitor(bool enabled) noexcept;
+bool application_voice_self_monitor() noexcept;
 VoiceAudioStatus application_voice_status() noexcept;
 } // namespace maicord::app_detail
