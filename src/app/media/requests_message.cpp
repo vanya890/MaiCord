@@ -243,6 +243,7 @@ __declspec(noinline) void ApplicationMediaPump::log_message_media_failure(
                            static_cast<u64>(failure.state),
                            static_cast<u64>(failure.error),
                            static_cast<u64>(failure.client_error),
+                           failure.client_native_error,
                            static_cast<u64>(failure.http_error),
                            static_cast<u64>(failure.attachment_url_error),
                            static_cast<u64>(failure.media_url_error),
@@ -251,7 +252,7 @@ __declspec(noinline) void ApplicationMediaPump::log_message_media_failure(
                            static_cast<u64>(failure.webp_error),
                            static_cast<u64>(failure.jpeg_error)};
     LogEvent line(item);
-    line.fields("asset_kind\0asset_id\0request_state\0request_error\0client_error\0http_error\0attachment_url_error\0"
+    line.fields("asset_kind\0asset_id\0request_state\0request_error\0client_error\0client_native_error\0http_error\0attachment_url_error\0"
                 "media_url_error\0target_error\0png_error\0webp_error\0jpeg_error",
                 request);
     // The rarer decoders' errors only when they failed.
