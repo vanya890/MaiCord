@@ -212,8 +212,9 @@ void test_cdn_response_storage(void (*check)(bool, const char*) noexcept) noexce
             head_action == TlsStreamReadAction::continue_read &&
             body_action == TlsStreamReadAction::continue_read &&
             eof_action == TlsStreamReadAction::continue_read &&
-            !runtime->response_callback_failed && runtime->response_step.ok() &&
-            runtime->response_step.state == HttpResponseDecoderState::body &&
+            !runtime->response_callback_failed &&
+            runtime->response_step.error == HttpResponseDecoderError::unexpected_close &&
+            runtime->response_step.state == HttpResponseDecoderState::failed &&
             runtime->response.body_bytes == sizeof(partial_body);
     }
     check(truncated_response_retryable,
