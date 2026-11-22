@@ -307,6 +307,9 @@ void publish_request_error(CdnClient* client, CdnClientRuntime* runtime,
     publish_completed(client, runtime, error, http_error, native_error);
 }
 
+bool retryable_transport_error(CdnClientError error) noexcept;
+u32 transport_retry_delay_ms(u32 attempt, u64 request_id) noexcept;
+
 void begin_drain(CdnClient* client, CdnClientRuntime* runtime, CdnClientError error,
                  CdnHttpError http_error, u32 native_error) noexcept {
     if (runtime->draining || runtime->stopping) {
