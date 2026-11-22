@@ -447,8 +447,9 @@ TlsStreamReadAction response_plaintext(void* opaque, ConstSlice<u8> plaintext, b
         return TlsStreamReadAction::complete;
     }
     if (peer_closed) {
-        runtime->response_callback_failed = true;
-        return TlsStreamReadAction::reject;
+        // The HTTP message is incomplete, but this is a transport EOF rather than a parser failure.
+        // Let tls_stream report TlsStreamError::receive so the bounded retry policy can replay the GET.
+        return TlsStreamReadAction::continue_read;
     }
     return TlsStreamReadAction::continue_read;
 }
