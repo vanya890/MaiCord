@@ -367,6 +367,7 @@ void begin_drain(CdnClient* client, CdnClientRuntime* runtime, CdnClientError er
             .field("tls_status", static_cast<u64>(static_cast<u32>(runtime->transport.tls_status)))
             .field("tls_handshake_recorded", runtime->transport.handshake_step_recorded ? 1u : 0u)
             .field("tls_handshake_state", static_cast<u64>(runtime->transport.handshake_state))
+            .field("tls_handshake_error", static_cast<u64>(runtime->transport.handshake_error))
             .field("tls_handshake_native_status",
                    static_cast<u64>(static_cast<u32>(runtime->transport.handshake_native_status)))
             .field("tls_handshake_steps", static_cast<u64>(runtime->transport.handshake_steps))
