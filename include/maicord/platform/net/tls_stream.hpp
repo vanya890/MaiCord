@@ -99,6 +99,21 @@ struct TlsStream {
     u32 outstanding_operations;
     i32 tls_status;
     TlsHandshakeState after_tls_send;
+    // Credential-free handshake diagnostics, retained until the owner logs a transport failure.
+    u64 handshake_bytes_sent;
+    u64 handshake_bytes_received;
+    u32 handshake_steps;
+    u32 handshake_last_input_bytes;
+    u32 handshake_last_consumed;
+    u32 handshake_last_produced;
+    u32 client_hello_bytes;
+    u32 client_hello_bytes_sent;
+    i32 handshake_native_status;
+    TlsHandshakeState handshake_state;
+    bool handshake_step_recorded;
+    bool client_hello_generated;
+    bool client_hello_sent;
+    bool client_hello_pending;
     bool resolver_started;
     bool tls_initialized;
     bool handshake_send;
