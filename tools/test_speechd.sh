@@ -56,10 +56,10 @@ mkdir "$directory/config" "$directory/log"
 mkdir -m 700 "$directory/pulse"
 export XDG_RUNTIME_DIR="$directory/pulse"
 export PULSE_RUNTIME_PATH="$directory/pulse"
+pulse_started=1
 pulseaudio --daemonize=yes --exit-idle-time=-1 --disallow-exit --fail=yes -n \
     -L "module-native-protocol-unix auth-anonymous=1 socket=$directory/pulse/native" \
     -L "module-null-sink sink_name=maicord_speech_test" || { echo "Private PulseAudio did not start." >&2; exit 1; }
-pulse_started=1
 for _ in $(seq 1 50); do
     [ -S "$directory/pulse/native" ] && break
     sleep 0.1
