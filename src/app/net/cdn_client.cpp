@@ -336,6 +336,25 @@ void begin_drain(CdnClient* client, CdnClientRuntime* runtime, CdnClientError er
     runtime->pending_error = error;
     runtime->pending_http_error = http_error;
     runtime->pending_native_error = native_error;
+    // Capture the live transport state before close_transport() changes it to closing/closed.
+    // Keep this diagnostic credential-free: never include the request target or signed URL.
+    if (error != CdnClientError::cancelled && runtime->transport_initialized) {
+        LogEvent("cdn_transport_failure_phase")
+            .field("request_id", runtime->command.request_id)
+            .field("host", static_cast<u64>(runtime->command.host))
+            .field("error", static_cast<u64>(error))
+            .field("http_error", static_cast<u64>(http_error))
+            .field("transport_state", static_cast<u64>(runtime->transport.state))
+            .field("tls_status", static_cast<u64>(static_cast<u32>(runtime->transport.tls_status)))
+            .field("resolver_started", runtime->transport.resolver_started ? 1u : 0u)
+            .field("resolver_address_count", static_cast<u64>(runtime->transport.resolver.address_count))
+            .field("request_bytes", static_cast<u64>(runtime->request_bytes))
+            .field("committed_bytes", static_cast<u64>(runtime->committed_bytes))
+            .field("response_body_bytes", static_cast<u64>(runtime->response.body_bytes))
+            .field("reused_connection", runtime->attempt_reused_connection ? 1u : 0u)
+            .error("native_error", native_error)
+            .write(LogLevel::warning, "media");
+    }
     runtime->draining = true;
     publish_phase(client, CdnClientPhase::draining);
     close_transport(runtime);
