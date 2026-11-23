@@ -315,11 +315,12 @@ void test_monitor(Check check) noexcept {
     voice_send_drive(&send, nullptr, voice, false, nullptr, nullptr);
     Tone left{}, right{};
     u64 now = kStart;
-    feed_stereo(send, left, right, &now, 4, 14000, 3500);
     const VoiceSendTransport transport{&recorder, 7, kSsrc, recorder_ready, recorder_seal, recorder_send,
                                        recorder_speaking};
+    feed_stereo(send, left, right, &now, 4, 14000, 3500);
     voice_send_flush(&send, transport);
     const bool test_frames_not_sent = recorder.count == 0 && !voice_send_queued(send);
+    feed_stereo(send, left, right, &now, 4, 14000, 3500);
     voice_send_drive(&send, nullptr, voice, false, nullptr, nullptr);
     const u32 test_samples = static_cast<u32>(read_acquire(&send.shared->monitor_write));
     u64 test_left = 0, test_right = 0;
