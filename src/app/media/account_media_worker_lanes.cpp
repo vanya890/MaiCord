@@ -1,6 +1,8 @@
 #include "account_media_worker_internal.hpp"
 #include "maicord/core/scratch_pages.hpp"
 #include "maicord/core/intrinsics.hpp"
+#include "maicord/core/deadline.hpp"
+#include "maicord/core/log_event.hpp"
 #include "maicord/os/file.hpp"
 #include "maicord/app/media/embed_resolver.hpp"
 
