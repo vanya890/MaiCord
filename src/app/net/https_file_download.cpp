@@ -9,6 +9,7 @@
 #include "maicord/core/memory.hpp"
 #include "maicord/core/scratch_pages.hpp"
 #include "maicord/core/time.hpp"
+#include "maicord/core/deadline.hpp"
 #include "maicord/core/log_event.hpp"
 #include "maicord/protocol/media/cdn_url.hpp"
 
@@ -21,6 +22,7 @@ namespace maicord {
 namespace {
 // valid_path keeps this many units free after the path for the staged file's name.
 constexpr u32 kStageNameUnits = 64;
+constexpr u32 kHttpsFileDownloadIdleTimeoutMs = 30 * 1000;
 struct Runtime {
     TlsStream tls;
     StagedFile staged;
@@ -31,7 +33,7 @@ struct Runtime {
     SrwLock result_lock;
     Clock clock;
     i64 started;
-    u64 deadline, request_expected_bytes, expected_bytes, notify_at, retry_at_ms;
+    u64 deadline, idle_deadline_ms, request_expected_bytes, expected_bytes, notify_at, retry_at_ms;
     u32 retry_attempts;
     FileSnapshot destination;
     // The record that the TLS stream decrypted in place. The stream reads no more input while the
@@ -298,19 +300,34 @@ void start_attempt(HttpsFileDownload* owner, NetworkLoop* loop, Runtime* r) noex
     if (!http_response_stream_initialize(
             &r->response, {r->response_input, sizeof(r->response_input)}, r->expected_bytes,
             maximum_bytes(r), 16 * 1024, 64, attachment_download_parse_response_head, &r->policy)) {
-        drain(owner, r, HttpsFileDownloadError::http);
+        drain(owner, r, HttpsFileDownloadError::worker);
         return;
     }
     if (!tls_stream_initialize(&r->tls, r->host,
                                {{r->encrypted, sizeof(r->encrypted)},
                                 {r->handshake, sizeof(r->handshake)},
                                 {r->record, sizeof(r->record)}, true})) {
-        drain(owner, r, HttpsFileDownloadError::tls);
+        drain(owner, r, HttpsFileDownloadError::worker);
         return;
     }
     r->tls_initialized = true;
+    r->idle_deadline_ms = deadline_after(clock_monotonic_milliseconds(), kHttpsFileDownloadIdleTimeoutMs);
     phase(owner, HttpsFileDownloadPhase::connecting);
     drive(owner, r, tls_stream_begin_connect(&r->tls, loop));
+}
+void note_progress(Runtime* r, const NetworkCompletion& completion, u64 now_ms) noexcept {
+    if (!completion.succeeded || completion.stale)
+        return;
+    const bool resolved = completion.kind == NetworkOperationKind::resolve &&
+                          completion.resolver == &r->tls.resolver;
+    const bool socket_progress = completion.connection == &r->tls.connection &&
+        (completion.kind == NetworkOperationKind::connect ||
+         ((completion.kind == NetworkOperationKind::send || completion.kind == NetworkOperationKind::receive) &&
+          completion.transferred != 0));
+    const bool file_progress = completion.kind == NetworkOperationKind::file_write &&
+                               completion.file == &r->staged.file && completion.transferred != 0;
+    if (resolved || socket_progress || file_progress)
+        r->idle_deadline_ms = deadline_after(now_ms, kHttpsFileDownloadIdleTimeoutMs);
 }
 NetworkWorkerStep worker(void* context, NetworkLoop* loop, const NetworkWorkerEvent& event) noexcept {
     auto* owner = static_cast<HttpsFileDownload*>(context);
@@ -331,6 +348,7 @@ NetworkWorkerStep worker(void* context, NetworkLoop* loop, const NetworkWorkerEv
         drain(owner, r, HttpsFileDownloadError::worker, static_cast<u32>(event.poll.completion.native_error));
     } else if (event.kind == NetworkWorkerEventKind::completion && event.poll.completion.kind != NetworkOperationKind::signal) {
         const auto& completion = event.poll.completion;
+        note_progress(r, completion, event.now_ms);
         if (completion.kind == NetworkOperationKind::file_write && completion.file == &r->staged.file) {
             if (!r->draining && !r->published) {
                 if (completion.stale || !completion.succeeded || !completion.transferred || completion.transferred > r->write_bytes)
@@ -362,10 +380,14 @@ NetworkWorkerStep worker(void* context, NetworkLoop* loop, const NetworkWorkerEv
     if (!r->draining && !r->published && !r->retry_pending) {
         if (cancelled(owner)) drain(owner, r, HttpsFileDownloadError::cancelled, ERROR_OPERATION_ABORTED);
         else if (event.now_ms >= r->deadline) drain(owner, r, HttpsFileDownloadError::timeout, WAIT_TIMEOUT);
+        else if (!r->staged.file.pending && event.now_ms >= r->idle_deadline_ms)
+            drain(owner, r, HttpsFileDownloadError::timeout, WAIT_TIMEOUT);
     }
     if (r->draining || r->published || r->stopping) return finish(owner, r);
     const u64 now = clock_monotonic_milliseconds();
-    const u64 next = r->retry_pending ? minimum(r->retry_at_ms, r->deadline) : r->deadline;
+    u64 next = r->retry_pending ? minimum(r->retry_at_ms, r->deadline) : r->deadline;
+    if (!r->retry_pending && !r->staged.file.pending)
+        next = minimum(next, r->idle_deadline_ms);
     return {now >= next ? 0u : static_cast<u32>(minimum<u64>(next - now, 1000)), false};
 }
 // The worker has exited, so a stream that started has drained and retired its buffers. The rest is wiped as far as
