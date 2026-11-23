@@ -11,7 +11,7 @@ using namespace account_media_detail;
 namespace account_media_detail {
 
 inline constexpr u64 kAccountMediaTransportFailureRetryMs = 3'000;
-inline constexpr u64 kAccountMediaHttpFailureRetryMs = 10'000;
+inline constexpr u64 kAccountMediaProtocolFailureRetryMs = 10'000;
 
 // Transport failures have already exhausted the CDN client's bounded in-request
 // retries. Keep their negative cache short so a recovered route can refill the
@@ -21,19 +21,19 @@ inline u64 account_media_failure_retry_delay_ms(const AccountMediaRequestResult&
         switch (failure.client_error) {
         case CdnClientError::resolve:
         case CdnClientError::connect:
-        case CdnClientError::tls:
         case CdnClientError::send:
         case CdnClientError::receive:
         case CdnClientError::timeout:
             return kAccountMediaTransportFailureRetryMs;
+        case CdnClientError::tls:
         case CdnClientError::response:
-            return kAccountMediaHttpFailureRetryMs;
+            return kAccountMediaProtocolFailureRetryMs;
         default:
             break;
         }
     }
     if (failure.error == AccountMediaError::http)
-        return kAccountMediaHttpFailureRetryMs;
+        return kAccountMediaProtocolFailureRetryMs;
     return kAccountMediaFailureRetryMs;
 }
 
