@@ -759,10 +759,6 @@ void activate_request(CdnClient* client, CdnClientRuntime* runtime, NetworkLoop*
                                          runtime->transport_host == runtime->command.host &&
                                          runtime->connection_request_count != 0;
     runtime->attempt_reused_connection = runtime->logical_reused_connection;
-    increment_single_writer(&client->requests);
-    if (runtime->logical_reused_connection) {
-        increment_single_writer(&client->reused_requests);
-    }
     drive_transport_event(client, runtime, loop, begin_exchange(client, runtime, loop), now_ms);
 }
 
