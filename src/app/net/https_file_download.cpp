@@ -142,6 +142,7 @@ NetworkWorkerStep finish(HttpsFileDownload* owner, Runtime* r) noexcept {
                 r->notify_at = 0;
                 write_release(&owner->committed_bytes, 0);
                 phase(owner, HttpsFileDownloadPhase::opening);
+                event_set(owner->notification);
                 return {delay, false};
             }
         }
@@ -313,6 +314,7 @@ void start_attempt(HttpsFileDownload* owner, NetworkLoop* loop, Runtime* r) noex
     r->tls_initialized = true;
     r->idle_deadline_ms = deadline_after(clock_monotonic_milliseconds(), kHttpsFileDownloadIdleTimeoutMs);
     phase(owner, HttpsFileDownloadPhase::connecting);
+    event_set(owner->notification);
     drive(owner, r, tls_stream_begin_connect(&r->tls, loop));
 }
 void note_progress(Runtime* r, const NetworkCompletion& completion, u64 now_ms) noexcept {
