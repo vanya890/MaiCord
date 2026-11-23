@@ -78,7 +78,7 @@ void test_https_file_download(void (*check)(bool, const char*) noexcept) noexcep
         !retryable_failure(HttpsFileDownloadError::http, 302) &&
         !retryable_failure(HttpsFileDownloadError::http, 429) &&
         !retryable_failure(HttpsFileDownloadError::file_write, 200) &&
-        !retryable_failure(HttpsFileDownloadError::timeout, 0) &&
+        retryable_failure(HttpsFileDownloadError::timeout, 0) &&
         !retryable_failure(HttpsFileDownloadError::cancelled, 0);
     const u32 retry_one = retry_delay_ms(1, 0x123456789ABCDEF0ull);
     const u32 retry_two = retry_delay_ms(2, 0x123456789ABCDEF0ull);
