@@ -45,7 +45,8 @@ struct HttpsFileDownload {
 // UI-owned start/status/cancel/release. URL and absolute path are copied before
 // return. source_channel_id is the signed attachment's CDN owner (the original
 // channel for a forwarded snapshot). expected_bytes==0 is an empty file.
-// Retry only transient TLS failures and malformed/truncated successful or server-error responses.
+// The owning account must fence its scope before start and cancel on account replacement.
+// Retry only transient TLS/idle-timeout failures and malformed/truncated successful or server-error responses.
 // Redirects, credentials, decoding and automatic execution remain unsupported.
 namespace https_file_download_detail {
 inline constexpr u32 kMaximumRetries = 2;
@@ -63,8 +64,7 @@ constexpr u32 retry_delay_ms(u32 attempt, u64 jitter_seed) noexcept {
 }
 } // namespace https_file_download_detail
 
-// The owning
-// account must fence its scope before start and cancel on account replacement.
+//
 // Existing destinations require explicit overwrite consent and a matching
 // chooser snapshot, checked before staging and again immediately before commit.
 HttpsFileDownloadError https_file_download_start(HttpsFileDownload* download,
