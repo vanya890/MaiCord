@@ -74,6 +74,7 @@ void test_https_file_download(void (*check)(bool, const char*) noexcept) noexcep
         retryable_failure(HttpsFileDownloadError::http, 0) &&
         retryable_failure(HttpsFileDownloadError::http, 200) &&
         retryable_failure(HttpsFileDownloadError::http, 503) &&
+        !retryable_failure(HttpsFileDownloadError::http, 600) &&
         !retryable_failure(HttpsFileDownloadError::http, 404) &&
         !retryable_failure(HttpsFileDownloadError::http, 302) &&
         !retryable_failure(HttpsFileDownloadError::http, 429) &&
