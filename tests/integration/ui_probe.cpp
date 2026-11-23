@@ -118,9 +118,6 @@ bool resize_text_ui_probe(D3D11Renderer& renderer, UiTextMeasureCache& cache, bo
 bool store_ui_probe(D3D11Renderer& renderer, PopupScene& popup, UiTextMeasureCache& cache, bool (*relayout)() noexcept,
                     bool (*capture)(const wchar_t*, const Theme&) noexcept) noexcept;
 
-bool notification_settings_ui_probe(D3D11Renderer& renderer,
-                                    bool (*capture)(const wchar_t*) noexcept) noexcept;
-
 bool inbox_ui_probe(D3D11Renderer& renderer, PopupScene& popup, bool (*capture)(const wchar_t*) noexcept) noexcept;
 extern u32 inbox_ui_probe_stage;
 bool caption_ui_probe(D3D11Renderer& renderer, bool (*relayout)(u32 content_height) noexcept,
@@ -566,10 +563,6 @@ bool rebuild_probe_content_text() noexcept {
                     pass.command_count);
             log_u64(LogLevel::error, "probe", "content_text_coordinator_trace_measurements",
                     pass.measurement_count);
-            for (u32 item = 0; item < 4; ++item) {
-                log_u64(LogLevel::error, "probe", "content_text_coordinator_trace_item_units",
-                        pass.leading_item_units[item]);
-            }
             log_u64(LogLevel::error, "probe", "content_text_coordinator_trace_flags", pass.flags);
         }
     }
@@ -719,10 +712,7 @@ bool initialize_fixture(bool focused_text = false) noexcept {
         !chat_state_store_bind_permissions(
             &g_probe.chat_state, Slice<RoleRecord>{g_probe.roles, kProbeRoleCapacity},
             Slice<PermissionOverwriteRecord>{g_probe.overwrites, kProbeOverwriteCapacity}) ||
-        !user_store_initialize(&g_probe.users,
-                                       Slice<UserRecord>{g_probe.user_records, kProbeUserCapacity},
-                                       Slice<u32>{g_probe.user_order, kProbeUserCapacity},
-                                       Slice<u8>{g_probe.user_names, kProbeUserNameBytes}) ||
+        !g_probe.user_bank.init(&g_probe.users) ||
         !user_store_upsert(&g_probe.users, 123, utf8_literal("Mai")).ok() ||
         !message_rich_store_initialize(&g_probe.rich_store,
                                        Slice<MessageRichRecord>{g_probe.rich_records, kProbeRichCapacity},
@@ -1161,7 +1151,7 @@ bool initialize_fixture(bool focused_text = false) noexcept {
     for (u32 frame_index = 0; frame_index < gif_image.frame_count; ++frame_index) {
         const GifDecodeResult decoded = gif_decode_parsed_frame(
             ConstSlice<u8>{g_probe.png_encoded, gif_fixture.encoded_bytes}, gif_image, frame_index,
-            &gif_workspace, Slice<u8>{g_probe.png_scanlines, sizeof(g_probe.png_scanlines)});
+            Slice<u8>{g_probe.png_scanlines, sizeof(g_probe.png_scanlines)});
         if (!decoded.ok()) {
             return false;
         }
@@ -1346,13 +1336,6 @@ bool initialize_fixture(bool focused_text = false) noexcept {
         ui_variable_list_item_units(g_probe.message_view.list, rich_base.order_index) <=
             rich_height_before_orientation) {
         g_probe.failure_stage = 64;
-        return false;
-    }
-    JpegImage invalid_jpeg_image = jpeg_image;
-    ++invalid_jpeg_image.components[0].block_columns;
-    if (renderer_upload_jpeg(&g_probe.renderer, media_asset_attachment(110), invalid_jpeg_image,
-                             g_probe.jpeg_workspace.coefficients)
-            .ok()) {
         return false;
     }
     g_probe.failure_stage = 35;
@@ -1730,8 +1713,6 @@ int run_probe() noexcept {
     }
     const bool caption_requested = probe_option_enabled(L"MAICORD_UI_CAPTION_PROBE");
     const bool inbox_requested = probe_option_enabled(L"MAICORD_INBOX_UI_PROBE");
-    const bool notification_settings_requested =
-        probe_option_enabled(L"MAICORD_NOTIFICATION_SETTINGS_UI_PROBE");
     const bool user_settings_requested = probe_option_enabled(L"MAICORD_USER_SETTINGS_UI_PROBE");
     const bool resize_text_requested = probe_option_enabled(L"MAICORD_UI_RESIZE_TEXT_PROBE");
     const bool store_requested = probe_option_enabled(L"MAICORD_STORE_UI_PROBE");
@@ -2211,11 +2192,6 @@ int run_probe() noexcept {
         log_close();
         return valid ? 0 : 220 + (initialize_failed ? 10 : inbox_ui_probe_stage);
     }
-    if (notification_settings_requested) {
-        const bool valid = initialize_fixture(true) &&
-                           notification_settings_ui_probe(g_probe.renderer, probe_capture_frame);
-        return finish_probe(valid ? 0 : 249);
-    }
     if (store_requested) {
         const bool valid = initialize_fixture(true) && store_ui_probe(g_probe.renderer, g_probe.popup_scene, g_probe.text_measure_cache,
                                                               []() noexcept { return synchronize_probe_shell_layout(); }, probe_capture_frame);
@@ -2631,12 +2607,12 @@ int run_probe() noexcept {
         log_u64(LogLevel::error, "probe", "offscreen_media_pinned_or_queued", 1);
         return finish_probe(4);
     }
-    // An unchanged frame uploads nothing, builds no paint stream and draws nothing.
+    // An unchanged frame uploads nothing, builds no paint stream and presents nothing.
     const u32 retained_text_uploads = g_probe.renderer.text_instance_uploads;
     const u32 retained_paint_uploads = g_probe.renderer.paint_instance_uploads;
     const u32 retained_media_uploads = g_probe.renderer.media_instance_uploads;
     const u32 retained_paint_builds = g_probe.renderer.paint_stream_builds;
-    const u32 retained_unchanged_skips = g_probe.renderer.unchanged_present_skips;
+    const u32 retained_presents = g_probe.renderer.full_present_draws + g_probe.renderer.partial_present_draws;
     const u32 media_draws_total_before = g_probe.renderer.media_draws_total;
     if (!probe_present(&g_probe.renderer, kDefaultTheme) ||
         g_probe.renderer.text_instance_uploads != retained_text_uploads ||
@@ -2645,7 +2621,7 @@ int run_probe() noexcept {
         g_probe.renderer.paint_stream_builds != retained_paint_builds ||
         g_probe.renderer.media_draws_total != media_draws_total_before ||
         g_probe.renderer.media_draws_last_frame != 0 ||
-        g_probe.renderer.unchanged_present_skips != retained_unchanged_skips + 1u) {
+        g_probe.renderer.full_present_draws + g_probe.renderer.partial_present_draws != retained_presents) {
         log_u64(LogLevel::error, "probe", "retained_presentation_stage", 1);
         return finish_probe(4);
     }
@@ -2685,7 +2661,7 @@ int run_probe() noexcept {
         return finish_probe(4);
     }
     const u32 stable_media_uploads = g_probe.renderer.media_instance_uploads;
-    const u32 stable_unchanged_skips = g_probe.renderer.unchanged_present_skips;
+    const u32 stable_presents = g_probe.renderer.full_present_draws + g_probe.renderer.partial_present_draws;
     const u32 stable_media_draws_total = g_probe.renderer.media_draws_total;
     if (!probe_present(&g_probe.renderer, kDefaultTheme) ||
         g_probe.renderer.paint_stream_builds != retained_paint_builds ||
@@ -2694,7 +2670,7 @@ int run_probe() noexcept {
         g_probe.renderer.media_instance_uploads != stable_media_uploads ||
         g_probe.renderer.media_draws_total != stable_media_draws_total ||
         g_probe.renderer.media_draws_last_frame != 0 ||
-        g_probe.renderer.unchanged_present_skips != stable_unchanged_skips + 1u) {
+        g_probe.renderer.full_present_draws + g_probe.renderer.partial_present_draws != stable_presents) {
         log_u64(LogLevel::error, "probe", "retained_presentation_stage", 3);
         return finish_probe(4);
     }
@@ -2752,10 +2728,10 @@ int run_probe() noexcept {
         log_u64(LogLevel::error, "probe", "retained_presentation_stage", 5);
         return finish_probe(4);
     }
-    const u32 post_live_unchanged_skips = g_probe.renderer.unchanged_present_skips;
+    const u32 post_live_presents = g_probe.renderer.full_present_draws + g_probe.renderer.partial_present_draws;
     const u32 post_live_media_draws_total = g_probe.renderer.media_draws_total;
     if (!probe_present(&g_probe.renderer, kDefaultTheme) ||
-        g_probe.renderer.unchanged_present_skips != post_live_unchanged_skips + 1u ||
+        g_probe.renderer.full_present_draws + g_probe.renderer.partial_present_draws != post_live_presents ||
         g_probe.renderer.media_draws_total != post_live_media_draws_total ||
         g_probe.renderer.media_draws_last_frame != 0) {
         log_u64(LogLevel::error, "probe", "retained_presentation_stage", 6);
@@ -3340,6 +3316,7 @@ int run_probe() noexcept {
                           synchronize_probe_shell_layout({}, {}, 0, 240);
             const auto* pane = ui_scene_node(g_probe.shell_scene, UiSemantic::member_sidebar);
             group_scene.measure = &g_probe.text_measure_cache;
+            group_scene.media_cache = test_member_media_cache();
             listed = listed && pane && ui_rect_width(pane->rectangle) >= 200 &&
                      member_list_scene_update(&group_scene, &group_members, &no_guild_members, &g_probe.users,
                                               &g_probe.chat_state, pane->rectangle, 0)

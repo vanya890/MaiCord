@@ -391,8 +391,8 @@ bool plugin_host_read_guild(u64 guild_id, PluginGuildInput* out) noexcept {
         out->channel_count += channel.guild_id == guild_id && !channel_is_thread(channel.type) &&
                               chat_state_store_channel_visible(state, channel);
     }
-    for (u32 i = 0; i < state.role_count; ++i) out->role_count += state.roles[i].guild_id == guild_id;
-    for (u32 i = 0; i < state.emoji_count; ++i) out->emoji_count += state.emojis[i].guild_id == guild_id;
+    out->role_count = chat_state_store_guild_roles(state, guild_id).count;
+    out->emoji_count = guild->emoji_count;
     return true;
 }
 // What a user can do in a server (or one of its channels): computed from the cached roles and overwrites.
@@ -545,9 +545,7 @@ bool application_plugin_surfaces_text_click(const MessageTextHit& hit) noexcept 
         return false;
     // The plugin that wrote the link is gone: it means nothing now.
     if (!g_plugin_surfaces_active) return true;
-    const MessageStore& store = g_app.message_view.store;
-    const MessageStoreResult found = message_store_find(store, hit.message_id);
-    const MessageRecord* record = found.ok() ? message_store_resolve(store, found.handle) : nullptr;
+    const MessageRecord* record = message_store_find_record(g_app.message_view.store, hit.message_id);
     if (!record || record->revision != hit.message_revision) return true;
     if (hit.target == kUiPluginRenderShowTarget) {
         if (plugin_surfaces_reveal(record->id)) {
@@ -557,7 +555,7 @@ bool application_plugin_surfaces_text_click(const MessageTextHit& hit) noexcept 
         return true;
     }
     UiPluginRenderDecoration decoration{};
-    if (!g_ui_plugin_render_query || !g_ui_plugin_render_query(record->id, record->revision, &decoration)) return false;
+    if (!g_ui_plugin_render_query(record->id, record->revision, &decoration)) return false;
     if (hit.target >= kUiPluginRenderCardTarget && decoration.has_card) {
         if (hit.target == kUiPluginRenderCardLinkTarget) {
             if (decoration.card.link.bytes) application_open_content_url(decoration.card.link);

@@ -5,8 +5,7 @@
 #include "../../support/test_output.hpp"
 namespace maicord {namespace {
 u64 checks=0,glyphs=0;u32 faces=0;
-void print(const char* s) noexcept{u32 n=0;while(s[n])++n;DWORD written=0;WriteFile(GetStdHandle(STD_OUTPUT_HANDLE),s,n,&written,nullptr);}
-void number(u64 value) noexcept{char b[24];u32 n=0;do{b[n++]=static_cast<char>('0'+value%10);value/=10;}while(value);for(u32 i=0;i<n/2;++i){const char c=b[i];b[i]=b[n-1-i];b[n-1-i]=c;}b[n]=0;print(b);}
+constexpr auto& print=test_write_text;constexpr auto& number=test_write_u64;
 #define CHECK(x) do{++checks;if(!(x)){print("FAIL line=");number(__LINE__);print(" face=");number(faces);print("\n");return false;}}while(0)
 struct Reader {const u8* p;u32 left;bool take(u32 n,const u8** out) noexcept{if(n>left)return false;*out=p;p+=n;left-=n;return true;}bool word(u32* out) noexcept{const u8* b=nullptr;if(!take(4,&b))return false;*out=byte_load_le32(b);return true;}};
 bool exercise(const wchar_t* path,u32 index,u32 count,const u8* expected) noexcept {
@@ -16,11 +15,11 @@ bool exercise(const wchar_t* path,u32 index,u32 count,const u8* expected) noexce
         ~Release() noexcept{for(u32 i=store.slots.count;i;--i)while(store.slots[i-1].references)native_run_plan_release(&store,{i,store.slots[i-1].generation});
             if(instance.slot)native_font_instance_release(native_font_session_instances(session),instance);if(face.slot)native_font_release(native_font_session_fonts(session),face);native_font_session_release(&session);arena_release(&scratch);}}
         release{session,scratch,store,face,instance};
-    CHECK(native_font_session_face(session,path,index,&face).ok());CHECK(native_font_prepare(session,face,{},0,false,&scratch,&instance).ok());
+    bool oblique=false,bold=false;CHECK(native_font_session_face(session,path,index,&face).ok());
+    CHECK(native_font_prepare(session,face,{},0,false,&scratch,&instance,&oblique,&bold).ok());
     CHECK(native_font_release(native_font_session_fonts(session),face));face={};
     NativeRunPlanHandle failed{};
     CHECK(!native_run_plan_acquire(&store,instance,&scratch,&failed,1000000,4096,1).ok()&&!failed.slot&&!slots[0].references&&!slots[1].references);
-    CHECK(!native_run_plan_acquire(&store,instance,&scratch,&failed,1000000,16*1024*1024,4).ok()&&!failed.slot);
     NativeRunPlanHandle handles[4]{};
     CHECK(native_run_plan_acquire(&store,instance,&scratch,handles,1000000,16*1024*1024,0).ok());
     const auto normal=handles[0];const auto instance_refs=native_font_session_instances(session)->slots[instance.slot-1].references;

@@ -30,35 +30,25 @@ static_assert(name_list_count(kSectionNames) == kReactionPickerSectionSearch + 1
 // Reserved only; an open snapshot commits what it uses.
 inline constexpr usize kReactionPickerStorageBytes =
     sizeof(u32) * kReactionPickerResultCapacity + sizeof(u32) * kReactionPickerCustomEmojiCapacity +
-    sizeof(ReactionPickerGuild) * kReactionPickerGuildCapacity + sizeof(MessageComposer) +
+    sizeof(ReactionPickerGuild) * kReactionPickerGuildCapacity +
     sizeof(ReactionPickerSection) * kReactionPickerSectionCapacity + 128;
 
 inline bool storage_valid(const ReactionPickerModel* picker) noexcept {
-    return picker && picker->storage.base && picker->results && picker->custom_order && picker->guilds &&
-           picker->sections;
+    return picker->storage.base && picker->results && picker->custom_order && picker->guilds && picker->sections;
 }
 
-bool initialize_storage(ReactionPickerModel* picker, const ChatStateStore* state,
-                        MessageComposer* borrowed_search) noexcept {
+bool initialize_storage(ReactionPickerModel* picker, const ChatStateStore* state, MessageComposer* search) noexcept {
     reset_value<ReactionPickerModel>(picker);
     if (!arena_initialize(&picker->storage, kReactionPickerStorageBytes, 0, 4 * 1024, ArenaTag::ui)) {
         return false;
     }
     const u32 emoji_capacity =
-        maximum(1u, minimum(kReactionPickerCustomEmojiCapacity, state ? state->emoji_count : 0));
+        maximum(1u, minimum(kReactionPickerCustomEmojiCapacity, state->emoji_count));
     const u32 guild_capacity =
-        maximum(1u, minimum(kReactionPickerGuildCapacity, state ? state->guild_count : 0));
-    picker->search =
-        borrowed_search ? borrowed_search : arena_allocate_zero<MessageComposer>(&picker->storage);
-    picker->search_borrowed = borrowed_search != nullptr;
-    if (!picker->search ||
-        (!borrowed_search &&
-         !message_composer_initialize(picker->search, {picker->query, kReactionPickerMaximumQueryBytes})))
-        return false;
-    if (!borrowed_search)
-        message_composer_reset(picker->search, 1, false);
-    picker->query_bytes = picker->search->bytes;
-    picker->search_revision = picker->search->text_revision;
+        maximum(1u, minimum(kReactionPickerGuildCapacity, state->guild_count));
+    picker->search = search;
+    picker->query_bytes = search->bytes;
+    picker->search_revision = search->text_revision;
     picker->custom_order = arena_allocate<u32>(&picker->storage, emoji_capacity);
     picker->guilds = arena_allocate_zero<ReactionPickerGuild>(&picker->storage, guild_capacity);
     picker->guild_count = 0;
@@ -81,7 +71,7 @@ inline bool push_result(ReactionPickerModel* picker, u32 value) noexcept {
 // The snapshot's emoji at a chat state index; null once the array changed.
 const CustomEmojiRecord* custom_emoji(const ReactionPickerModel& picker, u32 index) noexcept {
     const auto* state = picker.state;
-    return state && state->emojis && state->emoji_mutations == picker.emoji_mutations && index < state->emoji_count
+    return state->emojis && state->emoji_mutations == picker.emoji_mutations && index < state->emoji_count
                ? &state->emojis[index]
                : nullptr;
 }
@@ -108,10 +98,6 @@ inline bool push_section(ReactionPickerModel* picker, u32 section) noexcept {
                            reaction_preferences_section_collapsed(*picker->preferences, local, guild);
     picker->sections[picker->section_count++] = {guild, local, picker->result_count, 0, collapsed};
     return true;
-}
-inline u32 query_limit(const ReactionPickerModel& picker) noexcept {
-    return picker.search_borrowed ? kReactionPickerBorrowedQueryMaximumBytes
-                                  : kReactionPickerMaximumQueryBytes;
 }
 
 Utf8View section_label(const ReactionPickerModel& picker, u32 section) noexcept {
@@ -140,34 +126,10 @@ bool custom_before(const CustomEmojiRecord& left, const CustomEmojiRecord& right
 
 bool snapshot_custom_emojis(ReactionPickerModel* picker, const ChatStateStore* state,
                             u64 guild_id) noexcept {
-    if (!picker->storage.base || !picker->custom_order || !picker->guilds) {
-        return false;
-    }
     picker->custom_emoji_count = picker->guild_count = 0;
     picker->state = state;
-    picker->emoji_mutations = state ? state->emoji_mutations : 0;
-    if (!state || !state->emojis)
-        return true;
-    // A server's emoji are replaced together, so each forms a run of the
-    // array; the runs are found once instead of scanning it per server.
-    struct Run {
-        u64 guild_id;
-        u32 first, count;
-    };
-    const u32 emoji_count = minimum(state->emoji_count, kReactionPickerCustomEmojiCapacity);
+    picker->emoji_mutations = state->emoji_mutations;
     const CustomEmojiRecord* emojis = state->emojis;
-    u32 run_count = 0;
-    for (u32 index = 0; index < emoji_count; ++index)
-        run_count += !index || emojis[index].guild_id != emojis[index - 1].guild_id;
-    const ArenaMark mark = arena_mark(&picker->storage);
-    Run* runs = arena_allocate<Run>(&picker->storage, run_count);
-    if (run_count && !runs)
-        return false;
-    for (u32 index = 0, run = 0; index < emoji_count; ++index) {
-        if (!index || emojis[index].guild_id != emojis[index - 1].guild_id)
-            runs[run++] = {emojis[index].guild_id, index, 0};
-        ++runs[run - 1].count;
-    }
     bool valid = true;
     // Selected server first, followed by the account's server order.
     for (u32 pass = 0; valid && pass <= state->guild_count; ++pass) {
@@ -178,20 +140,17 @@ bool snapshot_custom_emojis(ReactionPickerModel* picker, const ChatStateStore* s
         if (picker->guild_count == kReactionPickerGuildCapacity)
             break;
         const u32 first = picker->custom_emoji_count;
-        for (u32 run = 0; valid && run < run_count; ++run) {
-            if (runs[run].guild_id != guild->id)
+        // Each server's emoji are one run of the table.
+        for (u32 index = guild->emoji_first; index < guild->emoji_first + guild->emoji_count; ++index) {
+            const auto& source = emojis[index];
+            if (!chat_state_store_emoji_usable(*state, source))
                 continue;
-            for (u32 index = runs[run].first; index < runs[run].first + runs[run].count; ++index) {
-                const auto& source = emojis[index];
-                if (!chat_state_store_emoji_usable(*state, source))
-                    continue;
-                const auto name = chat_state_store_emoji_name(source);
-                if (!name.bytes || name.bytes > kCustomEmojiNameMaximumBytes) {
-                    valid = false;
-                    break;
-                }
-                picker->custom_order[picker->custom_emoji_count++] = index;
+            const auto name = chat_state_store_emoji_name(source);
+            if (!name.bytes || name.bytes > kCustomEmojiNameMaximumBytes) {
+                valid = false;
+                break;
             }
+            picker->custom_order[picker->custom_emoji_count++] = index;
         }
         const u32 count = picker->custom_emoji_count - first;
         if (!valid || !count)
@@ -213,7 +172,6 @@ bool snapshot_custom_emojis(ReactionPickerModel* picker, const ChatStateStore* s
             return custom_before(emojis[left], emojis[right]);
         });
     }
-    arena_rewind(&picker->storage, mark);
     return valid;
 }
 
@@ -283,7 +241,7 @@ void preference_results(const ReactionPickerModel& picker, const ConstSlice<Reac
 }
 
 ReactionPickerResult rebuild_results(ReactionPickerModel* picker) noexcept {
-    if (!storage_valid(picker) || !picker->message_id || picker->query_bytes > query_limit(*picker))
+    if (!storage_valid(picker) || !picker->message_id || picker->query_bytes > kReactionPickerMaximumQueryBytes)
         return {ReactionPickerError::invalid_input, false};
     picker->result_count = picker->section_count = 0;
     const auto catalog = unicode_emoji_catalog();
@@ -369,18 +327,18 @@ ReactionPickerResult rebuild_results(ReactionPickerModel* picker) noexcept {
 ReactionPickerResult reaction_picker_open(ReactionPickerModel* picker, u64 message_id,
                                           ReactionPreferenceStore* preferences, u64 now_ms,
                                           const ChatStateStore* state, u64 guild_id,
-                                          MessageComposer* borrowed_search,
+                                          MessageComposer* search,
                                           ReactionPreferenceKind kind) noexcept {
-    if (!picker || !preferences || message_id == 0 || static_cast<u32>(kind) >= kReactionPreferenceKindCount ||
-        (borrowed_search && (borrowed_search->bytes > kReactionPickerBorrowedQueryMaximumBytes ||
-                             !utf8_validate(message_composer_text(*borrowed_search)).valid))) {
+    if (message_id == 0 || static_cast<u32>(kind) >= kReactionPreferenceKindCount ||
+        search->bytes > kReactionPickerMaximumQueryBytes ||
+        !utf8_validate(message_composer_text(*search)).valid) {
         return ReactionPickerResult{ReactionPickerError::invalid_input, false};
     }
     if (!seed_preferences(preferences, kind, now_ms)) {
         return ReactionPickerResult{ReactionPickerError::invalid_input, false};
     }
     reaction_picker_release(picker);
-    if (!initialize_storage(picker, state, borrowed_search)) {
+    if (!initialize_storage(picker, state, search)) {
         reaction_picker_release(picker);
         return ReactionPickerResult{ReactionPickerError::capacity, false};
     }
@@ -410,19 +368,14 @@ ReactionPickerResult reaction_picker_open(ReactionPickerModel* picker, u64 messa
 }
 
 void reaction_picker_release(ReactionPickerModel* picker) noexcept {
-    if (!picker) {
-        return;
-    }
-    if (picker->search && !picker->search_borrowed)
-        message_composer_release(picker->search);
     arena_release(&picker->storage);
     reset_value<ReactionPickerModel>(picker);
 }
 
 ReactionPickerResult reaction_picker_refresh_search(ReactionPickerModel* picker) noexcept {
-    if (!storage_valid(picker) || !picker->search)
+    if (!storage_valid(picker))
         return {ReactionPickerError::invalid_input, false};
-    if (picker->search->bytes > query_limit(*picker))
+    if (picker->search->bytes > kReactionPickerMaximumQueryBytes)
         return {ReactionPickerError::capacity, false};
     if (picker->search_revision == picker->search->text_revision)
         return {ReactionPickerError::none, false};
@@ -480,7 +433,7 @@ bool resolve_result(const ReactionPickerModel& picker, u32 result, ReactionPicke
 
 bool reaction_picker_result_at(const ReactionPickerModel& picker, u32 index,
                                ReactionPickerSelection* selection, Utf8View* label) noexcept {
-    return storage_valid(&picker) && selection && index < picker.result_count &&
+    return storage_valid(&picker) && index < picker.result_count &&
            resolve_result(picker, picker.results[index], selection, label);
 }
 Utf8View reaction_picker_section_label(const ReactionPickerModel& picker, u32 section) noexcept {
@@ -502,7 +455,7 @@ Utf8View reaction_picker_result_guild_name(const ReactionPickerModel& picker, u3
 }
 
 u32 reaction_emoji_settings_key(ReactionEmojiRef emoji, const Slice<char>& output) noexcept {
-    if (!emoji.valid() || !output.data)
+    if (!emoji.valid())
         return 0;
     if (emoji.custom())
         return decimal_digits(emoji.custom_id) > output.count ? 0
@@ -528,8 +481,6 @@ ReactionEmojiRef reaction_emoji_from_settings_key(const Utf8View& key) noexcept 
 
 u32 reaction_emoji_scan_message(Utf8View content, Slice<ReactionEmojiRef> output) noexcept {
     u32 count = 0;
-    if (!content.data || !output.data)
-        return 0;
     const u32 limit = minimum(content.bytes, 4'000u);
     const auto add = [&](ReactionEmojiRef emoji) noexcept {
         if (!emoji.valid() || count == output.count)

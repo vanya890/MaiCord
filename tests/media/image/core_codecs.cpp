@@ -60,52 +60,16 @@ bool test_rewrite_png_chunk_crc(Slice<u8> encoded, u32 chunk_offset) noexcept {
     return true;
 }
 
+// The other zlib errors are compared with the reference decoder in deflate_differential.cpp.
 void test_zlib_deflate() noexcept {
-    constexpr u8 stored[] = {
-        0x78, 0x01, 0x01, 0x14, 0x00, 0xEB, 0xFF, 0x73, 0x74, 0x6F, 0x72, 0x65, 0x64, 0x20, 0x62, 0x6C,
-        0x6F, 0x63, 0x6B, 0x20, 0x70, 0x61, 0x79, 0x6C, 0x6F, 0x61, 0x64, 0x52, 0x3E, 0x07, 0xC7,
-    };
-    u8 output[1'300]{};
-    DeflateWorkspace workspace{};
-    const DeflateInputSpan stored_span{stored, sizeof(stored)};
-
-    u8 corrupt[sizeof(stored) + 1]{};
-    for (u32 index = 0; index < sizeof(stored); ++index) {
-        corrupt[index] = stored[index];
-    }
-    corrupt[sizeof(stored) - 1] ^= 1;
-    const DeflateInputSpan corrupt_span{corrupt, sizeof(stored)};
-    expect(zlib_inflate(ConstSlice<DeflateInputSpan>{&corrupt_span, 1}, Slice<u8>{output, sizeof(output)},
-                        20, &workspace)
-                   .error == ZlibInflateError::checksum,
-           "zlib_adler_reject");
-    corrupt[sizeof(stored) - 1] ^= 1;
-    corrupt[sizeof(stored)] = 0;
-    const DeflateInputSpan trailing_span{corrupt, sizeof(corrupt)};
-    const DeflateInputSpan truncated_span{stored, sizeof(stored) - 1};
     constexpr u8 dictionary_header[] = {0x78, 0x20};
     const DeflateInputSpan dictionary_span{dictionary_header, sizeof(dictionary_header)};
-    constexpr u8 reserved_block[] = {0x78, 0x01, 0x07, 0, 0, 0, 1};
-    const DeflateInputSpan reserved_span{reserved_block, sizeof(reserved_block)};
-    expect(zlib_inflate(ConstSlice<DeflateInputSpan>{&trailing_span, 1}, Slice<u8>{output, sizeof(output)},
-                        20, &workspace)
-                       .error == ZlibInflateError::trailing_data &&
-               zlib_inflate(ConstSlice<DeflateInputSpan>{&truncated_span, 1},
-                            Slice<u8>{output, sizeof(output)}, 20, &workspace)
-                       .error == ZlibInflateError::truncated &&
-               zlib_inflate(ConstSlice<DeflateInputSpan>{&dictionary_span, 1},
-                            Slice<u8>{output, sizeof(output)}, 0, &workspace)
-                       .error == ZlibInflateError::unsupported_dictionary &&
-               zlib_inflate(ConstSlice<DeflateInputSpan>{&reserved_span, 1},
-                            Slice<u8>{output, sizeof(output)}, 0, &workspace)
-                       .error == ZlibInflateError::invalid_block &&
-               zlib_inflate(ConstSlice<DeflateInputSpan>{&stored_span, 1}, Slice<u8>{output, 19}, 20,
-                            &workspace)
-                       .error == ZlibInflateError::output_capacity &&
-               zlib_inflate(ConstSlice<DeflateInputSpan>{&stored_span, 1},
-                            Slice<u8>{output, sizeof(output)}, 19, &workspace)
-                       .error == ZlibInflateError::output_size,
-           "zlib_structural_bounds_and_errors");
+    u8 output[16]{};
+    DeflateWorkspace workspace{};
+    expect(zlib_inflate(ConstSlice<DeflateInputSpan>{&dictionary_span, 1}, Slice<u8>{output, sizeof(output)}, 0,
+                        &workspace)
+                   .error == ZlibInflateError::unsupported_dictionary,
+           "zlib_preset_dictionary_reject");
 }
 
 void test_jpeg_baseline() noexcept {
@@ -117,7 +81,7 @@ void test_jpeg_baseline() noexcept {
     const JpegDecodeResult decoded =
         jpeg_decode_coefficients(ConstSlice<u8>{encoded, fixture.encoded_bytes}, &image, &g_jpeg_workspace);
     expect(decoded.ok() && decoded.parse.segments == 5 &&
-               decoded.decoded_blocks == 3 && image.width == 8 &&
+               image.width == 8 &&
                image.height == 8 && image.component_count == 3 && image.coefficient_blocks == 3 &&
                image.has_jfif && image.color_transform == JpegColorTransform::ycbcr &&
                image.orientation == JpegOrientation::top_left && image.tables->icc &&
@@ -394,8 +358,7 @@ void test_jpeg_baseline() noexcept {
            "jpeg_restart_fixture_build");
     const JpegDecodeResult restarted = jpeg_decode_coefficients(
         ConstSlice<u8>{encoded, restarted_fixture.encoded_bytes}, &image, &g_jpeg_workspace);
-    expect(restarted.ok() && restarted.parse.restart_markers == 1 &&
-               restarted.decoded_blocks == 6 && image.restart_interval == 1 && image.width == 16 &&
+    expect(restarted.ok() && image.restart_interval == 1 && image.width == 16 &&
                jpeg_coefficient_block(g_jpeg_workspace.coefficients, 6, 1).values[0] == 0 &&
                jpeg_coefficient_block(g_jpeg_workspace.coefficients, 6, 3).values[0] == -256 &&
                jpeg_coefficient_block(g_jpeg_workspace.coefficients, 6, 5).values[0] == 256,
@@ -405,6 +368,20 @@ void test_jpeg_baseline() noexcept {
     expect(jpeg_parse(ConstSlice<u8>{encoded, restarted_bytes + 1}, &image, &g_jpeg_workspace).error ==
                JpegError::trailing_data,
            "jpeg_trailing_data_reject");
+
+    // A frame wider than kJpegDimensionMaximum, the limit on CDN bodies that also sizes the coefficient workspace, is
+    // refused before a coefficient is written.
+    u32 frame = 0;
+    while (encoded[frame] != 0xFF || encoded[frame + 1] != 0xC0) {
+        ++frame;
+    }
+    encoded[frame + 7] = (kJpegDimensionMaximum + 1) >> 8;
+    encoded[frame + 8] = (kJpegDimensionMaximum + 1) & 0xFF;
+    g_jpeg_workspace.coefficients.bytes[0] = 0xA5;
+    expect(jpeg_decode_coefficients(ConstSlice<u8>{encoded, restarted_bytes}, &image, &g_jpeg_workspace).error ==
+                   JpegError::dimensions &&
+               image.coefficient_blocks == 0 && g_jpeg_workspace.coefficients.bytes[0] == 0xA5,
+           "jpeg_dimension_limit_reject");
 
     expect(build_baseline_jpeg_fixture(Slice<u8>{encoded, sizeof(encoded)}, false, &fixture),
            "jpeg_malformed_fixture_rebuild");
@@ -433,8 +410,7 @@ void test_jpeg_baseline() noexcept {
     const JpegDecodeResult progressive =
         jpeg_decode_coefficients(progressive_bytes, &progressive_image, &g_jpeg_workspace);
     expect(progressive.ok() && progressive_image.progressive && progressive.parse.scans == 10 &&
-               progressive_image.scan_count == 10 && progressive.decoded_scans == 10 &&
-               progressive.decoded_blocks == 32 &&
+               progressive_image.scan_count == 10 &&
                progressive_image.width == 16 &&
                progressive_image.height == 16 && progressive_image.coefficient_blocks == 6 &&
                has_ac_coefficient(progressive_image.coefficient_blocks),
@@ -449,7 +425,7 @@ void test_jpeg_baseline() noexcept {
                progressive_edge_image.width == 17 && progressive_edge_image.height == 9 &&
                progressive_edge_image.coefficient_blocks == 12 &&
                progressive_edge_image.components[0].block_columns == 4 &&
-               progressive_edge.decoded_scans == 10 && progressive_edge.decoded_blocks == 56,
+               progressive_edge_image.scan_count == 10,
            "jpeg_progressive_noninterleaved_edge_traversal");
 
     JpegImage progressive_restart_image{};
@@ -460,9 +436,7 @@ void test_jpeg_baseline() noexcept {
     expect(progressive_restart.ok() && progressive_restart_image.progressive &&
                progressive_restart_image.width == 32 && progressive_restart_image.height == 16 &&
                progressive_restart_image.restart_interval == 1 &&
-               progressive_restart_image.restart_markers == 34 &&
-               progressive_restart.parse.restart_markers == 34 && progressive_restart.decoded_scans == 10 &&
-               progressive_restart.decoded_blocks == 64,
+               progressive_restart_image.scan_count == 10,
            "jpeg_progressive_restart_predictor_eob_and_sequence");
 
     u8 malformed_progressive[kJpegProgressive420ReferenceBytes]{};
@@ -567,7 +541,7 @@ void test_jpeg_baseline() noexcept {
                reference_image.components[0].vertical_sampling == 2 &&
                reference_image.components[1].horizontal_sampling == 1 &&
                reference_image.components[1].vertical_sampling == 1 &&
-               reference_image.coefficient_blocks == 6 && reference.decoded_blocks == 6 &&
+               reference_image.coefficient_blocks == 6 &&
                has_ac_coefficient(reference_image.coefficient_blocks),
            "jpeg_real_420_custom_huffman_ac_coefficients");
 
@@ -575,7 +549,7 @@ void test_jpeg_baseline() noexcept {
     const JpegDecodeResult cmyk =
         jpeg_decode_coefficients(ConstSlice<u8>{kJpegCmykAdobeReference, sizeof(kJpegCmykAdobeReference)},
                                  &cmyk_image, &g_jpeg_workspace);
-    expect(cmyk.ok() && cmyk.parse.scans == 1 && cmyk.decoded_scans == 1 && !cmyk_image.progressive &&
+    expect(cmyk.ok() && cmyk.parse.scans == 1 && !cmyk_image.progressive &&
                cmyk_image.width == 16 && cmyk_image.height == 16 && cmyk_image.component_count == 4 &&
                cmyk_image.coefficient_blocks == 16 && cmyk_image.has_adobe && !cmyk_image.has_jfif &&
                cmyk_image.color_transform == JpegColorTransform::cmyk &&
@@ -601,7 +575,7 @@ void test_jpeg_baseline() noexcept {
     const JpegDecodeResult ycck = jpeg_decode_coefficients(
         ConstSlice<u8>{kJpegYcckProgressiveReference, sizeof(kJpegYcckProgressiveReference)}, &ycck_image,
         &g_jpeg_workspace);
-    expect(ycck.ok() && ycck.parse.scans > 1 && ycck.decoded_scans == ycck.parse.scans &&
+    expect(ycck.ok() && ycck.parse.scans > 1 &&
                ycck_image.progressive && ycck_image.width == 16 && ycck_image.height == 16 &&
                ycck_image.component_count == 4 && ycck_image.coefficient_blocks == 10 &&
                ycck_image.maximum_horizontal_sampling == 2 && ycck_image.maximum_vertical_sampling == 2 &&
@@ -673,9 +647,6 @@ void test_webp_lossless() noexcept {
                image.width == 4 && image.height == 4 && image.bitstream.data == kWebpLossy4x4 + 20 &&
                image.bitstream.count == sizeof(kWebpLossy4x4) - 20 && !image.alpha_bitstream.data &&
                image.alpha_bitstream.count == 0 && !image.has_alpha &&
-               webp_lossless_decode_rgba8(ConstSlice<u8>{kWebpLossy4x4, sizeof(kWebpLossy4x4)}, &image,
-                                          &g_vp8l_workspace, Slice<u8>{g_webp_rgba, sizeof(g_webp_rgba)})
-                       .error == WebpError::unsupported_lossy &&
                webp_parse(ConstSlice<u8>{animated, sizeof(animated)}, &image).error ==
                    WebpError::unsupported_animation,
            "webp_lossy_container_admission_and_animation_rejection");
@@ -725,8 +696,6 @@ void test_webp_alpha() noexcept {
                               Slice<u8>{output, sizeof(output)});
         filters_exact =
             filters_exact && decoded.ok() && decoded.alpha_bytes == width * height &&
-            decoded.compression == WebpAlphaCompression::raw &&
-            static_cast<u32>(decoded.filter) == filter &&
             bytes_equal(ConstSlice<u8>{output, width * height}, ConstSlice<u8>{expected, sizeof(expected)});
     }
     expect(filters_exact, "webp_alpha_all_raw_filters_exact");
@@ -735,10 +704,9 @@ void test_webp_alpha() noexcept {
     const WebpAlphaDecodeResult preprocessed =
         webp_alpha_decode(ConstSlice<u8>{payload, sizeof(payload)}, width, height, nullptr, Slice<u8>{},
                           Slice<u8>{output, sizeof(output)});
-    expect(
-        preprocessed.ok() && preprocessed.preprocessing == WebpAlphaPreprocessing::level_reduction &&
-            bytes_equal(ConstSlice<u8>{output, width * height}, ConstSlice<u8>{expected, sizeof(expected)}),
-        "webp_alpha_level_reduction_is_informative");
+    expect(preprocessed.ok() && bytes_equal(ConstSlice<u8>{output, width * height},
+                                            ConstSlice<u8>{expected, sizeof(expected)}),
+           "webp_alpha_level_reduction_is_informative");
 
     u8 oversized[sizeof(payload) + 1]{};
     for (u32 index = 0; index < sizeof(payload); ++index) {
@@ -806,11 +774,9 @@ void test_vp8_keyframe_header() noexcept {
     const u8* payload = kWebpLossy4x4 + payload_offset;
     Vp8Keyframe frame{};
     const Vp8ParseResult parsed = vp8_parse_keyframe(ConstSlice<u8>{payload, payload_bytes}, &frame);
-    expect(parsed.ok() && frame.payload_bytes == payload_bytes && frame.first_partition_bytes == 15 &&
-               frame.first_partition.data == payload + 10 && frame.first_partition.count == 15 &&
-               frame.remaining_data.data == payload + 25 &&
-               frame.remaining_data.count == payload_bytes - 25 && frame.width == 4 && frame.height == 4 &&
-               frame.version == 0 && frame.horizontal_scale == 0 && frame.vertical_scale == 0,
+    expect(parsed.ok() && frame.first_partition.data == payload + 10 && frame.first_partition.count == 15 &&
+               frame.remaining_data.data == payload + 25 && frame.remaining_data.count == payload_bytes - 25 &&
+               frame.width == 4 && frame.height == 4,
            "vp8_keyframe_header_and_partition_bounds");
 
     bool prefixes_rejected = true;
@@ -866,9 +832,7 @@ void test_vp8_keyframe_header() noexcept {
     expect(interframe_rejected && version_rejected && invisible_rejected && signature_rejected &&
                zero_size_rejected && cap_rejected && partition_rejected &&
                vp8_parse_keyframe(ConstSlice<u8>{payload, kWebpEncodedMaximumBytes + 1}, &frame).error ==
-                   Vp8Error::encoded_limit &&
-               vp8_parse_keyframe(ConstSlice<u8>{payload, payload_bytes}, nullptr).error ==
-                   Vp8Error::invalid_input,
+                   Vp8Error::encoded_limit,
            "vp8_keyframe_type_version_signature_and_bounds");
 }
 
@@ -913,12 +877,7 @@ void test_vp8_bool_reader() noexcept {
                                ConstSlice<u8>{probability_endpoints, sizeof(probability_endpoints)});
     const bool probability_endpoints_valid = vp8_bool_read(&invalid, 0) == 0 && invalid.ok() &&
                                              vp8_bool_read(&invalid, 255) == 0 && invalid.ok();
-    vp8_bool_reader_initialize(&invalid, ConstSlice<u8>{encoded, sizeof(encoded)});
-    vp8_bool_read_literal(&invalid, 33);
-    expect(one_byte_rejected && probability_endpoints_valid &&
-               invalid.error == Vp8BoolError::literal_width &&
-               !vp8_bool_reader_initialize(nullptr, ConstSlice<u8>{encoded, sizeof(encoded)}),
-           "vp8_bool_initialization_probability_and_width_bounds");
+    expect(one_byte_rejected && probability_endpoints_valid, "vp8_bool_initialization_and_probability_bounds");
 
     struct ReferenceReader {
         const u8* bytes;
@@ -992,7 +951,7 @@ void test_vp8_keyframe_control() noexcept {
     Vp8ProbabilityWorkspace probabilities{};
     const Vp8ControlParseResult parsed = vp8_parse_keyframe_control(frame, &header, &probabilities);
     const bool exact =
-        envelope.ok() && parsed.ok() && header.color_space == 0 && header.clamping_type == 0 &&
+        envelope.ok() && parsed.ok() &&
         !header.segmentation.enabled && header.segmentation.absolute_delta == 1 &&
         header.segmentation.tree_probability[0] == 255 && header.segmentation.tree_probability[1] == 255 &&
         header.segmentation.tree_probability[2] == 255 && !header.loop_filter.simple &&
@@ -1003,12 +962,9 @@ void test_vp8_keyframe_control() noexcept {
         header.quantization.base_quantizer == 19 && header.quantization.y1_dc_delta == 0 &&
         header.quantization.y2_dc_delta == 0 && header.quantization.y2_ac_delta == 0 &&
         header.quantization.uv_dc_delta == -2 && header.quantization.uv_ac_delta == 0 &&
-        !header.refresh_entropy_probabilities && header.coefficient_probability_updates == 2 &&
         probabilities.coefficient[0] == 128 && probabilities.coefficient[33] == 253 &&
         probabilities.coefficient[528] == 0 && probabilities.coefficient[651] == 0 &&
-        !header.use_skip_probability && header.macroblock_reader.ok() &&
-        header.macroblock_reader.byte_offset == 11 && header.macroblock_reader.bit_count == 1 &&
-        header.macroblock_reader.range == 246;
+        !header.use_skip_probability && header.macroblock_reader.ok();
     expect(exact, "vp8_keyframe_complete_control_header");
 
     Vp8ModeWorkspace mode_workspace{};
@@ -1118,11 +1074,7 @@ void test_vp8_keyframe_control() noexcept {
     missing_tokens.remaining_data.count = 1;
     const bool token_bound = vp8_parse_keyframe_control(missing_tokens, &header, &probabilities).error ==
                              Vp8ControlError::token_partition_bounds;
-    expect(token_bound &&
-               vp8_parse_keyframe_control(frame, nullptr, &probabilities).error ==
-                   Vp8ControlError::invalid_input &&
-               vp8_parse_keyframe_control(frame, &header, nullptr).error == Vp8ControlError::invalid_input,
-           "vp8_control_workspace_and_token_bounds");
+    expect(token_bound, "vp8_control_token_bounds");
 
     // Authored with the RFC 6386 boolean encoder. This exercises every
     // optional keyframe-control branch plus a four-partition size table.
@@ -1142,8 +1094,7 @@ void test_vp8_keyframe_control() noexcept {
     const Vp8ControlParseResult branch_result =
         vp8_parse_keyframe_control(branches, &header, &probabilities);
     const bool branch_exact =
-        branch_result.ok() && header.color_space == 1 && header.clamping_type == 1 &&
-        header.segmentation.enabled && header.segmentation.update_map && header.segmentation.update_data &&
+        branch_result.ok() && header.segmentation.enabled && header.segmentation.update_map &&
         !header.segmentation.absolute_delta && header.segmentation.quantizer[0] == 5 &&
         header.segmentation.quantizer[1] == -7 && header.segmentation.quantizer[2] == 0 &&
         header.segmentation.quantizer[3] == -127 && header.segmentation.filter_strength[0] == 3 &&
@@ -1151,7 +1102,7 @@ void test_vp8_keyframe_control() noexcept {
         header.segmentation.filter_strength[3] == 63 && header.segmentation.tree_probability[0] == 0 &&
         header.segmentation.tree_probability[1] == 255 && header.segmentation.tree_probability[2] == 177 &&
         header.loop_filter.simple && header.loop_filter.level == 37 && header.loop_filter.sharpness == 5 &&
-        header.loop_filter.use_delta && header.loop_filter.update_delta &&
+        header.loop_filter.use_delta &&
         header.loop_filter.reference_delta[0] == 2 && header.loop_filter.reference_delta[1] == -17 &&
         header.loop_filter.reference_delta[2] == 0 && header.loop_filter.reference_delta[3] == -63 &&
         header.loop_filter.mode_delta[0] == 0 && header.loop_filter.mode_delta[1] == 6 &&
@@ -1166,8 +1117,7 @@ void test_vp8_keyframe_control() noexcept {
         header.token_partitions[3].bytes.count == 2 && header.quantization.base_quantizer == 100 &&
         header.quantization.y1_dc_delta == 3 && header.quantization.y2_dc_delta == -4 &&
         header.quantization.y2_ac_delta == 0 && header.quantization.uv_dc_delta == 0 &&
-        header.quantization.uv_ac_delta == -15 && header.refresh_entropy_probabilities &&
-        header.coefficient_probability_updates == 3 && probabilities.coefficient[0] == 0 &&
+        header.quantization.uv_ac_delta == -15 && probabilities.coefficient[0] == 0 &&
         probabilities.coefficient[33] == 17 && probabilities.coefficient[528] == 255 &&
         header.use_skip_probability && header.skip_probability == 0 && header.macroblock_reader.ok();
     expect(branch_exact, "vp8_control_all_optional_branches_and_four_partitions");
@@ -1306,11 +1256,6 @@ void test_lossy_webp_keyframe_decode() noexcept {
     alpha_webp[20] = 0;
     expect(!webp_parse(ConstSlice<u8>{alpha_webp, sizeof(alpha_webp)}, &image).ok(),
            "lossy_webp_alpha_feature_correlation_reject");
-    expect(lossy_webp_decode_keyframe(ConstSlice<u8>{kWebpOne, sizeof(kWebpOne)}, &image, &frame, &header,
-                                      &probabilities, &g_vp8_mode_workspace, &g_vp8_coefficient_workspace,
-                                      nullptr, {}, {})
-                   .error == LossyWebpError::unsupported_codec,
-           "lossy_webp_lossless_codec_reject");
 }
 
 void test_animated_webp_lossless() noexcept {
@@ -1329,7 +1274,7 @@ void test_animated_webp_lossless() noexcept {
     expect(parsed.ok() && animation.width == 4 &&
                animation.height == 4 && animation.frame_count == 4 && animation.play_count == 2 &&
                animation.background_rgba == 0x80302010u && animation.has_alpha &&
-               !animation.has_color_profile && animation.frames == animation_workspace.frames &&
+               animation.frames == animation_workspace.frames &&
                animation.frames[0].blend == AnimatedWebpBlend::source &&
                animation.frames[1].blend == AnimatedWebpBlend::over &&
                animation.frames[1].dispose == AnimatedWebpDispose::background &&
@@ -1733,7 +1678,7 @@ void test_gif_decode() noexcept {
     for (u32 frame = 0; frame < 4 && all_frames_exact; ++frame) {
         const GifDecodeResult decoded =
             gif_decode_parsed_frame(ConstSlice<u8>{g_png_encoded, fixture.encoded_bytes}, image, frame,
-                                    &workspace, Slice<u8>{g_png_scanlines, sizeof(g_png_scanlines)});
+                                    Slice<u8>{g_png_scanlines, sizeof(g_png_scanlines)});
         all_frames_exact = decoded.ok() && decoded.frame.width == widths[frame] &&
                            decoded.frame.height == heights[frame] &&
                            decoded.duration_us == durations[frame] && decoded.palette.count == 4 &&
@@ -1758,13 +1703,6 @@ void test_gif_decode() noexcept {
         }
     }
     expect(all_frames_exact, "gif_all_frames_exact_indices_local_palette_and_interlace");
-    const GifFrame saved_frame = workspace.frames[0];
-    workspace.frames[0].width = workspace.frames[0].height = 0xffff;
-    const auto oversized = gif_decode_parsed_frame({g_png_encoded, fixture.encoded_bytes}, image, 0,
-                                                  &workspace, {g_png_scanlines, 1});
-    expect(oversized.error == GifError::output_capacity && oversized.pixels == 0xfffe0001u,
-           "gif_16_bit_dimensions_multiply_without_signed_overflow");
-    workspace.frames[0] = saved_frame;
 
     u8 malformed[1'024]{};
     expect(fixture.encoded_bytes <= sizeof(malformed), "gif_fixture_mutation_capacity");
@@ -1790,7 +1728,7 @@ void test_gif_decode() noexcept {
         GifImage lenient{};
         const GifParseResult reparsed = gif_parse(ConstSlice<u8>{malformed, fixture.encoded_bytes}, &lenient, &workspace);
         const GifDecodeResult frame = gif_decode_parsed_frame(ConstSlice<u8>{malformed, fixture.encoded_bytes}, lenient, 1,
-                                                              &workspace, Slice<u8>{g_png_scanlines, sizeof(g_png_scanlines)});
+                                                              Slice<u8>{g_png_scanlines, sizeof(g_png_scanlines)});
         tolerated = reparsed.ok() && lenient.frame_count == 4 && (lenient.frames[1].flags & gif_frame_transparent) == 0 &&
                     frame.ok() && !frame.palette.has_transparency;
         for (u32 y = 0; y < 2 && tolerated; ++y)
@@ -1866,11 +1804,11 @@ void test_gif_decode() noexcept {
         gif_parse(ConstSlice<u8>{malformed, fixture.encoded_bytes}, &malformed_image, &workspace);
     expect(restored.ok() && malformed_parsed.ok() &&
                gif_decode_parsed_frame(ConstSlice<u8>{malformed, fixture.encoded_bytes}, malformed_image, 0,
-                                       &workspace, Slice<u8>{g_png_scanlines, sizeof(g_png_scanlines)})
+                                       Slice<u8>{g_png_scanlines, sizeof(g_png_scanlines)})
                        .error == GifError::lzw_missing_clear,
            "gif_lzw_initial_clear_required");
     expect(gif_decode_parsed_frame(ConstSlice<u8>{g_png_encoded, fixture.encoded_bytes}, image, 0,
-                                   &workspace, Slice<u8>{g_png_scanlines, 15})
+                                   Slice<u8>{g_png_scanlines, 15})
                    .error == GifError::output_capacity,
            "gif_index_output_capacity_reject");
 
@@ -1881,7 +1819,7 @@ void test_gif_decode() noexcept {
     const GifParseResult deferred_parsed =
         gif_parse(ConstSlice<u8>{g_png_encoded, deferred.encoded_bytes}, &image, &workspace);
     const GifDecodeResult deferred_decoded =
-        gif_decode_parsed_frame(ConstSlice<u8>{g_png_encoded, deferred.encoded_bytes}, image, 0, &workspace,
+        gif_decode_parsed_frame(ConstSlice<u8>{g_png_encoded, deferred.encoded_bytes}, image, 0,
                                 Slice<u8>{g_png_scanlines, sizeof(g_png_scanlines)});
     bool deferred_exact = deferred_parsed.ok() && deferred_decoded.ok() && image.play_count == 1 &&
                           deferred_decoded.pixels == 8'192;
@@ -1971,9 +1909,7 @@ void test_png_decode() noexcept {
                image.color_type == 6 && image.bit_depth == 8 && image.channels == 4 &&
                image.bytes_per_pixel == 4 && image.row_bytes == 256 && image.row_stride == 257 &&
                image.inflated_bytes == fixture.filtered_bytes &&
-               image.compressed_bytes == fixture.zlib_bytes && image.idat_span_count == 2 &&
-               decoded.inflate.output_bytes == fixture.filtered_bytes &&
-               decoded.reconstructed_bytes == fixture.filtered_bytes,
+               image.compressed_bytes == fixture.zlib_bytes && image.idat_span_count == 2,
            "png_rgba8_segmented_idat_decode");
 
     bool pixels_match = decoded.ok();
@@ -2137,12 +2073,6 @@ void test_image_dominant_color() noexcept {
                         return x + y < 40 ? green : x * y % 5 == 0 ? 0xFAFAFAFFu : 0x111214FFu;
                     }) == 0xFCFCFC,
            "dominant_color_population_times_volume");
-    // The same 16x16 pixels (the last picture's first rows hold green) with a short histogram or pixel buffer.
-    u32 colors[kImagePaletteColors];
-    expect(image_palette({rgba, 1024}, 16, 16, {histogram, entries}, colors) != 0 &&
-               image_palette({rgba, 1024}, 16, 16, {histogram, entries - 1}, colors) == 0 &&
-               image_palette({rgba, 1023}, 16, 16, {histogram, entries}, colors) == 0,
-           "dominant_color_rejects_short_buffers");
     // The whole palette (Discord's quantizer gives five colours, repeats included; the two-pixel picture one) and
     // the companion a single-colour palette's theme takes as its second colour (the client's first suggestion).
     const auto palette = [&](u32 width, u32 height, auto&& pixel, u32 count, const u32* want) noexcept {

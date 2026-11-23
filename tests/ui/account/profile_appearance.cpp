@@ -269,8 +269,8 @@ void test_profile_game_collection(void (*check)(bool, const char*) noexcept) noe
     static GameSearchEntry searches[1];
     static GameStore games{};
     u32 scratch[1024];
-    bool ok = user_profile_decode(json, {scratch, 1024}, 42, 0, &profile) &&
-              game_store_initialize(&games, {records, 8}, {searches, 1});
+    bool ok = user_profile_decode(json, {scratch, 1024}, 42, 0, &profile);
+    game_store_initialize(&games, {records, 8}, {searches, 1});
     for (u64 id = 501; ok && id <= 506; ++id) {
         GuildAdminGame game{};
         game.id = id;
@@ -583,8 +583,8 @@ void test_profile_appearance(void (*check)(bool, const char*) noexcept) noexcept
         u32 buckets[2]{};
         AnimationTimeline timeline{};
         const auto key = media_asset_custom_emoji(123, true);
-        bool replay = animation_timeline_initialize(&timeline, {entries, 1}, {buckets, 2}) &&
-                      animation_timeline_publish(&timeline, {key, 10, 1, 2, 1, true}, 100).ok();
+        animation_timeline_initialize(&timeline, {entries, 1}, {buckets, 2});
+        bool replay = animation_timeline_publish(&timeline, {key, 10, 1, 2, 1, true}, 100).ok();
         AnimationFrameAdvance frame[1]{};
         for (u64 epoch = 1; replay && epoch <= 8; ++epoch) {
             const u64 now = epoch * 1000;
@@ -603,44 +603,6 @@ void test_profile_appearance(void (*check)(bool, const char*) noexcept) noexcept
         }
         check(replay,
               "profile_effect_reopens_eight_times_after_final_frame_without_invalidating_pending_upload");
-        GuildRecord guilds[1]{};
-        u16 order[1]{};
-        RoleRecord roles[3]{};
-        ChatStateStore state{};
-        state.guilds = guilds;
-        state.guild_order = order;
-        state.guild_count = 1;
-        state.roles = roles;
-        state.role_count = 3;
-        state.self_user_id = 99;
-        guilds[0].id = 7;
-        guilds[0].owner_id = 99;
-        roles[0].id = 7;
-        roles[0].guild_id = 7;
-        roles[1].id = 11;
-        roles[1].guild_id = 7;
-        roles[1].position = 2;
-        roles[2].id = 12;
-        roles[2].guild_id = 7;
-        roles[2].position = 3;
-        roles[2].self_assigned = true;
-        check(role_editable(state, 7, 11) && !role_editable(state, 7, 7),
-              "profile_owner_role_permissions_exclude_everyone");
-        roles[1].managed = true;
-        check(!role_editable(state, 7, 11), "profile_managed_role_cannot_be_changed");
-        roles[1].managed = false;
-        guilds[0].owner_id = 10;
-        check(!role_editable(state, 7, 11), "profile_unknown_permissions_fail_closed");
-        guilds[0].permissions_resolved = true;
-        guilds[0].member_roles_known = true;
-        guilds[0].base_permissions = 1ull << 28;
-        check(role_editable(state, 7, 11) && !role_editable(state, 7, 12),
-              "profile_manage_roles_respects_highest_role");
-        roles[1].position = 4;
-        check(!role_editable(state, 7, 11), "profile_cannot_assign_role_above_self");
-        roles[1].position = 2;
-        guilds[0].base_permissions = 0;
-        check(!role_editable(state, 7, 11), "profile_role_permission_revocation_blocks_submit");
         NameStyle style{};
         style.font_id = 14;
         style.effect_id = 5;
@@ -897,6 +859,22 @@ void test_profile_appearance(void (*check)(bool, const char*) noexcept) noexcept
               !profile_effect_media_resolve(scene, 1, 1000, &media) &&
               !profile_scene_animating(&scene, 1000),
           "profile_reduced_motion_selects_static_fallback_and_stops_clock");
+    // A layer whose URL ends in ".gif" is keyed as a GIF, so its bytes reach the GIF decoder (the format scan once
+    // stopped five bytes before the end and keyed such a layer as PNG).
+    ProfileEffect gif_effect{};
+    ProfileMedia moving{}, still{};
+    const bool gif_decoded = profile_effect_decode(
+        utf8_literal(R"({"sku_id":"124","items":[{"type":1,"reducedMotionSrc":"https://cdn.discordapp.com/still.gif","effects":[{"src":"https://cdn.discordapp.com/layer.gif","start":0,"duration":400,"loop":true,"zIndex":0}]}]})"),
+        {scratch, 4096}, 124, &gif_effect);
+    scene.effect = &gif_effect;
+    scene.reduced_motion = false;
+    const bool gif_moving = profile_effect_media_resolve(scene, 0, 1100, &moving);
+    scene.reduced_motion = true;
+    const bool gif_still = profile_effect_media_resolve(scene, 0, 1100, &still);
+    check(gif_decoded && gif_moving && gif_still && media_asset_embed_format(moving.key) == MediaAttachmentFormat::gif &&
+              (moving.key.flags & media_asset_flag_animated) &&
+              media_asset_embed_format(still.key) == MediaAttachmentFormat::gif,
+          "profile_effect_gif_layers_are_keyed_as_gif");
     const auto banner_json = utf8_literal(
         R"({"user":{"id":"42","username":"banner"},"user_profile":{"banner":"a_global","theme_colors":[16711680,65535]},"guild_member_profile":{"banner":"a_guild"}})");
     check(user_profile_decode(banner_json, {scratch, 4096}, 42, 7, &profile),

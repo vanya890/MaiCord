@@ -68,7 +68,7 @@ void run(bool no_library) noexcept {
           "audio unavailable: the device lists are empty, so the selectors show only the default");
 
     VoiceAudioOutput output{};
-    check(voice_audio_output_start_device(&output, nullptr, render, nullptr) && voice_audio_output_running(output),
+    check(voice_audio_output_start_device(&output, L"", render, nullptr) && voice_audio_output_running(output),
           "audio unavailable: voice output starts its retrying worker");
     thread_sleep(100);
     voice_audio_output_stop(&output);

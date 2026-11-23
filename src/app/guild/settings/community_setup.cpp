@@ -5,7 +5,6 @@
 namespace maicord::app_detail::server_settings {
 namespace {
 
-
 GuildSettings guild_values() noexcept {
     const auto* guild = chat_state_store_find_guild(state(), owner->guild_id);
     return guild ? guild->settings : GuildSettings{};
@@ -223,7 +222,7 @@ void project(Bank& bank) noexcept {
 }
 
 bool disable_confirmed(TextFormOwnerKey key, Utf8View) noexcept {
-    if (!form_valid(key) || !owner->server_access)
+    if (!form_valid(key))
         return false;
     application_text_form_close(false, false);
     guild_community_overview_disable(&owner->server_access->overview_draft);
@@ -304,19 +303,17 @@ void activate(const SettingsLayerActivation& activation) noexcept {
     repaint();
 }
 
-void choose(Menu menu, u32 action) noexcept {
+// The page's popups open only once its state is made.
+void choose(Menu menu, u32 index) noexcept {
     auto* s = owner->server_access;
-    if (!s || menu != Menu::server_access || action < kMenuChoiceBase)
+    if (menu != Menu::server_access)
         return;
-    const u32 index = action - kMenuChoiceBase;
     const AccessMenu kind = s->menu;
     s->menu = AccessMenu::none;
     if (kind == AccessMenu::locale) {
         access_choose_locale(&s->overview_draft, index);
         return;
     }
-    if (index >= kPopupCapacity)
-        return;
     const u64 channel = owner->menu_channel[index];
     if (!community()) {
         if (kind == AccessMenu::rules_channel)
@@ -348,10 +345,9 @@ bool can_save() noexcept {
 }
 
 Op next_save() noexcept {
-    auto* s = owner->server_access;
-    if (!s || !can_save())
+    if (!can_save()) // false without the access state
         return Op::none;
-    s->step = AccessStep::overview_update;
+    owner->server_access->step = AccessStep::overview_update;
     return Op::server_access;
 }
 

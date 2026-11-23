@@ -10,6 +10,13 @@
 
 namespace maicord {
 
+// Plugin decoration tones are theme roles; MC_TONE_ROLE keeps the author colour.
+static Color message_author_decoration_color(const Theme& theme, u8 tone, const Color& author) noexcept {
+    if (tone == kUiPluginToneRole)
+        return author;
+    return tone ? ui_icon_role_color(theme, ui_plugin_slot_role(tone)) : ui_background_muted_text_color(theme);
+}
+
 // One author-line measurement (a name, a badge or a decoration label), keyed by the author; `salt` tells the runs apart.
 static bool measure_author_text(UiTextMeasureCache* cache, u64 author_id, Utf8View text,
                                 const ConstSlice<TextStyleSpan>& spans, float width, u16 salt, UiTextFace face,
@@ -35,8 +42,7 @@ bool message_author_layout(const MessageScene& scene, const MessageTextCommand& 
         command.measurement_slot != 0 || !scene.timeline || !scene.timeline->store ||
         command.owner.manager != &scene.widgets)
         return false;
-    const auto found = message_store_find(*scene.timeline->store, command.message_id);
-    const auto* record = found.ok() ? message_store_resolve(*scene.timeline->store, found.handle) : nullptr;
+    const auto* record = message_store_find_record(*scene.timeline->store, command.message_id);
     if (!record)
         return false;
     // Only the row's author widget carries the name header. Every other

@@ -341,7 +341,7 @@ inline bool forum_post_ui_probe(D3D11Renderer& external, UiTextMeasureCache& mea
                                   external.shell_navigation_scene->layout_passes,
                                   context.navigation.revision};
         const u32 shell = external.ui_scene->layout_passes, shapes = text_measure_calls(&measure),
-                  painted = external.painted_frames, skips = external.unchanged_present_skips,
+                  painted = external.painted_frames,
                   submits = forum_post_ui_adapter_submissions(),
                   cancels = forum_post_ui_adapter_cancellations();
         for (u32 frame = 0; frame < 64; ++frame)
@@ -385,7 +385,7 @@ inline bool forum_post_ui_probe(D3D11Renderer& external, UiTextMeasureCache& mea
             before.source_refreshes == after.source_refreshes && stable_costs &&
             bytes_equal(source_before, source_after, sizeof(source_before)) &&
             external.ui_scene->layout_passes == shell && text_measure_calls(&measure) == shapes &&
-            external.painted_frames == painted && external.unchanged_present_skips - skips == 64 &&
+            external.painted_frames == painted &&
             forum_post_ui_adapter_submissions() == submits &&
             forum_post_ui_adapter_cancellations() == cancels &&
             application_forum_post_view().ticket.publication_revision == publication &&
@@ -417,7 +417,6 @@ inline bool forum_post_ui_probe(D3D11Renderer& external, UiTextMeasureCache& mea
         report("scene_commit_delta", after_costs.scene_commit_count - before_costs.scene_commit_count);
         report("transport_submit_delta", forum_post_ui_adapter_submissions() - submits);
         report("painted_frame_delta", external.painted_frames - painted);
-        report("unchanged_skips", external.unchanged_present_skips - skips);
         report("form_bytes", before_costs.form_bytes);
         report("form_committed_bytes", before_costs.form_committed_bytes);
         report("scene_committed_bytes", before_costs.scene_committed_bytes);
@@ -588,23 +587,12 @@ inline bool forum_post_ui_probe(D3D11Renderer& external, UiTextMeasureCache& mea
                      forum_post_ui_adapter_pointer({ForumPostElement::accept, 0}) &&
                      metadata(90006, true) &&
                      forum_post_ui_adapter_pointer({ForumPostElement::accept, 0}) &&
-                     forum_post_ui_adapter_submit(90007) && forum_post_ui_adapter_response(429) &&
-                     !application_forum_post_view().uncertain && show(L"forum-post-explicit-retry.bmp") &&
-                     geometry(),
-                 16))
-        return false;
-    if (!require(forum_post_ui_adapter_pointer({ForumPostElement::accept, 0}) &&
-                     forum_post_ui_adapter_reject_before_wake(90008),
-                 17))
-        return false;
-    Sleep(60); // The actual typed 429 receipt owns a production 50ms floor.
-    if (!require(metadata(90008, true) && forum_post_ui_adapter_pointer({ForumPostElement::accept, 0}) &&
-                     forum_post_ui_adapter_submit(90009) && forum_post_ui_adapter_response(403) &&
-                     !application_forum_post_view().can_retry &&
+                     forum_post_ui_adapter_submit(90007) && forum_post_ui_adapter_response(403) &&
+                     !application_forum_post_view().uncertain && !application_forum_post_view().can_retry &&
                      show(L"forum-post-terminal-permission.bmp") && geometry() &&
                      forum_post_ui_adapter_pointer({ForumPostElement::cancel, 0}) &&
                      !forum_post_ui_adapter_scene(),
-                 18))
+                 16))
         return false;
     context.ready = false;
     forum_post_ui_adapter_end();

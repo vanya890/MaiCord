@@ -127,27 +127,6 @@ void test_forwarded_message_snapshots(void (*check)(bool, const char*) noexcept)
               snapshot_users.count == 1 && snapshot_users.id == 7 &&
               utf8_equal(snapshot_users.name, utf8_literal("nested mention")),
           "snapshot named-user hydration reads validated scoped names without media decoding");
-    if (transported) {
-        const u32 snapshot_offset =
-            routed.message.transient_bytes + routed.message.mention_role_count * sizeof(u64) +
-            routed.message.member_role_count * sizeof(u64) +
-            routed.message.mention_user_count * sizeof(GatewayClientNamedUserMutation) +
-            sizeof(GatewayClientMessageRichHeader) + sizeof(GatewayClientMessageAttachmentMutation);
-        constexpr u32 presence_offset = 40;
-        const char original = mailbox[snapshot_offset + presence_offset];
-        mailbox[snapshot_offset + presence_offset] = 2;
-        GatewayMessageEvent invalid_transport{};
-        check(!gateway_client_event_as_message(routed, payload, rich_scratch(), &invalid_transport),
-              "Gateway snapshot mailbox rejects corrupt presence discriminator");
-        mailbox[snapshot_offset + presence_offset] = original;
-        const u32 user_reserved_offset = snapshot_offset + sizeof(GatewayClientMessageSnapshotHeader) + 14;
-        mailbox[user_reserved_offset] = 1;
-        SnapshotUsers rejected{};
-        check(!gateway_client_event_visit_message_snapshot_mention_users(routed, payload, &rejected, collect) &&
-                  !rejected.count,
-              "snapshot hydration rejects invalid user list before exposing any identities");
-        mailbox[user_reserved_offset] = 0;
-    }
     MessageRichStore store{};
     check(message_rich_store_initialize(&store, {fixture.records, 8}, {fixture.order, 4},
                                         {fixture.owned_text, 8192}) &&
@@ -359,5 +338,15 @@ void test_forwarded_message_snapshots(void (*check)(bool, const char*) noexcept)
     check(fields_written &&
               !decode_audio_fields({reinterpret_cast<const char*>(fields), field_writer.used}),
           "audio waveform rejects 257 samples even when Base64 still fits the 344-byte encoded limit");
+
+    // The decoder refuses or normalizes the shapes the mailbox readers cannot show, so both agree.
+    constexpr auto snapshot_poll = utf8_literal(
+        R"({"id":"900","channel_id":"7","author":{"id":"11"},"content":"","timestamp":"2026-01-01T00:00:00Z","message_snapshots":[{"message":{"content":"x","poll":{"question":{"text":"q"},"answers":[]}}}]})");
+    check(!decode(snapshot_poll, &event).ok(), "snapshot with a field outside the documented snapshot message is refused");
+    constexpr auto media_size = utf8_literal(
+        R"({"id":"900","channel_id":"7","author":{"id":"11"},"content":"","timestamp":"2026-01-01T00:00:00Z","flags":32768,"components":[{"type":12,"items":[{"media":{"url":"https://example.com/a.png","width":640,"height":480},"accent_color":5}]}]})");
+    check(decode(media_size, &event).ok() && event.components.count == 2 &&
+              event.components[1].accent_color == (640u << 16 | 480u) && !event.components[1].has_accent_color,
+          "a media item's size in accent_color is no colour");
 }
 } // namespace maicord

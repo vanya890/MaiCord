@@ -131,19 +131,6 @@ struct ApplicationNotifications {
     bool live, ready, snapshot, snapshot_failed, enrolled, focused, has_create_sequence, snapshot_partial, work_pending,
         backpressured, history_turn, audio_backpressured, audio_failed, audio_preference, voice_sounds, mention_on_all;
     Utf8View status;
-#if defined(MAICORD_NOTIFICATION_FIXTURE)
-    void(*fixture_sink)(void*,const DesktopNotificationPayload&) noexcept;
-    void* fixture_context;
-    NotificationAudioResult(*fixture_audio_sink)(void*,const NotificationAudioRequest&) noexcept;
-    NotificationAudioStatus(*fixture_audio_status)(void*) noexcept;
-    u64(*fixture_clock)(void*) noexcept;
-    void* fixture_audio_context;
-    DesktopNotificationShowState fixture_show_state;
-    DesktopNotificationResult(*fixture_retention_remove)(void*,DesktopNotificationActivation) noexcept;
-    void* fixture_retention_context;
-    u32 fixture_retention_failure_bank;
-    bool fixture_focus_known, fixture_focused;
-#endif
 };
 namespace {
 // A channel the user sees: listed, with View Channel.
@@ -157,43 +144,18 @@ bool local_dnd(const Application& a) noexcept {
     return snapshot.authoritative && snapshot.status==GatewayUserStatus::dnd;
 }
 bool popup_sink(const Application& a,const ApplicationNotifications& n) noexcept {
-#if defined(MAICORD_NOTIFICATION_FIXTURE)
-    return a.preferences.desktop_enabled && (n.enrolled || n.fixture_sink);
-#else
     return a.preferences.desktop_enabled && n.enrolled;
-#endif
 }
-bool focused(const ApplicationNotifications& n) noexcept {
-    (void)n;
-#if defined(MAICORD_NOTIFICATION_FIXTURE)
-    if(n.fixture_focus_known) return n.fixture_focused;
-#endif
+// The size option keeps this one copy for the three callers. Inlined into them, it costs 16 bytes more .text.
+bool focused() noexcept {
     return application_window_focused();
 }
-u64 sound_clock(const ApplicationNotifications& n) noexcept {
-    (void)n;
-#if defined(MAICORD_NOTIFICATION_FIXTURE)
-    if(n.fixture_clock) return n.fixture_clock(n.fixture_audio_context);
-#endif
-    return clock_monotonic_milliseconds();
-}
 bool audio_sink(const ApplicationNotifications& n) noexcept {
-#if defined(MAICORD_NOTIFICATION_FIXTURE)
-    return n.fixture_audio_sink && n.fixture_audio_status && !n.audio_failed;
-#else
     return n.audio.initialized && !n.audio_failed;
-#endif
 }
 bool audio_capacity(const ApplicationNotifications& n,u32 needed) noexcept {
     if(!audio_sink(n)) return false;
-#if defined(MAICORD_NOTIFICATION_FIXTURE)
-    const auto state=n.fixture_audio_status(n.fixture_audio_context);
-    return state.enabled && !state.stopping && !state.worker_exited &&
-        state.queued<=kNotificationAudioQueueCapacity && state.outstanding<=kNotificationAudioVoiceCapacity &&
-        needed<=kNotificationAudioQueueCapacity-state.queued && needed<=kNotificationAudioVoiceCapacity-state.outstanding;
-#else
     return notification_audio_can_accept(&n.audio,needed);
-#endif
 }
 void audio_error(ApplicationNotifications& n,NotificationAudioResult result) noexcept {
     if(result.ok()) return;
@@ -204,13 +166,9 @@ void audio_error(ApplicationNotifications& n,NotificationAudioResult result) noe
 }
 void audio_observe(ApplicationNotifications& n) noexcept {
     if(!audio_sink(n)) return;
-#if defined(MAICORD_NOTIFICATION_FIXTURE)
-    const auto state=n.fixture_audio_status(n.fixture_audio_context);
-#else
     // The status read takes the audio thread's lock: ask first, with no lock, if it has news.
     if(!notification_audio_status_pending(&n.audio)) return;
     const auto state=notification_audio_status(&n.audio);
-#endif
     // A request can fail on the worker after submit accepted it.
     if(state.failed>n.audio_failures_logged) {
         n.audio_failures_logged=state.failed;
@@ -234,11 +192,7 @@ void audio_preferences(Application& a,ApplicationNotifications& n) noexcept {
     }
 }
 NotificationAudioResult audio_submit(ApplicationNotifications& n,const NotificationAudioRequest& request) noexcept {
-#if defined(MAICORD_NOTIFICATION_FIXTURE)
-    return n.fixture_audio_sink(n.fixture_audio_context,request);
-#else
     return notification_audio_submit(&n.audio,request);
-#endif
 }
 void sound_submit(ApplicationNotifications& n,u32 id,u64 epoch) noexcept {
     // Streamer Mode's "Disable all sound effects".
@@ -251,7 +205,7 @@ void sound_submit(ApplicationNotifications& n,u32 id,u64 epoch) noexcept {
 }
 void sound_throttled(ApplicationNotifications& n,u32 id,u64 epoch) noexcept {
     if(!id || epoch!=n.audio_epoch || !n.audio_preference || !audio_sink(n)) return;
-    const auto invocation=notification_sound_throttle_request(&n.sound_throttle,sound_clock(n),
+    const auto invocation=notification_sound_throttle_request(&n.sound_throttle,clock_monotonic_milliseconds(),
         {epoch,id==2?NotificationSoundKind::message3:NotificationSoundKind::message1});
     if(invocation.invoke) sound_submit(n,invocation.request.kind==NotificationSoundKind::message3?2:1,invocation.request.generation);
 }
@@ -288,7 +242,6 @@ bool retention_unavailable(ApplicationNotifications& n) noexcept {
 bool retention_room(ApplicationNotifications& n,u64 channel) noexcept {
     const auto room=notification_retention_room(&n.retention,channel);
     if(room.ok()) return true;
-    if(room.error!=NotificationRetentionError::full_channels) return retention_unavailable(n);
     // Two replacement banks grow only when a new channel needs a slot. The
     // old banks remain valid until both allocations and rebind succeed.
     const u32 old_capacity=n.retention.rows.count;
@@ -300,14 +253,8 @@ bool retention_room(ApplicationNotifications& n,u64 channel) noexcept {
     // VirtualAlloc commits whole pages, so the byte counts need no rounding here.
     const u64 row_bytes=u64{capacity}*sizeof(NotificationRetentionRow);
     const u64 index_bytes=u64{slots}*sizeof(u32);
-#if defined(MAICORD_NOTIFICATION_FIXTURE)
-    const bool allocate_rows=n.fixture_retention_failure_bank!=1;
-    const bool allocate_index=n.fixture_retention_failure_bank!=2;
-#else
-    constexpr bool allocate_rows=true, allocate_index=true;
-#endif
-    auto* rows=allocate_rows?commit_pages<NotificationRetentionRow>(static_cast<SIZE_T>(row_bytes)):nullptr;
-    auto* index=rows && allocate_index?commit_pages<u32>(static_cast<SIZE_T>(index_bytes)):nullptr;
+    auto* rows=commit_pages<NotificationRetentionRow>(static_cast<SIZE_T>(row_bytes));
+    auto* index=rows?commit_pages<u32>(static_cast<SIZE_T>(index_bytes)):nullptr;
     if(!rows || !index) {
         if(rows) pages_release(rows);
         return retention_unavailable(n);
@@ -332,7 +279,6 @@ void release_storage(ApplicationNotifications& n) noexcept {
     stable_storage_release(&n.guild_scopes); stable_storage_release(&n.channel_scopes);
 }
 ApplicationNotifications* ensure(Application* a) noexcept {
-    if(!a) return nullptr;
     if(a->notifications) return a->notifications;
     auto* n = commit_pages<ApplicationNotifications>();
     if(!n) return nullptr;
@@ -416,11 +362,6 @@ void transport_error(ApplicationNotifications& n,DesktopNotificationResult resul
 void retention_close(ApplicationNotifications& n,DesktopNotificationActivation target) noexcept {
     // Windows closes a stable profile/message tag. Source permits duplicate
     // opaque request IDs; its private IPC does not prove a unique close nonce.
-#if defined(MAICORD_NOTIFICATION_FIXTURE)
-    if(n.fixture_retention_remove) {
-        transport_error(n,n.fixture_retention_remove(n.fixture_retention_context,target)); return;
-    }
-#endif
     if(n.enrolled) transport_error(n,desktop_notifications_remove_message(&n.native,target));
 }
 // The message's server names its roles, as in the official client.
@@ -578,7 +519,6 @@ void application_notifications_set_avatar_source(ApplicationNotificationAvatarFu
     g_notification_avatar = source;
 }
 bool application_notifications_initialize(Application* a) noexcept {
-    if(!a) return false;
     if(!notification_identity_set_process({app_id,sizeof(app_id)/sizeof(wchar_t)-1}).ok()) return false;
     // A path-sized identity is transient and does not enlarge Application.
     auto* identity=commit_pages<Identity>();
@@ -599,7 +539,7 @@ bool application_notifications_initialize(Application* a) noexcept {
     return result.ok();
 }
 void application_notifications_attach_window(Application* a) noexcept {
-    if(!a || !a->notifications) return;
+    if(!a->notifications) return;
     auto& n=*a->notifications;
     if(n.native.runtime) desktop_notifications_set_wake(&n.native,wake_target(*a));
     // Startup attaches HWND before the first account request launches audio.
@@ -608,14 +548,14 @@ void application_notifications_attach_window(Application* a) noexcept {
     }
 }
 void application_notifications_voice_sounds(Application* a,bool enabled) noexcept {
-    auto* n=a?a->notifications:nullptr;
+    auto* n=a->notifications;
     if(!n || n->voice_sounds==enabled) return;
     n->voice_sounds=enabled;
     // The worker turns on or off only while message sounds are off.
     if(!n->audio_preference) audio_reset(*n,enabled && n->profile!=0);
 }
 void application_notifications_voice_sound(Application* a,VoiceConnectionSound sound,u32 volume_percent) noexcept {
-    auto* n=a?a->notifications:nullptr;
+    auto* n=a->notifications;
     // Streamer Mode's "Disable all sound effects". A full worker skips the sound: a refused submit turns audio off.
     if(!n || sound==VoiceConnectionSound::none || !n->voice_sounds || !volume_percent || volume_percent>100 ||
         application_streamer_disable_sounds() || !audio_capacity(*n,1)) return;
@@ -681,10 +621,10 @@ bool application_notifications_setup(Application* a) noexcept {
     return result.ok();
 }
 Utf8View application_notifications_status(const Application* a) noexcept {
-    return a && a->notifications?a->notifications->status:utf8_literal("Desktop notifications aren't set up yet. Select Set up to turn them on.");
+    return a->notifications?a->notifications->status:utf8_literal("Desktop notifications aren't set up yet. Select Set up to turn them on.");
 }
 const MessageNotificationStore* application_notifications_store(const Application* a) noexcept {
-    return a && a->notifications?&a->notifications->settings:nullptr;
+    return a->notifications?&a->notifications->settings:nullptr;
 }
 bool application_notifications_project(Application* a,u64 guild,u64 channel,const MessageNotificationSetting& value) noexcept {
     auto* n=ensure(a); if(!n || (!guild && !channel)) return false;
@@ -711,7 +651,7 @@ bool application_notifications_project(Application* a,u64 guild,u64 channel,cons
 }
 namespace {
 void acknowledge(Application* a,u64 channel,bool defer_removal) noexcept {
-    if(!a || !a->notifications || !channel) return;
+    if(!a->notifications || !channel) return;
     auto& n=*a->notifications;
     notification_retention_discard_channel(&n.retention,channel);
     if(n.display) {
@@ -732,7 +672,7 @@ void application_notifications_ack(Application* a,u64 channel) noexcept {
     acknowledge(a,channel,false);
 }
 bool application_notifications_can_pop(Application* a) noexcept {
-    if(!a || !a->notifications) return true;
+    if(!a->notifications) return true;
     auto& n=*a->notifications;
     audio_preferences(*a,n); audio_observe(n);
     if(!n.ready || !n.live || n.snapshot || n.snapshot_failed || n.profile!=a->account.status.profile_id) {
@@ -757,14 +697,14 @@ bool application_notifications_can_pop(Application* a) noexcept {
     return available && !n.audio_backpressured;
 }
 bool application_notifications_gateway_pending(const Application* a) noexcept {
-    if(!a || !a->notifications) return false;
+    if(!a->notifications) return false;
     const auto& n=*a->notifications;
     if(n.audio_backpressured)
         return !n.audio_preference || !audio_sink(n) || audio_capacity(n,2);
     return n.backpressured;
 }
 u64 application_notifications_next_wake(const Application* a) noexcept {
-    if(!a || !a->notifications) return 0;
+    if(!a->notifications) return 0;
     const auto& n=*a->notifications;
     // The timer flag first: audio_capacity takes the audio worker's lock.
     u64 deadline{};
@@ -773,10 +713,10 @@ u64 application_notifications_next_wake(const Application* a) noexcept {
     return deadline;
 }
 void application_notifications_selection(Application* a) noexcept {
-    if(!a || !a->notifications || !a->account_ui) return;
+    if(!a->notifications || !a->account_ui) return;
     auto& n=*a->notifications;
     const u64 selected=a->account_ui->chat_state.selected_channel_id;
-    const bool window_focused=focused(n);
+    const bool window_focused=focused();
     if(selected!=n.selected || (window_focused && !n.focused)) {
         // Runs inside focus messages; the toast withdrawal waits for the drain.
         if(selected) acknowledge(a,selected,true);
@@ -788,13 +728,13 @@ static bool row_audio_ready(const ApplicationNotifications& n,const DesktopNotif
     return !row.sound_id || row.sound_epoch!=n.audio_epoch || !n.audio_preference || !audio_sink(n) || audio_capacity(n,1);
 }
 void application_notifications_drain(Application* a) noexcept {
-    if(!a || !a->notifications) return;
+    if(!a->notifications) return;
     auto& n=*a->notifications;
     audio_preferences(*a,n); audio_observe(n);
     const bool audio_can_resume=n.audio_backpressured &&
         (!n.audio_preference || !audio_sink(n) || audio_capacity(n,2));
     if(audio_can_resume) n.work_pending=true;
-    const u64 now=sound_clock(n);
+    const u64 now=clock_monotonic_milliseconds();
     u64 deadline{};
     if(n.ready && n.live && !n.snapshot && !n.snapshot_failed && n.audio_preference &&
         notification_sound_throttle_deadline(n.sound_throttle,&deadline) && now>=deadline && audio_capacity(n,1)) {
@@ -831,7 +771,7 @@ void application_notifications_drain(Application* a) noexcept {
             auto outcome=DesktopNotificationQueueOutcome::failed;
             const auto& id=dispatch.identity;
             const auto* channel=a->account_ui?chat_state_store_find_channel(a->account_ui->chat_state,id.channel_id):nullptr;
-            const bool window_focused=focused(n);
+            const bool window_focused=focused();
             const auto* policy_channel=a->account_ui?chat_state_store_find_channel(a->account_ui->chat_state,
                 id.policy_channel_id?id.policy_channel_id:id.channel_id):nullptr;
             const bool selected=policy_channel && policy_channel->id==a->account_ui->chat_state.selected_channel_id;
@@ -849,26 +789,14 @@ void application_notifications_drain(Application* a) noexcept {
                 if(a->preferences.taskbar_flash) application_taskbar_attention_notify();
                 const DesktopNotificationPayload projected{{id.profile_id,id.channel_id,id.message_id},
                     dispatch.title,dispatch.body,dispatch.avatar_file_uri,id.silent};
-#if defined(MAICORD_NOTIFICATION_FIXTURE)
-                if(n.fixture_sink) {
-                    n.fixture_sink(n.fixture_context,projected);
-                    if(n.fixture_show_state==DesktopNotificationShowState::submitted) outcome=DesktopNotificationQueueOutcome::submitted;
-                    else if(n.fixture_show_state==DesktopNotificationShowState::retry_required && dispatch.attempt<2)
-                        outcome=DesktopNotificationQueueOutcome::retry;
-                }
-                else
-#endif
-                {
-                    const auto shown=desktop_notifications_show_once(&n.native,projected);
-                    if(shown.state==DesktopNotificationShowState::submitted) outcome=DesktopNotificationQueueOutcome::submitted;
-                    else if(shown.state==DesktopNotificationShowState::retry_required && dispatch.attempt<2)
-                        outcome=DesktopNotificationQueueOutcome::retry;
-                    else transport_error(n,shown.result);
-                }
+                const auto shown=desktop_notifications_show_once(&n.native,projected);
+                if(shown.state==DesktopNotificationShowState::submitted) outcome=DesktopNotificationQueueOutcome::submitted;
+                else if(shown.state==DesktopNotificationShowState::retry_required && dispatch.attempt<2)
+                    outcome=DesktopNotificationQueueOutcome::retry;
+                else transport_error(n,shown.result);
             }
-            const auto completed=desktop_notification_queue_complete(&n.display->queue,id.token,dispatch.attempt,outcome);
-            if(completed.error==DesktopNotificationQueueError::none && outcome==DesktopNotificationQueueOutcome::submitted &&
-                !completed.canceled) {
+            const auto completed=desktop_notification_queue_complete(&n.display->queue,outcome);
+            if(outcome==DesktopNotificationQueueOutcome::submitted && !completed.canceled) {
                 // Source's async callback has no epoch guard. Keep native
                 // privacy/cancellation barriers if Show pumps READY/account
                 // events; the activation channel decides retention.
@@ -885,8 +813,7 @@ void application_notifications_drain(Application* a) noexcept {
                     }
                 } else retention_close(n,{id.profile_id,id.channel_id,id.message_id});
             }
-            if(completed.error==DesktopNotificationQueueError::none && valid &&
-                outcome==DesktopNotificationQueueOutcome::failed && !completed.canceled && id.sound_id)
+            if(valid && outcome==DesktopNotificationQueueOutcome::failed && !completed.canceled && id.sound_id)
                 sound_throttled(n,id.sound_id,id.sound_epoch);
             if(completed.removal_required) {
                 // Existing canceled-Show cleanup removes the whole Windows
@@ -921,10 +848,10 @@ void application_notifications_drain(Application* a) noexcept {
         log_write(LogLevel::warning,"notifications","activation_navigation_failed");
 }
 void application_notifications_wake(Application* a) noexcept {
-    if(a && a->notifications) a->notifications->work_pending=true;
+    if(a->notifications) a->notifications->work_pending=true;
 }
 void application_notifications_account_stop(Application* a) noexcept {
-    if(!a || !a->notifications) return;
+    if(!a->notifications) return;
     auto& n=*a->notifications;
     audio_reset(n,false);
     if(n.enrolled && n.profile) transport_error(n,desktop_notifications_remove_profile(&n.native,n.profile));
@@ -937,7 +864,7 @@ void application_notifications_account_stop(Application* a) noexcept {
     desktop_notifications_discard_activations(&n.native);
 }
 void application_notifications_release(Application* a) noexcept {
-    if(!a || !a->notifications) return;
+    if(!a->notifications) return;
     auto& n=*a->notifications;
     const auto joined=notification_audio_release(&n.audio,2000);
     if(!joined.ok()) {
@@ -953,63 +880,12 @@ void application_notifications_release(Application* a) noexcept {
 void application_notifications_prepare_shutdown(Application* a) noexcept {
     // Normal process shutdown retains OS history for later cold activation.
     // Explicit account invalidation still removes that profile's history.
-    if(a && a->notifications) {
+    if(a->notifications) {
         audio_reset(*a->notifications,false);
         a->notifications->backpressured=a->notifications->audio_backpressured=false;
         a->notifications->profile=0;
     }
 }
-#if defined(MAICORD_NOTIFICATION_FIXTURE)
-bool application_notifications_fixture_sink(Application* a,void(*sink)(void*,const DesktopNotificationPayload&) noexcept,void* context) noexcept {
-    auto* n=ensure(a); if(!n) return false;
-    n->fixture_sink=sink; n->fixture_context=context; return true;
-}
-bool application_notifications_fixture_audio(Application* a,
-    NotificationAudioResult(*sink)(void*,const NotificationAudioRequest&) noexcept,
-    NotificationAudioStatus(*status)(void*) noexcept,u64(*clock)(void*) noexcept,void* context) noexcept {
-    if((sink&&!status)||(!sink&&status)) return false;
-    auto* n=ensure(a); if(!n || n->audio.runtime) return false;
-    n->fixture_audio_sink=sink; n->fixture_audio_status=status;
-    n->fixture_clock=clock; n->fixture_audio_context=context; return true;
-}
-void application_notifications_fixture_focus(Application* a,bool value) noexcept {
-    if(auto* n=ensure(a)) {n->fixture_focus_known=true;n->fixture_focused=value;}
-}
-void application_notifications_fixture_show_state(Application* a,DesktopNotificationShowState state) noexcept {
-    if(auto* n=ensure(a)) n->fixture_show_state=state;
-}
-bool application_notifications_fixture_retention_remove(Application* a,
-    DesktopNotificationResult(*remove)(void*,DesktopNotificationActivation) noexcept,void* context) noexcept {
-    auto* n=ensure(a); if(!n) return false;
-    n->fixture_retention_remove=remove; n->fixture_retention_context=context; return true;
-}
-void application_notifications_fixture_retention_oom(Application* a,u32 bank) noexcept {
-    if(auto* n=ensure(a)) n->fixture_retention_failure_bank=bank<=2?bank:1;
-}
-u64 application_notifications_fixture_retained(Application* a,u64 channel,u32 ordinal) noexcept {
-    u64 ticket{};
-    if(a && a->notifications) notification_retention_ticket(&a->notifications->retention,channel,ordinal,&ticket);
-    return ticket;
-}
-ApplicationNotificationFixtureMetrics application_notifications_fixture_metrics(Application* a) noexcept {
-    if(!a || !a->notifications) return {};
-    const auto& n=*a->notifications;
-    ApplicationNotificationFixtureMetrics metrics{};
-    metrics.guilds=n.settings.guild_count; metrics.overrides=n.settings.override_count;
-    metrics.threads=n.settings.thread_count; metrics.ready=n.ready; metrics.live=n.live;
-    metrics.audio_epoch=n.audio_epoch; metrics.audio_backend_epoch=n.audio.epoch;
-    notification_sound_throttle_deadline(n.sound_throttle,&metrics.sound_deadline);
-    metrics.audio_failed=n.audio_failed;
-    metrics.audio_worker_started=n.audio.runtime!=nullptr;
-    metrics.audio_enabled=n.audio.enabled;
-    metrics.audio_output_percent=static_cast<u32>(ReadAcquire(&n.sound_assets.output_percent));
-    metrics.retention_channels=n.retention.count;
-    metrics.retention_capacity_channels=n.retention.rows.count;
-    for(u32 i=0;i<n.retention.count;++i) saturating_accumulate(metrics.retention_tickets,u64{n.retention.rows[i].count});
-    if(n.display) metrics.display_outstanding=desktop_notification_queue_metrics(&n.display->queue).outstanding;
-    return metrics;
-}
-#endif
 inline static bool invalidates_previews(GatewayClientDispatchKind kind) noexcept {
     switch(kind) {
     case GatewayClientDispatchKind::notification_snapshot_begin:
@@ -1088,7 +964,7 @@ __declspec(noinline) static void apply_sidecar(ApplicationNotifications* n,const
     }
 }
 void application_notifications_gateway(Application* a,const GatewayClientEvent& event,ConstSlice<u8> payload) noexcept {
-    if(!a || event.dispatch_payload_bytes!=payload.count) return;
+    if(event.dispatch_payload_bytes!=payload.count) return;
     auto* n=a->notifications;
     if(event.kind==GatewayClientEventKind::ready) {
         n=ensure(a); if(!n) return;
@@ -1158,7 +1034,7 @@ void application_notifications_gateway(Application* a,const GatewayClientEvent& 
             (!event.notification.override_count || stable_storage_reserve(&n->staging,event.notification.override_count));
         auto* rows=stable_storage_data<MessageNotificationOverride>(n->staging);
         for(u32 i=0;valid && i<event.notification.override_count;++i)
-            valid=gateway_client_notification_override_at(event,payload,i,rows+i);
+            valid=gateway_client_notification_override_at(payload,i,rows+i);
         const u64 version=(event.notification.flags&gateway_notification_version_known)?event.notification.version:n->settings.version;
         // Snapshot entries come from one server-confirmed packet, whose per-guild
         // versions may differ. Accept every entry before advancing the stored
@@ -1233,7 +1109,7 @@ void application_notifications_gateway(Application* a,const GatewayClientEvent& 
 MessageReadBadge application_notifications_read_badge(void* context,const GatewayClientEvent& event,
                                                       ConstSlice<u8> payload) noexcept {
     const auto* a=static_cast<Application*>(context);
-    if(!a||!a->notifications||!a->account_ui||
+    if(!a->notifications||!a->account_ui||
         event.message.mention_role_count>kGatewayMessageMentionRoleMaximumIds)return MessageReadBadge::none;
     const auto& n=*a->notifications;const auto& state=a->account_ui->chat_state;
     const auto* channel=chat_state_store_find_channel(state,event.message.channel_id);
@@ -1263,7 +1139,7 @@ MessageReadBadge application_notifications_read_badge(void* context,const Gatewa
 }
 void application_notifications_message(void* context,const GatewayClientEvent& event,ConstSlice<u8> payload) noexcept {
     auto* a=static_cast<Application*>(context);
-    if(!a || !a->notifications || !a->account_ui || event.dispatch_kind!=GatewayClientDispatchKind::message_create) return;
+    if(!a->notifications || !a->account_ui || event.dispatch_kind!=GatewayClientDispatchKind::message_create) return;
     auto& n=*a->notifications; auto& ui=*a->account_ui; const auto& state=ui.chat_state;
     if(n.profile!=a->account.status.profile_id || !event.has_sequence) return;
     if(n.has_create_sequence && event.sequence<=n.create_sequence) return;
@@ -1310,7 +1186,7 @@ void application_notifications_message(void* context,const GatewayClientEvent& e
     input.guild_default_known=!channel->guild_id || (gs && (gs->flags&gateway_notification_guild_default_known));
     input.guild_default=gs && (gs->flags&gateway_notification_guild_default_mentions)?MessageNotificationLevel::mentions:MessageNotificationLevel::all;
     mention_flags(input,event);
-    input.focused=focused(n);
+    input.focused=focused();
     input.selected=policy_channel->id==state.selected_channel_id;
     // This process's own call; a voice state from another client never counts.
     input.current_voice_channel=ui.voice_session.channel_id==policy_channel->id &&
@@ -1400,7 +1276,7 @@ void application_notifications_message(void* context,const GatewayClientEvent& e
         avatar=g_notification_avatar(message.author_id,hash,{avatar_uri,sizeof(avatar_uri)});
     }
     const auto admitted=desktop_notification_queue_enqueue(&display->queue,
-        {n.profile,n.generation,channel->id,message.id,event.sequence,author,text,avatar,true,policy_channel->id,
+        {n.profile,n.generation,channel->id,message.id,author,text,avatar,true,policy_channel->id,
             outputs.sound==NotificationMessageSoundRoute::popup?n.audio_epoch:0,
             outputs.sound==NotificationMessageSoundRoute::popup?1u:0u});
     if(!admitted.ok()) log_u64(LogLevel::warning,"notifications","display_admission_error",static_cast<u64>(admitted.error));

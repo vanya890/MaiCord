@@ -28,29 +28,10 @@ Utf8View report_menu_name(ReportMenuName name) noexcept {
 } // namespace
 
 bool user_note_valid(const Utf8View& note) noexcept {
-    if ((!note.data && note.bytes) || note.bytes > kUserNoteMaximumBytes)
+    if (note.bytes > kUserNoteMaximumBytes)
         return false;
     const auto validation = utf8_validate(note);
     return validation.valid && validation.codepoints <= kUserNoteMaximumCodepoints;
-}
-
-bool user_social_request_valid(const UserSocialRequest& r) noexcept {
-    switch (r.operation) {
-    case UserSocialOperation::note_get:
-        return r.user_id != 0;
-    case UserSocialOperation::note_put:
-        return r.user_id != 0 && user_note_valid(r.text);
-    case UserSocialOperation::report_menu:
-        return r.report < ReportMenuName::count;
-    case UserSocialOperation::report_submit:
-        return r.report < ReportMenuName::count && r.text.data && r.text.bytes >= 2 &&
-               r.text.bytes <= kUserSocialMaximumBodyBytes && r.text.data[0] == '{' &&
-               r.text.data[r.text.bytes - 1] == '}' && utf8_validate(r.text).valid;
-    case UserSocialOperation::message_flags:
-        return r.channel_id && r.message_id;
-    default:
-        return false;
-    }
 }
 
 namespace {
@@ -88,11 +69,11 @@ RestRouteKey user_social_route(const UserSocialRequest& r) noexcept {
     }
 }
 
+// account_user_social_submit gives kUserSocialMaximumTargetBytes and kUserSocialMaximumBodyBytes. A note passed
+// user_note_valid in note_form_save or the note store, and a report body was written by report_write_submit into a
+// kUserSocialMaximumBodyBytes buffer. The ProtocolWriter stops at the end of the output.
 UserSocialWriteResult user_social_write_target(const UserSocialRequest& r, Slice<u8> output) noexcept {
-    if (!user_social_request_valid(r) || !output.data)
-        return {0, UserSocialWriteError::input};
-    u8 staged[kUserSocialMaximumTargetBytes];
-    ProtocolWriter w{{staged, sizeof(staged)}, 0};
+    ProtocolWriter w{output, 0};
     bool ok = protocol_write(&w, "/api/v9");
     switch (r.operation) {
     case UserSocialOperation::note_get:
@@ -111,30 +92,25 @@ UserSocialWriteResult user_social_write_target(const UserSocialRequest& r, Slice
         ok = ok && protocol_write(&w, "/channels/", r.channel_id, "/messages/", r.message_id);
         break;
     }
-    return protocol_writer_finish<UserSocialWriteResult>(w, ok, output, staged);
+    return protocol_writer_finish<UserSocialWriteResult>(w, ok);
 }
 
 UserSocialWriteResult user_social_write_body(const UserSocialRequest& r, Slice<u8> output) noexcept {
-    if (!user_social_request_valid(r) || !output.data || !user_social_has_body(r.operation))
-        return {0, UserSocialWriteError::input};
     if (r.operation == UserSocialOperation::report_submit) {
-        if (r.text.bytes > output.count)
-            return {0, UserSocialWriteError::capacity};
         copy_bytes(output.data, r.text.data, r.text.bytes);
         return {r.text.bytes, UserSocialWriteError::none};
     }
-    u8 staged[kUserNoteMaximumBytes * 6 + 64];
-    ProtocolWriter w{{staged, sizeof(staged)}, 0};
+    ProtocolWriter w{output, 0};
     bool ok = false;
     if (r.operation == UserSocialOperation::note_put)
         ok = protocol_write(&w, "{\"note\":", json_text(r.text), '}');
     else
         ok = protocol_write(&w, "{\"flags\":", r.flags, '}');
-    return protocol_writer_finish<UserSocialWriteResult>(w, ok, output, staged);
+    return protocol_writer_finish<UserSocialWriteResult>(w, ok);
 }
 
 bool user_note_decode(Utf8View body, Slice<u32> scratch, bool gateway, UserNoteRecord* output) noexcept {
-    if (!body.data || !body.bytes)
+    if (!body.bytes)
         return false;
     const auto scan = json_scan_structurals_avx1(body, scratch);
     if (!scan.ok())
@@ -356,7 +332,7 @@ void report_menu_release(ReportMenu* menu) noexcept {
 }
 
 bool report_menu_decode(Utf8View body, Slice<u32> scratch, ReportMenu* output) noexcept {
-    if (!body.data || body.bytes < 2 || body.data[0] != '{')
+    if (body.bytes < 2 || body.data[0] != '{')
         return false;
     const auto scan = json_scan_structurals_avx1(body, scratch);
     if (!scan.ok())
@@ -428,15 +404,14 @@ const ReportNode* report_menu_node(const ReportMenu& menu, u32 id) noexcept {
 UserSocialWriteResult report_write_submit(const ReportMenu& menu, const ReportSubmission& s,
                                           Slice<u8> output) noexcept {
     const bool message = s.name == ReportMenuName::message;
-    if (!output.data || s.name >= ReportMenuName::count || !s.breadcrumbs.count ||
+    if (s.name >= ReportMenuName::count || !s.breadcrumbs.count ||
         s.breadcrumbs.count > kReportMaximumBreadcrumbs || (!s.answers.data && s.answers.count) ||
         (message ? !s.channel_id || !s.message_id : !s.user_id))
         return {0, UserSocialWriteError::input};
     for (u32 i = 0; i < s.breadcrumbs.count; ++i)
         if (!report_menu_node(menu, s.breadcrumbs[i]))
             return {0, UserSocialWriteError::input};
-    u8 staged[kUserSocialMaximumBodyBytes];
-    protocol_detail::JsonBody b{{staged, sizeof(staged)}};
+    protocol_detail::JsonBody b{output};
     b.begin_object();
     b.member_if(menu.version_json.bytes, "version", menu.version_json);
     b.member_if(menu.variant_json.bytes, "variant", menu.variant_json);
@@ -482,6 +457,6 @@ UserSocialWriteResult report_write_submit(const ReportMenu& menu, const ReportSu
     }
     b.member("name", json_text(report_menu_name(s.name)));
     b.end_object();
-    return protocol_writer_finish<UserSocialWriteResult>(b.writer, b.ok, output, staged);
+    return protocol_writer_finish<UserSocialWriteResult>(b.writer, b.ok);
 }
 } // namespace maicord

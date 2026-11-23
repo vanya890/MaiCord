@@ -514,8 +514,7 @@ float row_required_height(const MessageScene& scene, const MessageSceneRowWidget
 
 const MessageRichRecord* snapshot_rich(const MessageScene& scene, u64 message_id) noexcept {
     if (scene.plugin_decorations && g_ui_plugin_render_query) {
-        const MessageStoreResult found = message_store_find(*scene.timeline->store, message_id);
-        const MessageRecord* record = found.ok() ? message_store_resolve(*scene.timeline->store, found.handle) : nullptr;
+        const MessageRecord* record = message_store_find_record(*scene.timeline->store, message_id);
         if (record && plugin_folded(scene, *record))
             return nullptr;
     }
@@ -612,6 +611,9 @@ bool prepare_resident_measurements(MessageScene* scene, const UiRect& viewport) 
     const float default_content = content_height(*scene), default_reply = reply_height(*scene);
     const float snapshot_width = maximum(1.f, width - 2 * snapshot_padding(*scene));
     constexpr float divider_height = kUiUnreadDividerStyle.height;
+    // The part of each row's measurement key that is the same for the whole pass.
+    const u64 pass_key = hash_mix(hash_mix(hash_mix(kHash64Seed, timeline.reset_generation), width_units),
+                                  scene->theme_geometry_revision);
     // A timeline's sources run in ascending id order, so each rich search starts where the last one ended. Another
     // order gets the same answers.
     u32 rich_cursor = 0;
@@ -645,13 +647,10 @@ bool prepare_resident_measurements(MessageScene* scene, const UiRect& viewport) 
         auto* cached = message_scene_detail::measurement(scene, handle.slot);
         if (!cached)
             return false;
-        u64 key = hash_mix(kHash64Seed, record->id);
-        key = hash_mix(key, timeline.reset_generation);
+        u64 key = hash_mix(pass_key, record->id);
         key = hash_mix(key, handle.generation);
         key = hash_mix(key, record->revision);
         key = hash_mix(key, rich_layout_signature(rich));
-        key = hash_mix(key, width_units);
-        key = hash_mix(key, scene->theme_geometry_revision);
         // Compact group starts carry the author name inside the body text.
         if (scene->display.compact)
             key = hash_mix(key, grouped ? 2 : 1);
@@ -692,17 +691,15 @@ bool prepare_resident_measurements(MessageScene* scene, const UiRect& viewport) 
     if (!message_timeline_restore_scroll(&timeline, restored, timeline.follow_bottom))
         return false;
     scene->prepared_signature = epoch;
-    saturating_increment(scene->preparation_passes);
     return true;
 }
 
 namespace {
+// The handles are the row's, live since the materialization made them.
 bool set_fixed_height(MessageScene* scene, UiWidgetHandle handle, float height) noexcept {
-    UiLayoutNode* node = ui_widget_manager_layout_node(&scene->widgets, handle);
-    if (!node || !ui_extent_valid(height)) {
+    if (!ui_extent_valid(height))
         return false;
-    }
-    node->spec.style.height = ui_layout_fixed(height);
+    ui_widget_manager_layout_node(&scene->widgets, handle)->spec.style.height = ui_layout_fixed(height);
     return true;
 }
 
@@ -726,15 +723,13 @@ static bool apply_row_specs(MessageScene* scene, MessageSceneRowWidget* row, con
                         result_card_leading(*scene) + result_card_trailing(*scene);
     const float content = maximum(0.0f, resident_height - fixed);
     UiLayoutNode* row_node = ui_widget_manager_layout_node(&scene->widgets, row->widget);
-    if (!row_node) {
-        return false;
-    }
     row_node->spec.style.height = ui_layout_fixed(resident_height);
     row_node->spec.style.gap = avatar_gap(*scene);
-    if (scene->plugin_decorations)
-        if (auto* widget = ui_widget_manager_resolve(&scene->widgets, row->widget))
-            widget->flags = row->redacted ? static_cast<u16>(widget->flags | ui_widget_block_input)
-                                          : static_cast<u16>(widget->flags & ~ui_widget_block_input);
+    if (scene->plugin_decorations) {
+        auto* widget = ui_widget_manager_resolve(&scene->widgets, row->widget);
+        widget->flags = row->redacted ? static_cast<u16>(widget->flags | ui_widget_block_input)
+                                      : static_cast<u16>(widget->flags & ~ui_widget_block_input);
+    }
     row_node->spec.style.padding =
         UiInsets{metrics(*scene).message_left,
                  row_top_padding(*scene, row->grouped) + row_leading(*scene, *row) +
@@ -742,9 +737,6 @@ static bool apply_row_specs(MessageScene* scene, MessageSceneRowWidget* row, con
                  metrics(*scene).message_right,
                  row_bottom_padding(*scene, row->grouped) + result_card_trailing(*scene)};
     UiLayoutNode* avatar_node = ui_widget_manager_layout_node(&scene->widgets, row->avatar);
-    if (!avatar_node) {
-        return false;
-    }
     avatar_node->spec.style.width = ui_layout_fixed(avatar_width(*scene));
     avatar_node->spec.style.height = ui_layout_fixed(avatar_height(*scene, row->grouped));
     avatar_node->spec.style.margin.top = row->grouped && !compact(*scene) ? 0.0f : reply;

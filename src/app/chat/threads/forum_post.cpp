@@ -277,7 +277,7 @@ ForumPostRequest forum_request(ForumOwner& owner, ForumOperation operation) noex
     return request;
 }
 bool forum_draft_text(Utf8View value, u32 bytes, u32 scalars, bool single_line) noexcept {
-    if (value.bytes > bytes || (value.bytes && !value.data))
+    if (value.bytes > bytes)
         return false;
     const auto validation = utf8_validate(value);
     if (!validation.valid || validation.codepoints > scalars)
@@ -310,13 +310,10 @@ bool forum_publish_starter(ForumOwner& owner) noexcept {
     const auto& receipt = owner.candidate;
     if (owner.starter_stale)
         return true; // Normal navigation/history owns the fresher observation.
-    const auto found = message_store_find(g_app.message_view.store, receipt.message_id);
-    if (found.ok()) {
-        const auto* message = message_store_resolve(g_app.message_view.store, found.handle);
-        return message && message->occupied && message->delivery == MessageDeliveryState::authoritative &&
+    if (const auto* message = message_store_find_record(g_app.message_view.store, receipt.message_id))
+        return message->delivery == MessageDeliveryState::authoritative &&
                message->channel_id == receipt.message_channel_id &&
                message->author_id == receipt.message_author_id;
-    }
     GatewayMessageEvent message{};
     message.id = receipt.message_id;
     message.channel_id = receipt.message_channel_id;
@@ -683,7 +680,7 @@ bool application_forum_post_pending(u64 now) noexcept {
         application_forum_attachments_url_candidate(forum_ticket(*forum_owner), now, &request, &draft);
 }
 bool application_forum_post_submit(u64 id, u64 now) noexcept {
-    if (!id || !application_forum_post_pending(now))
+    if (!application_forum_post_pending(now))
         return false;
     auto& owner = *forum_owner;
     ForumPin pin(owner);
@@ -769,8 +766,7 @@ bool application_forum_post_submit(u64 id, u64 now) noexcept {
     return true;
 }
 bool application_forum_post_response(const RestClientResponse& response, Utf8View body) noexcept {
-    if (!forum_owner || !forum_owner->flight.active || !response.request_id ||
-        forum_owner->flight.id != response.request_id)
+    if (!forum_owner || !forum_owner->flight.active || forum_owner->flight.id != response.request_id)
         return false;
     auto& owner = *forum_owner;
     ForumPin pin(owner);

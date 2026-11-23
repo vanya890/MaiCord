@@ -183,14 +183,12 @@ AccountCredentialForgetResult logout_native_forget(const AccountPaths& paths) no
         f.file_order_error = true;
     return account_credential_forget_complete_after_join(paths);
 }
-AccountHostStopResult logout_native_stop(AccountHost* host, u32 timeout, u64 monotonic,
-                                         u64 unix_time) noexcept {
+AccountHostStopResult logout_native_stop(AccountHost* host, u32 timeout) noexcept {
     auto& f = *logout_native::fixture;
     InterlockedExchange(&f.stop_active, 1);
     f.stop_thread = GetCurrentThreadId();
     ++f.stop_attempts;
-    if (host == &app_detail::g_app.account || timeout != app_detail::kAccountStopTimeoutMs || !monotonic ||
-        !unix_time)
+    if (host == &app_detail::g_app.account || timeout != app_detail::kAccountStopTimeoutMs)
         f.host_order_error = true;
     SetEvent(f.stop_entered);
     AccountHostStopResult result{};
@@ -619,7 +617,6 @@ bool warm(u32 sample) noexcept {
             return false;
     auto& r = g_app.renderer;
     const auto before = snapshot();
-    const auto skips = r.unchanged_present_skips;
     const auto posts = fixture->total_posts;
     for (u32 i = 0; i < 64; ++i) {
         application_account_logout_pump();
@@ -627,8 +624,7 @@ bool warm(u32 sample) noexcept {
             return false;
     }
     const auto after = snapshot();
-    bool valid = r.unchanged_present_skips - skips == 64 &&
-                 before.owner_committed == after.owner_committed &&
+    bool valid = before.owner_committed == after.owner_committed &&
                  before.form_signature == after.form_signature && fixture->total_posts == posts;
     for (u32 i = 0; i < 12; ++i)
         valid = valid && before.values[i] == after.values[i];

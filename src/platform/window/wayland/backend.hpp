@@ -43,7 +43,6 @@ struct PointerState {
     float axis_px_x, axis_px_y;  // wl_pointer.axis in surface units, positive = right and down
     i32 axis_value120_x, axis_value120_y;
     i32 axis_discrete_x, axis_discrete_y;
-    u8 axis_source;
     float remainder_x, remainder_y;  // pixel scroll not yet turned into 120ths
     ClickTracker click;
 
@@ -342,8 +341,9 @@ float pixel_scale() noexcept;
 void surface_sync() noexcept;
 // The viewport destination or integer buffer scale of the surface, each sent when it changed (applied by the next commit).
 void apply_surface_geometry() noexcept;
-// A new scale from an integer source (wl_output, preferred_buffer_scale) or fractional-scale: scale_120.
-void window_scale_changed(u32 scale_120) noexcept;
+// A new scale from an integer source (wl_output, preferred_buffer_scale) or fractional-scale: scale_120. One outside
+// 60 to 1200 (0 too) is refused.
+void window_scale_changed(u64 scale_120) noexcept;
 // Dispatches until `done()` is true, the connection fails or `timeout_ms` passes.
 bool dispatch_until(bool (*done)() noexcept, u32 timeout_ms) noexcept;
 void connection_check() noexcept;

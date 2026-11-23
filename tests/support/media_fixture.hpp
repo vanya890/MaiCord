@@ -94,7 +94,6 @@ bool jpeg_icc_fixture_write_profile_byte(Slice<u8> encoded, const JpegIccFixture
                                          u32 profile_offset, u8 value) noexcept;
 
 u32 png_fixture_rgba(u32 x, u32 y, u32 width, u32 height) noexcept;
-u32 png_format_fixture_rgba(u8 color_type, u8 bit_depth, u32 x, u32 y) noexcept;
 u32 apng_fixture_source_rgba(u32 frame, u32 x, u32 y) noexcept;
 u32 apng_fixture_canvas_rgba(u32 presented_frame, u32 x, u32 y) noexcept;
 u8 gif_fixture_source_index(u32 frame, u32 x, u32 y) noexcept;
@@ -110,9 +109,9 @@ void png_fixture_write_be32(u8* output, u32 value) noexcept;
 
 // The decode of one parsed frame, returned by value.
 inline GifDecodeResult gif_decode_parsed_frame(ConstSlice<u8> encoded, const GifImage& image, u32 frame_index,
-                                               GifWorkspace* workspace, Slice<u8> indices) noexcept {
+                                               Slice<u8> indices) noexcept {
     GifDecodeResult result;
-    gif_decode_parsed_frame(&result, encoded, image, frame_index, workspace, indices);
+    gif_decode_parsed_frame(&result, encoded, image, frame_index, indices);
     return result;
 }
 
@@ -126,7 +125,7 @@ inline GifDecodeResult gif_decode_frame(ConstSlice<u8> encoded, u32 frame_index,
         result.error = parsed.error;
         return result;
     }
-    gif_decode_parsed_frame(&result, encoded, *image, frame_index, workspace, indices);
+    gif_decode_parsed_frame(&result, encoded, *image, frame_index, indices);
     result.parse = parsed;
     return result;
 }

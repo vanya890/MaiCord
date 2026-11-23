@@ -239,7 +239,7 @@ bool voice_audio_capture_start(VoiceAudioCapture* capture, const wchar_t* device
     r->context = context;
     r->channels = channels;
     // An ID that is not a PulseAudio name (a Windows endpoint ID in shared settings) selects the default.
-    if (!device_id || !pulse::device_name_from_id(device_id, r->device, sizeof(r->device)))
+    if (!pulse::device_name_from_id(device_id, r->device, sizeof(r->device)))
         r->device[0] = 0;
     r->stop = event_create(true, false);
     r->wake = event_create(false, false);
@@ -256,7 +256,7 @@ bool voice_audio_capture_start(VoiceAudioCapture* capture, const wchar_t* device
 }
 
 void voice_audio_capture_stop(VoiceAudioCapture* capture) noexcept {
-    if (!capture || !capture->runtime)
+    if (!capture->runtime)
         return;
     auto* r = static_cast<Runtime*>(capture->runtime);
     event_set(r->stop);
@@ -281,8 +281,6 @@ VoiceAudioCaptureStatus voice_audio_capture_status(const VoiceAudioCapture& capt
 }
 
 u32 voice_audio_devices(bool capture, Slice<VoiceAudioDevice> output) noexcept {
-    if (!output.data || !output.count)
-        return 0;
     const Waitable event = event_create(false, false);
     if (!event)
         return 0;

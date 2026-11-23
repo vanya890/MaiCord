@@ -2,7 +2,6 @@
 #include "maicord/protocol/encoding/writer.hpp"
 #include "maicord/core/decimal.hpp"
 #include "maicord/core/ascii.hpp"
-#include "maicord/core/byte_range.hpp"
 #include "../encoding/json_field_lists.hpp"
 
 namespace maicord {
@@ -19,13 +18,11 @@ u32 twitch_playback_body(Utf8View id, Slice<u8> output, bool live) noexcept {
     if (!(live ? twitch_channel_id(id) : twitch_vod_id(id))) return 0;
     char canonical[25];
     if (live) { for (u32 i = 0; i < id.bytes; ++i) canonical[i] = ascii_lower(id.data[i]); id.data = canonical; }
-    u8 staged[512]; ProtocolWriter w{{staged, sizeof(staged)}, 0};
+    ProtocolWriter w{output, 0};
     const auto prefix = live ? utf8_literal("{\"query\":\"query { streamPlaybackAccessToken(channelName:\\\"")
                              : utf8_literal("{\"query\":\"query { videoPlaybackAccessToken(id:\\\"");
-    const bool valid = protocol_write(&w, prefix, id,
-        "\\\", params:{platform:\\\"web\\\",playerBackend:\\\"mediaplayer\\\",playerType:\\\"embed\\\"}) { value signature } }\"}");
-    if (!valid || !output.data || output.count < w.used) return 0;
-    copy_bytes(output.data, staged, w.used); return w.used;
+    return protocol_write(&w, prefix, id,
+        "\\\", params:{platform:\\\"web\\\",playerBackend:\\\"mediaplayer\\\",playerType:\\\"embed\\\"}) { value signature } }\"}") ? w.used : 0;
 }
 namespace {
 using protocol_detail::FieldSet;
@@ -43,9 +40,8 @@ struct Scratch {
 }
 EmbedPlayerError twitch_playback_manifest(Utf8View json, Utf8View id, u64 now, Slice<u32> scratch, EmbedStream* output, bool live) noexcept {
     using E = EmbedPlayerError;
-    if (!(live ? twitch_channel_id(id) : twitch_vod_id(id)) || !now || !output || !json.data || !json.bytes || json.bytes > 64 * 1024 ||
-        !byte_range_valid(json.data, json.bytes) || !byte_range_valid(output, sizeof(*output)) ||
-        byte_ranges_overlap(json.data, json.bytes, output, sizeof(*output))) return E::invalid_input;
+    if (!(live ? twitch_channel_id(id) : twitch_vod_id(id)) || !now || !json.bytes || json.bytes > 64 * 1024)
+        return E::invalid_input;
     const auto scan = json_scan_structurals_avx1(json, scratch);
     if (!scan.ok()) return scan.error == JsonScanError::output_overflow ? E::capacity : E::malformed;
     const JsonIndexedDocument doc{json, {scratch.data, scan.count}};

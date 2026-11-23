@@ -7,9 +7,9 @@
 namespace maicord {
 
 inline constexpr u32 kUserAuthCoordinatorRequestBytes = 32 * 1024;
-inline constexpr u32 kUserAuthCoordinatorSecretBytes = 64 * 1024;
+inline constexpr u32 kUserAuthCoordinatorSecretBytes = 63 * 1024;
 inline constexpr u32 kUserAuthResetCoordinatorRequestBytes = 72 * 1024;
-inline constexpr u32 kUserAuthResetCoordinatorSecretBytes = 104 * 1024;
+inline constexpr u32 kUserAuthResetCoordinatorSecretBytes = 103 * 1024;
 inline constexpr u32 kUserAuthCoordinatorMaximumTokenBytes = kAccountProfileMaximumCredentialBytes;
 
 enum class UserAuthCoordinatorPhase : u8 {
@@ -76,15 +76,12 @@ enum class UserAuthCoordinatorEventKind : u8 {
     phone_rejected,
 };
 
+// The secrets a caller copies out: the security key challenge and what the CAPTCHA bridge shows.
 enum class UserAuthCoordinatorSecretKind : u8 {
     webauthn_challenge,
-    captcha_service,
     captcha_sitekey,
     captcha_rqdata,
-    captcha_rqtoken,
-    captcha_session_id,
     captcha_user_flow,
-    suspended_user_token,
 };
 
 struct UserAuthCoordinatorEvent {

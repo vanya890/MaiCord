@@ -44,9 +44,8 @@ void test_media_audio(void (*check)(bool,const char*) noexcept) noexcept {
     check(media_audio_ring_native_queue_empty(ring,0),"media clock: EOF confirms an empty submitted prefix");
     const auto before=ring;u32 nan_bits=0x7fc00000;float nan{};copy_bytes(&nan,&nan_bits,4);input[1]=nan;
     check(media_audio_ring_write(&ring,1,{input,2}).error==MediaAudioError::invalid_input&&bytes_equal(&before,&ring,sizeof(ring))&&
-        media_audio_ring_write(&ring,2,{output,2}).error==MediaAudioError::stale_epoch&&
-        media_audio_ring_write(&ring,1,{storage,2}).error==MediaAudioError::invalid_input,
-        "media ring: NaN, stale epoch and alias failures preserve cursors atomically");
+        media_audio_ring_write(&ring,2,{output,2}).error==MediaAudioError::stale_epoch,
+        "media ring: NaN and stale epoch failures preserve cursors atomically");
     input[0]=2;input[1]=-2;check(media_audio_ring_write(&ring,1,{input,2}).ok()&&media_audio_ring_render(&ring,{output,2},.75f)==1&&output[0]==1.5f&&output[1]==-1.5f,
         "media ring: finite overrange PCM applies gain and does not clip, so the system applies the volume before any limit");
     check(!media_audio_ring_native_queue_empty(ring,1)&&!media_audio_ring_native_queue_empty(ring,0),
@@ -85,7 +84,7 @@ void test_media_audio(void (*check)(bool,const char*) noexcept) noexcept {
         "media clock: missing output/rate/frequency, product overflow and sum overflow refuse atomically");
     MediaAudio owner{};MediaAudioConfig config{};config.pcm={storage,4096};config.sample_rate=48000;config.channels=2;config.source_origin_100ns=-100000;
     check(media_audio_initialize(&owner,config).ok()&&!owner.runtime&&media_audio_status(&owner).presentation_time_100ns==-100000&&
-        !media_audio_status(&owner).clock_valid&&!media_audio_status(&owner).owned_handles,
+        !media_audio_status(&owner).clock_valid,
         "media lifecycle: metadata opens no audio device/thread and reports no fabricated hardware clock");
     input[0]=.25f;input[1]=-.25f;
     check(media_audio_write(&owner,1,{input,2}).ok()&&media_audio_volume(&owner,.4f).ok()&&owner.config.volume==.4f&&

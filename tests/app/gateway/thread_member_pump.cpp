@@ -5,6 +5,7 @@
 #include "maicord/model/guild/member_store.hpp"
 #include "maicord/model/user/store.hpp"
 #include "../../support/chat_state_lists.hpp"
+#include "../../support/test_user_bank.hpp"
 
 namespace maicord {
 namespace thread_pump_probe {
@@ -15,9 +16,7 @@ struct Fixture {
     GuildMemberRecord member_records[8];
     u32 member_order[8];
     UserStore users;
-    UserRecord user_records[16];
-    u32 user_order[16];
-    u8 user_names[4096];
+    TestUserBank<16, 4096> user_bank;
     ChatStateStore state;
     GuildRecord guild;
     ChannelRecord channels[4];
@@ -34,8 +33,7 @@ bool initialize() noexcept {
     auto& f = fixture;
     if (!thread_member_store_initialize(&f.threads, {f.banks[0], 8}, {f.banks[1], 8}) ||
         !guild_member_store_initialize(&f.members, {f.member_records, 8}, {f.member_order, 8}) ||
-        !user_store_initialize(&f.users, {f.user_records, 16}, {f.user_order, 16},
-            {f.user_names, sizeof(f.user_names)}) ||
+        !f.user_bank.init(&f.users) ||
         !chat_state_store_initialize(&f.state, {&f.guild, 1}, {f.guild_order, 1},
             {f.channels, 4}, {f.channel_order, 4}, {f.state_names, sizeof(f.state_names)})) return false;
     f.guild.id = 7; f.guild.owner_id = 1; f.guild.occupied = true;
@@ -65,7 +63,7 @@ bool route(Utf8View source, GatewayClientEvent* event, ConstSlice<u8>* payload) 
     bool handled = false;
     if (!gateway_decode_envelope(source, {f.structurals, 4096}, 32, &envelope).ok() ||
         !gateway_client_route_thread_member_dispatch(envelope, {f.structurals, 4096}, 32,
-            {f.packet, sizeof(f.packet)}, event, payload, &handled).ok() || !handled) return false;
+            {f.packet, sizeof(f.packet)}, 0, event, payload, &handled).ok() || !handled) return false;
     event->kind = GatewayClientEventKind::dispatch;
     event->dispatch_payload_bytes = payload->count;
     return true;
@@ -111,25 +109,11 @@ void test_thread_member_pump(void (*check)(bool, const char*) noexcept) noexcept
     check(apply(utf8_literal(R"({"op":0,"t":"THREAD_MEMBER_LIST_UPDATE","d":{"guild_id":"7","thread_id":"81","members":[]}})")).ok() &&
         f.threads.known && !f.threads.count, "thread pump: empty snapshot is a known-empty replacement");
 
-    check(apply(snapshot).ok(), "thread pump: retained snapshot ready for malformed packet");
-    GatewayClientEvent event{}; ConstSlice<u8> payload{};
-    const bool routed = route(utf8_literal(R"({"op":0,"t":"THREAD_MEMBER_LIST_UPDATE","d":{"guild_id":"7","thread_id":"81","members":[{"user_id":"4"},{"user_id":"5","member":{"user":{"id":"5","username":"Later"},"roles":[]}}]}})"), &event, &payload);
-    const u32 before_invalid = f.threads.revision, member_revision = f.members.revision, user_revision = f.users.revision;
-    if (routed && payload.count) {
-        --payload.count; event.dispatch_payload_bytes = payload.count;
-        const auto rejected = message_event_pump_consume(&f.pump, event, payload);
-        check(!rejected.ok() && rejected.kind == MessageEventPumpConsumeKind::rejected &&
-            f.threads.revision == before_invalid && f.members.revision == member_revision && f.users.revision == user_revision &&
-            thread_member_store_contains(f.threads, 2), "thread pump: malformed trailing record applies no earlier membership or profiles");
-    } else check(false, "thread pump: malformed trailing fixture routes");
-
-    // A rejected packet deliberately retires durable thread proof. A fresh
-    // typed metadata/self update is required before exercising another scope.
-    event = channel_event(GatewayClientDispatchKind::channel_update, 82, 12);
+    GatewayClientEvent event = channel_event(GatewayClientDispatchKind::channel_update, 82, 12);
     event.state.thread_self_joined_known = event.state.thread_self_joined = true;
     event.state.thread_locked_known = true;
     check(message_event_pump_consume(&f.pump,event,{}).ok(),
-        "thread pump: fresh private thread metadata and self proof restore after malformed packet gap");
+        "thread pump: fresh private thread metadata and self proof apply");
     f.state.selected_channel_id = 82;
     const auto old_scope = apply(snapshot);
     check(old_scope.ok() && old_scope.kind == MessageEventPumpConsumeKind::ignored_dispatch &&

@@ -25,7 +25,6 @@ struct Spec {
 struct Shortcuts {
     bool started;
     bool hook_added;
-    GlobalShortcutsState state;
     GlobalShortcutHandler handler;
     void* context;
     Spec specs[kMaxShortcuts];
@@ -40,7 +39,6 @@ Shortcuts g;
 
 void fail(const char* why) noexcept {
     log_write(LogLevel::trace, "global_shortcuts", why);
-    g.state = GlobalShortcutsState::unavailable;
     portal_request_end(&g.request);
 }
 
@@ -55,17 +53,13 @@ void on_activated(void*, const Message& signal) noexcept {
     // The bus's arg0 filter only matches strings, so a signal for another session is dropped here.
     if (!c_string_equal(session, g.session))
         return;
-    const bool active = signal.member && signal.member[0] == 'A';  // Activated, not Deactivated
-    if (g.handler)
-        g.handler(g.context, id, active, timestamp);
+    const bool active = signal.member[0] == 'A';  // Activated, not Deactivated (message_parse requires a signal's member)
+    g.handler(g.context, id, active, timestamp);
 }
 
 void on_bound(void*, u32 code, Reader*) noexcept {
-    if (code != 0) {
+    if (code != 0)
         fail("the shortcuts were not bound");
-        return;
-    }
-    g.state = GlobalShortcutsState::ready;
 }
 
 // The reply of a method that answers through a Request: the handle to listen on, or the failure (`context` names the
@@ -145,7 +139,6 @@ void on_session_created(void*, u32 code, Reader* results) noexcept {
 }
 
 void create_session(Connection* c) noexcept {
-    g.state = GlobalShortcutsState::starting;
     g.session[0] = 0;
     g.activated = g.deactivated = 0;
     if (!portal_request_begin(&g.request, c, on_session_created, nullptr)) {
@@ -241,8 +234,7 @@ const char* keysym_of(Key key, char (&scratch)[8]) noexcept {
 } // namespace
 
 bool global_shortcut_trigger(Key key, u8 modifiers, char* out, u32 capacity) noexcept {
-    if (capacity)
-        out[0] = 0;
+    out[0] = 0;
     char scratch[8];
     const char* name = keysym_of(key, scratch);
     if (!name)
@@ -271,7 +263,7 @@ bool global_shortcut_trigger(Key key, u8 modifiers, char* out, u32 capacity) noe
 
 bool global_shortcuts_start(const GlobalShortcut* shortcuts, u32 count, GlobalShortcutHandler handler,
                             void* context) noexcept {
-    if (g.started || count == 0 || count > kMaxShortcuts || !shortcuts)
+    if (g.started || count > kMaxShortcuts)
         return false;
     g.started = true;
     g.handler = handler;
@@ -284,13 +276,11 @@ bool global_shortcuts_start(const GlobalShortcut* shortcuts, u32 count, GlobalSh
     }
     if (!g.hook_added) {
         g.hook_added = true;
-        session_bus_add_hook(on_bus);
+        session_bus_add_hook(on_bus);  // runs on_bus at once when the bus is open
+    } else if (Connection* c = session_bus()) {
+        create_session(c);  // the hook runs again only when the bus opens again
     }
     return session_bus_open() && session_bus() != nullptr;
-}
-
-GlobalShortcutsState global_shortcuts_state() noexcept {
-    return g.started ? g.state : GlobalShortcutsState::unavailable;
 }
 
 void global_shortcuts_stop() noexcept {
@@ -306,7 +296,6 @@ void global_shortcuts_stop() noexcept {
         }
     }
     g.started = false;
-    g.state = GlobalShortcutsState::unavailable;
     g.session[0] = 0;
 }
 

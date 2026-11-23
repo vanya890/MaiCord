@@ -3,6 +3,7 @@
 #include "maicord/ui/media/picker_presentation.hpp"
 #include "maicord/ui/chat/search/scene.hpp"
 #include "../../src/render/d3d11/renderer_interaction_state.hpp"
+#include "../support/search_rows.hpp"
 
 namespace maicord {
 namespace pane_glyph_stress_detail {
@@ -36,7 +37,7 @@ inline bool search_row(void* opaque, u32 index, UiSearchRow* out) noexcept {
             utf8_literal("Original controlled search result. No account or provider data is used."),
             utf8_literal("Offline fixture"),
             true,
-            true};
+            9200};
     return true;
 }
 inline bool category_label_clear(const UiMediaPickerScene& scene, const D3D11Renderer& renderer) noexcept {
@@ -141,7 +142,8 @@ inline bool native_pane_glyph_stress_probe(D3D11Renderer& renderer) noexcept {
             renderer.media_picker_scene = old_gallery;
             renderer.search_scene = old_search;
             renderer_bind_settings_scene(&renderer, old_settings);
-            renderer_bind_popup_scene(&renderer, old_popup);
+            if (old_popup)
+                renderer_bind_popup_scene(&renderer, old_popup);
             renderer_bind_text_form(&renderer, old_form);
             renderer_bind_focus_owner(&renderer, old_focus);
             renderer.layer_opacity = opacity;
@@ -153,7 +155,6 @@ inline bool native_pane_glyph_stress_probe(D3D11Renderer& renderer) noexcept {
     } restore{renderer,        gallery,           search,         settings,      previous_gallery,
               previous_search, previous_settings, previous_popup, previous_form, previous_focus,
               previous_opacity};
-    renderer_bind_popup_scene(&renderer, nullptr);
     renderer_bind_text_form(&renderer, nullptr);
     renderer_bind_settings_scene(&renderer, nullptr);
     renderer.layer_opacity = {1, 1, 1};
@@ -180,6 +181,9 @@ inline bool native_pane_glyph_stress_probe(D3D11Renderer& renderer) noexcept {
     gallery_content.phase = UiMediaPickerPhase::ready;
     gallery_content.available_tabs = 7;
     UiSearchSource search_bank{&search_source, 30, 1, search_row};
+    static SearchRows search_rows;
+    if (!search_rows_publish(&search_rows, &search_bank))
+        return fail();
     UiSearchContent search_content{};
     search_content.edit = {utf8_literal("native garden"), 13, 13, true, true, false};
     search_content.status = utf8_literal("Original offline results");
@@ -197,9 +201,8 @@ inline bool native_pane_glyph_stress_probe(D3D11Renderer& renderer) noexcept {
                                            utf8_literal("Original offline cover fixture"),
                                            {&control, 1},
                                            1};
-    if (!ui_page_registry_initialize(&registry, {&page, 1}) ||
-        !ui_page_registry_register(&registry, {{0x72, 1}, utf8_literal("Appearance"), &settings_content})
-             .ok())
+    ui_page_registry_initialize(&registry, {&page, 1});
+    if (!ui_page_registry_register(&registry, {{0x72, 1}, utf8_literal("Appearance"), &settings_content}).ok())
         return fail();
     surface_motion_probe_detail::Readback readback;
     if (!readback.initialize(renderer))

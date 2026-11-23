@@ -3,6 +3,7 @@
 #include "maicord/render/media/atlas.hpp"
 #include "maicord/ui/widgets/presence.hpp"
 #include "maicord/model/user/store.hpp"
+#include "../../support/test_user_bank.hpp"
 
 namespace maicord {
 namespace {
@@ -37,8 +38,8 @@ void test_friends_media(void (*check)(bool, const char*) noexcept) noexcept {
     Source logical{};
     UiFriendsSource source{&logical, logical.count, 1, resolve_row};
     UserStore users{};
-    UserRecord records[160]{};u32 order[160]{};u8 names[8192]{};
-    check(user_store_initialize(&users, {records, 160}, {order, 160}, {names, sizeof(names)}) &&
+    TestUserBank<160, 8192> user_bank;
+    check(user_bank.init(&users) &&
         ui_friends_scene_update(&scene, &source, UiFriendsTab::all, UiFriendsPhase::ready, {}, {0, 0, 800, 600}),
         "friends media: real retained viewport and existing user store initialize without an image bank");
     struct Cleanup {UiFriendsScene* scene;~Cleanup() noexcept {ui_friends_scene_release(scene);}} cleanup{&scene};
@@ -67,8 +68,9 @@ void test_friends_media(void (*check)(bool, const char*) noexcept) noexcept {
 
     MediaAtlas atlas{};MediaAtlasEntry entries[4]{};u32 buckets[8]{};GlyphAtlasEntry allocations[4]{};GlyphAtlasRow rows[1]{};
     AnimationTimeline timeline{};AnimationTimelineEntry animations[8]{};u32 animation_buckets[16]{};
-    check(media_atlas_initialize(&atlas, 32, 32, 0, {entries, 4}, {buckets, 8}, {allocations, 4}, {rows, 1}) &&
-        animation_timeline_initialize(&timeline, {animations, 8}, {animation_buckets, 16}), "friends media: bounded real atlas and animation timeline initialize");
+    animation_timeline_initialize(&timeline, {animations, 8}, {animation_buckets, 16});
+    check(media_atlas_initialize(&atlas, 32, 32, 0, {entries, 4}, {buckets, 8}, {allocations, 4}, {rows, 1}),
+        "friends media: bounded real atlas initializes");
     Probe probe{&atlas, &timeline};
     auto visited = friends_avatar_media_visit(scene, users, callbacks(&probe));
     check(visited.ok && visited.requests == probe.requests && probe.requests > 1 && probe.force_requests == 1 &&
@@ -127,7 +129,7 @@ void test_friends_media(void (*check)(bool, const char*) noexcept) noexcept {
         !friends_avatar_media_visit(scene, users, callbacks(&probe)).requests && !probe.requests,
         "friends media: hidden Friends has no requests and cannot admit a late avatar upload");
     scene.active = true;
-    check(user_store_initialize(&users, {records, 160}, {order, 160}, {names, sizeof(names)}) &&
+    check(user_bank.init(&users) &&
         !friends_avatar_media_current(scene, users, second.key),
         "friends media: user-cache eviction cannot resurrect a stale avatar identity");
 }

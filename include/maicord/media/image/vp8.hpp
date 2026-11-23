@@ -6,7 +6,6 @@ namespace maicord {
 
 enum class Vp8Error : u8 {
     none,
-    invalid_input,
     encoded_limit,
     truncated,
     interframe,
@@ -19,14 +18,11 @@ enum class Vp8Error : u8 {
 
 enum class Vp8BoolError : u8 {
     none,
-    invalid_input,
     truncated,
-    literal_width,
 };
 
 enum class Vp8ControlError : u8 {
     none,
-    invalid_input,
     boolean_stream,
     token_partition_table,
     token_partition_bounds,
@@ -34,9 +30,6 @@ enum class Vp8ControlError : u8 {
 
 enum class Vp8CoefficientError : u8 {
     none,
-    invalid_input,
-    dimensions,
-    token_initialize,
     boolean_stream,
     coefficient_range,
 };
@@ -79,14 +72,9 @@ struct Vp8BoolReader {
 struct Vp8Keyframe {
     ConstSlice<u8> first_partition;
     ConstSlice<u8> remaining_data;
-    u32 payload_bytes;
-    u32 first_partition_bytes;
     u16 width;
     u16 height;
-    u8 version;
-    u8 horizontal_scale;
-    u8 vertical_scale;
-    u8 reserved;
+    u8 reserved[4];
 };
 
 struct Vp8SegmentationHeader {
@@ -95,9 +83,8 @@ struct Vp8SegmentationHeader {
     u8 tree_probability[3];
     u8 enabled;
     u8 update_map;
-    u8 update_data;
     u8 absolute_delta;
-    u8 reserved;
+    u8 reserved[2];
 };
 
 struct Vp8LoopFilterHeader {
@@ -107,8 +94,7 @@ struct Vp8LoopFilterHeader {
     u8 sharpness;
     u8 simple;
     u8 use_delta;
-    u8 update_delta;
-    u8 reserved[3];
+    u8 reserved[4];
 };
 
 struct Vp8QuantizationHeader {
@@ -140,14 +126,10 @@ struct Vp8ControlHeader {
     Vp8SegmentationHeader segmentation;
     Vp8LoopFilterHeader loop_filter;
     Vp8QuantizationHeader quantization;
-    u32 coefficient_probability_updates;
-    u8 color_space;
-    u8 clamping_type;
     u8 token_partition_count;
-    u8 refresh_entropy_probabilities;
     u8 use_skip_probability;
     u8 skip_probability;
-    u8 reserved[2];
+    u8 reserved[5];
 };
 
 inline constexpr u32 kVp8MacroblockDimensionMaximum =
@@ -259,10 +241,8 @@ struct Vp8RowParser {
     u32 row;
     u32 partitions;
 };
-Vp8CoefficientParseResult vp8_row_parser_initialize(Vp8RowParser* parser, const Vp8Keyframe& frame,
-                                                    const Vp8ControlHeader& header,
-                                                    Slice<Vp8TokenContext> top_context,
-                                                    Slice<Vp8SubblockMode> above_modes) noexcept;
+void vp8_row_parser_initialize(Vp8RowParser* parser, const Vp8Keyframe& frame, const Vp8ControlHeader& header,
+                               Slice<Vp8TokenContext> top_context, Slice<Vp8SubblockMode> above_modes) noexcept;
 // Parses the next row into modes[0, columns) and coefficients[0, columns).
 Vp8CoefficientParseResult vp8_row_parser_next(Vp8RowParser* parser, const Vp8ControlHeader& header,
                                               const Vp8ProbabilityWorkspace& probabilities,
@@ -273,13 +253,13 @@ u32 vp8_bool_read_literal(Vp8BoolReader* reader,
                           u32 bit_count) noexcept;
 
 static_assert(sizeof(Vp8BoolReader) == 32);
-static_assert(sizeof(Vp8Keyframe) == 48);
+static_assert(sizeof(Vp8Keyframe) == 40);
 static_assert(sizeof(Vp8SegmentationHeader) == 40);
 static_assert(sizeof(Vp8LoopFilterHeader) == 40);
 static_assert(sizeof(Vp8QuantizationHeader) == 24);
 static_assert(sizeof(Vp8TokenPartition) == 16);
 static_assert(sizeof(Vp8ProbabilityWorkspace) == 1'056);
-static_assert(sizeof(Vp8ControlHeader) == 280);
+static_assert(sizeof(Vp8ControlHeader) == 272);
 static_assert(sizeof(Vp8MacroblockMode) == 20);
 static_assert(sizeof(Vp8ModeWorkspace) == 20'488);
 static_assert(sizeof(Vp8TokenContext) == 9);

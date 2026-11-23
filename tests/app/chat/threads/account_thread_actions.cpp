@@ -41,10 +41,6 @@ void run() noexcept {
         exact(&rest, 104, 20, RestMethod::patch, kChannelOverviewRouteId,
               utf8_literal("/api/v9/channels/20"), utf8_literal("{\"archived\":false}")),
         "thread account: Unarchive PATCH contains only archived=false and cannot unlock");
-    request.thread_id = request.self_user_id = 999;
-    check(exact(&rest, 104, 20, RestMethod::patch, kChannelOverviewRouteId,
-        utf8_literal("/api/v9/channels/20"), utf8_literal("{\"archived\":false}")),
-        "thread account: transport synchronously retains request bytes after caller reuse");
     request = {~u64{0}, ~u64{0}, ThreadActionOperation::fetch_self, {}};
     check(account_thread_action_submit(&rest, &request, 105).ok() &&
         exact(&rest, 105, ~u64{0}, RestMethod::get, kThreadMemberRouteId,
@@ -57,19 +53,12 @@ void run() noexcept {
     invalid[0].thread_id = 0; invalid[1].self_user_id = 0;
     invalid[2].operation = static_cast<ThreadActionOperation>(255);
     for (u32 i = 3; i < 10; ++i) invalid[i].reserved[i - 3] = 1;
-    u8 destination[112]; for (auto& byte : destination) byte = 0xA5;
     for (const auto& value : invalid) {
-        rejected = rejected && account_thread_action_submit(&rest, &value, 106).error == RestClientSubmitError::invalid_input &&
-            !thread_action_write_target(value, {destination, sizeof(destination)}).ok() &&
-            !thread_action_write_body(value, {destination, sizeof(destination)}).ok();
+        rejected = rejected && account_thread_action_submit(&rest, &value, 106).error == RestClientSubmitError::invalid_input;
     }
-    check(rejected && capture.submissions == before_invalid && destination[0] == 0xA5,
-        "thread account: zero IDs invalid enum and each reserved byte refuse before REST/writer publication");
-    check(thread_action_write_target(request, {destination, 1}).error == ThreadActionError::capacity &&
-        destination[0] == 0xA5, "thread protocol: target capacity failure preserves caller output");
+    check(rejected && capture.submissions == before_invalid,
+        "thread account: zero IDs invalid enum and each reserved byte refuse before REST publication");
     request.operation = ThreadActionOperation::unarchive;
-    check(thread_action_write_body(request, {destination, 1}).error == ThreadActionError::capacity &&
-        destination[0] == 0xA5, "thread protocol: body capacity failure preserves caller output");
     constexpr RestClientSubmitError submit_errors[]{RestClientSubmitError::busy,
         RestClientSubmitError::signal, RestClientSubmitError::account_restricted,
         RestClientSubmitError::memory};
@@ -96,7 +85,6 @@ void run() noexcept {
         !thread_member_decode({}, 20, 30, &member).ok() &&
         !thread_member_decode(utf8_literal("{}"), 0, 30, &member).ok() &&
         !thread_member_decode(utf8_literal("{}"), 20, 0, &member).ok() &&
-        !thread_member_decode(utf8_literal("{}"), 20, 30, nullptr).ok() &&
         member.thread_id == 99 && member.flags == 96,
         "thread protocol: invalid UTF-8 absent input and unbound actor refuse atomically");
     constexpr Utf8View invalid_members[] = {

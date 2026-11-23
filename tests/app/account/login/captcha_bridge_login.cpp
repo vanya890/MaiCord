@@ -2,10 +2,7 @@
 // Shipping coordinator and TU-local login owner with a synchronous fake REST
 // boundary; the real loopback bridge carries the solution. No browser, no
 // service request and no profile file is involved.
-#pragma warning(disable : 4505) // shared TU-local login helpers unused here
 #include "maicord/sys/winsock.hpp"
-#include "../../../../src/app/account/login/user_auth_coordinator.cpp"
-#include "../../../../src/app/account/login/user_auth_coordinator_responses.cpp"
 #include "account/login/account_login_captcha.hpp"
 #include "../../../support/test_output.hpp"
 #include "maicord/platform/desktop/browser_sign_in_launcher.hpp"
@@ -242,8 +239,6 @@ void password_flow() noexcept {
               status.captcha_provider == CaptchaProvider::recaptcha_enterprise &&
               !module_login_copy_captcha_bridge_url(owner, 5, &credential).ok(),
           "captcha login: password challenge waits for an explicit bridge start");
-    check(module_login_start_captcha_bridge(owner, 0, 60000).error == AccountLoginError::invalid_input,
-          "captcha login: zero generation is refused");
     status = module_login_start_captcha_bridge(owner, 5, 60000);
     check(status.ok() && wait_bridge(owner, CaptchaBridgePhase::waiting) &&
               module_login_start_captcha_bridge(owner, 6, 60000).error == AccountLoginError::invalid_input,

@@ -1,6 +1,6 @@
 #include "maicord/ui/text/emoji_catalog.hpp"
 
-#include "maicord/core/ascii.hpp"
+#include "maicord/core/ascii_search.hpp"
 #include "maicord/core/heap_sort.hpp"
 #include "maicord/core/intrinsics.hpp"
 #include "maicord/core/memory.hpp"
@@ -477,7 +477,7 @@ bool emoji_catalog_name_contains(Utf8View name, Utf8View query) noexcept {
 }
 
 bool emoji_search_key(Utf8View query, Slice<char> output, u32* bytes) noexcept {
-    if (!bytes || (query.bytes && !query.data))
+    if (query.bytes && !query.data)
         return false;
     u32 used = 0;
     for (u32 i = 0; i < query.bytes; ++i) {

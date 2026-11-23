@@ -224,8 +224,6 @@ const CommandIndex* builtin_commands_index() noexcept {
             const u8* text = inflated_block_load(g_index_block, kBuiltinCommandsPacked, sizeof(kBuiltinCommandsPacked),
                                                  kBuiltinCommandsBytes);
             return text && command_index_decode({reinterpret_cast<const char*>(text), kBuiltinCommandsBytes},
-                                                {g_app.account_ui->message_history_page_structurals,
-                                                 kMessageHistoryPageStructuralCount},
                                                 &g_builtins.index);
         }();
     return s.decoded ? &s.index : nullptr;
@@ -377,8 +375,6 @@ bool builtin_commands_pending() noexcept {
 bool builtin_commands_submit(u64 request_id, bool* busy) noexcept {
     auto& s = g_builtins;
     *busy = false;
-    if (!builtin_commands_pending() || !request_id)
-        return false;
     RestClientSubmitResult result{RestClientSubmitError::invalid_input};
     if (s.action == Action::nick || s.action == Action::thread) {
         result = account_module_application_command(

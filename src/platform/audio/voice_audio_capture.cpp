@@ -235,7 +235,7 @@ bool voice_audio_capture_start(VoiceAudioCapture* capture, const wchar_t* device
 }
 
 void voice_audio_capture_stop(VoiceAudioCapture* capture) noexcept {
-    if (!capture || !capture->runtime)
+    if (!capture->runtime)
         return;
     auto* r = static_cast<Runtime*>(capture->runtime);
     SetEvent(r->stop);
@@ -260,8 +260,6 @@ VoiceAudioCaptureStatus voice_audio_capture_status(const VoiceAudioCapture& capt
 }
 
 u32 voice_audio_devices(bool capture, Slice<VoiceAudioDevice> output) noexcept {
-    if (!output.data || !output.count)
-        return 0;
     const HRESULT apartment = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     IMMDeviceEnumerator* enumerator = nullptr;
     IMMDeviceCollection* devices = nullptr;

@@ -77,10 +77,9 @@ bool read_image(Pick pick, ConstSlice<wchar_t> path, FileSnapshot snapshot, Utf8
 } // namespace
 namespace profile_editor_detail {
 
+// The one caller (application_profile_editor_synchronize) calls it only while the picker runs.
 void poll_picker() noexcept {
     auto& p = *owner;
-    if (!p.picker.runtime)
-        return;
     const auto status = native_file_picker_status(&p.picker);
     if (status.phase != NativeFilePickerPhase::complete)
         return;
@@ -282,8 +281,9 @@ void edit_color(ColorSlot slot) noexcept {
 namespace profile_editor_detail {
 
 bool guard() noexcept {
-    // Unsaved changes hold the page, as the official client's settings do.
-    if (owner && changes() && !saving()) {
+    // Unsaved changes hold the page, as the official client's settings do. Its callers are the owner's hooks and
+    // their helpers, so the owner exists.
+    if (changes() && !saving()) {
         settings_layer_shake(&owner->layer);
         repaint();
         return false;

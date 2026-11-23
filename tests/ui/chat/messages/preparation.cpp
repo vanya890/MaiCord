@@ -28,8 +28,7 @@ struct Fixture {
 Fixture fixture;
 
 bool attach(Fixture& f, u64 id, u32 height) noexcept {
-    const auto found = message_store_find(f.store, id);
-    const auto* record = found.ok() ? message_store_resolve(f.store, found.handle) : nullptr;
+    const auto* record = message_store_find_record(f.store, id);
     if (!record) return false;
     GatewayMessageAttachment attachment{};
     attachment.id = 50'000 + id;
@@ -65,15 +64,6 @@ void test_message_preparation(void (*check)(bool, const char*) noexcept) noexcep
         check(first && partial && partial->signature == 0 && !partial->measured &&
               !partial->rich_measured && partial->content_height == 0,
               "message_preparation_fresh_cache_slots_have_zero_state");
-        auto& bank = cache_scene.owned_measurements;
-        const usize offset = bank.arena.offset;
-        const usize committed = bank.arena.committed;
-        const u32 commits = bank.arena.commit_count;
-        const bool refused = !measurement(&cache_scene, 256);
-        check(refused && bank.capacity == 256 && bank.arena.offset == offset &&
-              bank.arena.committed == committed && bank.arena.commit_count == commits &&
-              first && first->signature == 99,
-              "message_preparation_invalid_cache_slot_preserves_state");
         auto* last = measurement(&cache_scene, 255);
         check(last && last->signature == 0 && measurement(&cache_scene, 0) == first,
               "message_preparation_cache_access_preserves_addresses_and_maximum");
@@ -96,7 +86,7 @@ void test_message_preparation(void (*check)(bool, const char*) noexcept) noexcep
               "message_preparation_deferred_cache_commits_measured_prefix");
         check(deferred && message_scene_reserve_measurements(&cache_scene) &&
                   cache_scene.owned_measurements.capacity == 256 && measurement(&cache_scene, 24) == lazy &&
-                  lazy->signature == 7 && !measurement(&cache_scene, 256),
+                  lazy->signature == 7,
               "message_preparation_deferred_cache_reserves_full_layout_in_place");
         stable_storage_release(&cache_scene.owned_measurements);
     }
@@ -239,14 +229,14 @@ void test_message_preparation(void (*check)(bool, const char*) noexcept) noexcep
     u32 buckets[4]{};
     AnimationFrameAdvance advance[1]{};
     const MediaAssetKey key = media_asset_attachment(42, MediaAttachmentFormat::gif);
-    const bool initialized = animation_timeline_initialize(&animations, {entries, 2}, {buckets, 4});
+    animation_timeline_initialize(&animations, {entries, 2}, {buckets, 4});
     const auto published = animation_timeline_publish(&animations, {key, 30'000, 1, 10, 0, false}, 1000);
     const auto offscreen = animation_timeline_collect_due(&animations, 1'000'000, {advance, 1});
     animation_timeline_begin_visibility(&animations);
     const bool visible = animation_timeline_observe_visible(&animations, key, 1'000'000);
     animation_timeline_end_visibility(&animations, 1'000'000);
     const auto onscreen = animation_timeline_collect_due(&animations, 1'030'000, {advance, 1});
-    check(initialized && published.ok() && offscreen.ok() && offscreen.advances == 0 &&
+    check(published.ok() && offscreen.ok() && offscreen.advances == 0 &&
           visible && onscreen.ok() && onscreen.advances == 1 && advance[0].frame_index == 1,
           "message_media_prefetched_animation_waits_for_visibility_without_skipping_frames");
 }

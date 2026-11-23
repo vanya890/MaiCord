@@ -7,10 +7,11 @@
 #include "../../chat/application_link_trust.hpp"
 #include "../../chat/composer/composer.hpp"
 #include "maicord/core/decimal.hpp"
-#include "maicord/core/ascii.hpp"
+#include "maicord/core/ascii_search.hpp"
 #include "maicord/core/heap_sort.hpp"
 #include "maicord/core/time.hpp"
 #include "maicord/core/virtual_memory.hpp"
+#include "maicord/model/chat/sorted_search.hpp"
 #include "maicord/ui/text/timestamp_format.hpp"
 
 // Integrations: an overview of the server's webhooks, followed channels and
@@ -245,14 +246,6 @@ void draft_set(u64 id, u8 type, bool permission) noexcept {
     else if (a.draft_count < kGuildCommandPermissionMaximum)
         a.draft[a.draft_count++] = {id, type, permission};
 }
-inline void draft_remove(u32 at) noexcept {
-    auto& a = *apps();
-    if (at >= a.draft_count)
-        return;
-    for (u32 i = at + 1; i < a.draft_count; ++i)
-        a.draft[i - 1] = a.draft[i];
-    --a.draft_count;
-}
 
 // Add Members ----------------------------------------------------------------
 
@@ -346,7 +339,7 @@ void push_app(Bank& bank, u64 id, const GuildIntegration& in, Text action) noexc
     }
     const u32 row = push_action(id, named(in.name, in.name_bytes), added, action, true,
                                 {UiSettingsVariant::standard, ui_settings_presentation_avatar, kUiSettingsNoDefault});
-    if (row < kControlCapacity && in.bot_id)
+    if (in.bot_id)
         owner->avatar_media[row] = application_user_avatar_media(in.bot_id);
 }
 
@@ -403,9 +396,8 @@ inline void project_webhook_editor(Bank& bank, const GuildWebhook& hook) noexcep
                                     avatar_picked() ? picked_text(bank, owner->upload, current) : text_view(current),
                                     "Change Avatar", edit,
                                     {UiSettingsVariant::standard, ui_settings_presentation_avatar, kUiSettingsNoDefault});
-        if (row < kControlCapacity)
-            owner->avatar_media[row] = application_listed_user_avatar_media(
-                hook.id, custom ? Utf8View{hook.avatar, hook.avatar_bytes} : Utf8View{}, 0);
+        owner->avatar_media[row] = application_listed_user_avatar_media(
+            hook.id, custom ? Utf8View{hook.avatar, hook.avatar_bytes} : Utf8View{}, 0);
         if (hook.avatar_bytes || avatar_picked())
             push_action(control_avatar_remove, "Remove avatar", "The webhook posts with a default avatar.", "Remove",
                         edit);
@@ -481,9 +473,7 @@ void project_webhooks(Bank& bank, bool follower) noexcept {
         const u32 row = push_action(kRowBase + order[k], named(hook.name, hook.name_bytes), meta,
                                     expanded ? "Close" : "Edit", true,
                                     {UiSettingsVariant::standard, ui_settings_presentation_avatar, kUiSettingsNoDefault});
-        if (row < kControlCapacity)
-            owner->avatar_media[row] =
-                application_listed_user_avatar_media(hook.id, {hook.avatar, hook.avatar_bytes}, 0);
+        owner->avatar_media[row] = application_listed_user_avatar_media(hook.id, {hook.avatar, hook.avatar_bytes}, 0);
         if (expanded)
             project_webhook_editor(bank, hook);
     }
@@ -675,9 +665,9 @@ void load() noexcept {
 }
 
 // Add Members: a name (or user ID) searched among the members this client has loaded; the Gateway is asked
-// for more when none match, as the composer's '@' asks.
+// for more when none match, as the composer's '@' asks. The page's forms open only once its state is made.
 bool member_form_saved(TextFormOwnerKey key, Utf8View entered) noexcept {
-    if (!form_valid(key) || !apps() || !permission_view() || !can_edit_permissions())
+    if (!form_valid(key) || !permission_view() || !can_edit_permissions())
         return false;
     auto& a = *apps();
     auto& p = *owner;
@@ -740,7 +730,7 @@ void copy_url(const GuildWebhook& hook) noexcept {
 }
 
 bool form_confirmed(TextFormOwnerKey key, Utf8View) noexcept {
-    if (!form_valid(key) || busy() || !apps())
+    if (!form_valid(key) || busy())
         return false;
     application_text_form_close(false, false);
     if (key.collection == form_webhook_delete && can_manage_webhooks() && webhook(key.item))
@@ -876,22 +866,22 @@ void activate(const SettingsLayerActivation& activation) noexcept {
         const u32 at = static_cast<u32>(id - kRowBase);
         if (choice == 0)
             a.draft[at].permission = !a.draft[at].permission;
-        else
-            draft_remove(at);
+        else {
+            sorted_erase_gap(a.draft, a.draft_count, at);
+            --a.draft_count;
+        }
     } else
         return;
     repaint();
 }
 
-void choose(Menu menu, u32 action) noexcept {
-    if (menu != Menu::automation || !apps() || action < kMenuChoiceBase)
+// The page's popups open only once its state is made.
+void choose(Menu menu, u32 index) noexcept {
+    if (menu != Menu::automation)
         return;
     auto& a = *apps();
-    const u32 index = action - kMenuChoiceBase;
     const auto pending = a.menu;
     a.menu = AppsState::Pending::none;
-    if (index >= kPopupCapacity)
-        return;
     const u64 id = owner->menu_channel[index];
     if (!id)
         return;
@@ -981,24 +971,13 @@ void notice() noexcept {
     ensure_page_data();
 }
 
-void release_avatar_uri() noexcept {
-    auto& a = *apps();
-    if (a.avatar_uri) {
-        secure_clear_bytes(a.avatar_uri, a.avatar_uri_bytes);
-        pages_release(a.avatar_uri);
-    }
-    a.avatar_uri = nullptr;
-    a.avatar_uri_bytes = 0;
-}
-
 } // namespace
 
 const PageOps kIntegrationsPage{load,   project, activate,    choose, dirty,  can_save, next_save,
                                 nullptr, ensure_data, notice, invalid, nullptr};
 
+// Op::apps comes only from send, so the state exists in these three.
 bool apps_request(GuildAutomationRequest* request) noexcept {
-    if (!apps())
-        return false;
     auto& a = *apps();
     auto& p = *owner;
     reset_value(request);
@@ -1020,20 +999,12 @@ bool apps_request(GuildAutomationRequest* request) noexcept {
         if (!hook || a.target != a.editing)
             return false;
         a.write = {editor_text(editor_name), {}, a.channel, a.avatar_clear};
-        release_avatar_uri();
+        release_uri(&a.avatar_uri, &a.avatar_uri_bytes);
         if (avatar_picked()) {
             // The picked file is prepared like a server icon, into its data URI.
-            const u32 bytes = guild_image_data_uri_bytes(p.upload.info.kind, p.upload.info.bytes);
-            a.avatar_uri = bytes ? static_cast<u8*>(pages_allocate(bytes)) : nullptr;
-            GuildImageInfo info{};
-            if (!a.avatar_uri ||
-                !application_guild_image_probe(GuildImageProfile::icon, {p.upload.data, p.upload.bytes}, &info,
-                                               {a.avatar_uri, bytes})) {
-                release_avatar_uri();
+            if (!image_uri(GuildImageProfile::icon, p.upload, &a.avatar_uri, &a.avatar_uri_bytes))
                 return false;
-            }
-            a.avatar_uri_bytes = bytes;
-            a.write.avatar = {reinterpret_cast<const char*>(a.avatar_uri), bytes};
+            a.write.avatar = {reinterpret_cast<const char*>(a.avatar_uri), a.avatar_uri_bytes};
             a.write.avatar_set = true;
         }
         request->webhook = &a.write;
@@ -1059,16 +1030,12 @@ bool apps_request(GuildAutomationRequest* request) noexcept {
 }
 
 bool apps_reading() noexcept {
-    if (!apps())
-        return false;
     const auto op = apps()->sent;
     return op == Op_::integration_list || op == Op_::webhook_list || op == Op_::command_permissions_list ||
            op == Op_::command_list;
 }
 
 void apps_response(const RestClientResponse& response, const Utf8View& body) noexcept {
-    if (!apps())
-        return;
     auto& a = *apps();
     auto& p = *owner;
     const bool ok = response.succeeded();
@@ -1196,15 +1163,16 @@ void apps_response(const RestClientResponse& response, const Utf8View& body) noe
         break;
     default: break;
     }
-    release_avatar_uri();
+    release_uri(&a.avatar_uri, &a.avatar_uri_bytes);
     a.sent = Op_::count;
     ensure_page_data();
 }
 
+// The one caller (application_guild_settings_release) has an owner.
 void apps_release() noexcept {
-    if (!owner || !apps())
+    if (!apps())
         return;
-    release_avatar_uri();
+    release_uri(&apps()->avatar_uri, &apps()->avatar_uri_bytes);
     secure_clear_bytes(apps()->webhooks, sizeof(apps()->webhooks));
     pages_release(apps());
     owner->apps = nullptr;

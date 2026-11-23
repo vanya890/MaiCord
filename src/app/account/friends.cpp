@@ -162,7 +162,7 @@ void publish_dm_names() noexcept {
 }
 bool application_friends_notification_gates(u64 user_id, u32* gates) noexcept {
     const auto* store = application_friends_relationships();
-    if (!gates || !store)
+    if (!store)
         return false;
     const auto* row = relationship_store_find(*store, user_id);
     *gates = (row && row->type == RelationshipType::blocked ? notification_gate_blocked : 0) |
@@ -798,7 +798,7 @@ bool queue(RelationshipOperation operation, u64 id = 0, Utf8View username = {}, 
         return true;
     auto* friends = ensure();
     if (!friends || !g_app.account_ui || !g_app.account.instance || request_busy(*friends) ||
-        username.bytes > sizeof(FriendsRequest::username) || (!username.data && username.bytes)) return false;
+        username.bytes > sizeof(FriendsRequest::username)) return false;
     u8 target[96], body[kRelationshipBodyMaximumBytes];
     if (!write_relationship_target(operation, id, {target, sizeof(target)}).ok() ||
         !write_relationship_body(operation, username, {body, sizeof(body)}).ok()) return false;
@@ -1492,8 +1492,9 @@ u64 application_friends_next_wake() noexcept {
     const auto& request = g_app.friends->request;
     return request.phase == FriendsRequestPhase::queued ? 1 : request.phase == FriendsRequestPhase::retry ? request.retry_at : 0;
 }
+// The history lanes give ids from next_message_history_request_id, which are never zero.
 bool application_friends_submit(u64 id, u64 now) noexcept {
-    if (!id || !application_friends_pending(now) || !g_app.account.instance) return false;
+    if (!application_friends_pending(now) || !g_app.account.instance) return false;
     auto& friends = *g_app.friends;auto& request = friends.request;
     if (!request_current(friends, request)) {
             request.phase = FriendsRequestPhase::failed;request.operation = RelationshipOperation::list;

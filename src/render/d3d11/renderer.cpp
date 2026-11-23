@@ -401,7 +401,6 @@ bool renderer_present(D3D11Renderer* renderer, const Theme& theme) noexcept {
         !d3d11_renderer_caption_pending(renderer, theme)) {
         renderer->draw_calls_last_frame = 0;
         renderer->media_draws_last_frame = 0;
-        ++renderer->unchanged_present_skips;
         return true;
     }
     // Modal resize presents must consume a slot too. Skipping these waits
@@ -492,7 +491,7 @@ bool renderer_present(D3D11Renderer* renderer, const Theme& theme) noexcept {
 
 bool renderer_set_login_view(D3D11Renderer* renderer, const LoginScene* scene,
                              const LoginView& view, const Theme& theme) noexcept {
-    if (!renderer->glyph_text.ready || !login_view_valid(view)) {
+    if (!renderer->glyph_text.ready) {
         return false;
     }
     if (!view.visible) {
@@ -710,7 +709,7 @@ void renderer_text_measure_failures_settled() noexcept {
 }
 
 bool renderer_measure_message_composer(D3D11Renderer* renderer, float* preferred_height) noexcept {
-    if (!preferred_height || !renderer->message_composer_scene ||
+    if (!renderer->message_composer_scene ||
         !d3d11_renderer_measure_composer_edit(renderer))
         return false;
     *preferred_height = message_composer_scene_measured_height(*renderer->message_composer_scene,
