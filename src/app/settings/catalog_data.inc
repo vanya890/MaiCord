@@ -392,7 +392,7 @@ static constexpr UiSettingsSchemaNode voice_nodes[]{
          utf8_literal("vad threshold level meter mic test"), SettingBinding::voice_sensitivity,
          {decibel_labels.values, 101}, none, {}, dynamic),
     node(utf8_literal("voice.self_monitor"), K::toggle, utf8_literal("Hear my microphone"),
-         utf8_literal("Play back the processed Opus audio MaiCord sends, including stereo channels and voice activity. "
+         utf8_literal("Play back the processed Opus audio MaiCord sends, following voice activity or Push-to-Talk and preserving stereo channels. "
                       "Use headphones to avoid acoustic feedback."),
          utf8_literal("microphone test monitor sidetone loopback opus stereo"), SettingBinding::voice_self_monitor),
     node(utf8_literal("voice.push_to_talk_key"), K::action, utf8_literal("Push to Talk Keybind"),
