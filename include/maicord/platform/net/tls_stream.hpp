@@ -108,6 +108,9 @@ struct TlsStream {
     u32 handshake_last_produced;
     u32 client_hello_bytes;
     u32 client_hello_bytes_sent;
+    u32 last_socket_transferred;
+    i32 last_socket_native_error;
+    NetworkOperationKind last_socket_operation;
     i32 handshake_native_status;
     TlsError handshake_error;
     TlsHandshakeState handshake_state;
@@ -115,6 +118,8 @@ struct TlsStream {
     bool client_hello_generated;
     bool client_hello_sent;
     bool client_hello_pending;
+    bool last_socket_recorded;
+    bool last_socket_succeeded;
     bool resolver_started;
     bool tls_initialized;
     bool handshake_send;
