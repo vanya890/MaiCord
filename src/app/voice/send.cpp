@@ -85,8 +85,7 @@ constexpr u32 kVoiceMonitorMaximumQueuedSamples = kVoiceFrameSamples * 2 * 5; //
 constexpr u32 kVoiceMonitorPrebufferSamples = kVoiceFrameSamples * 2 * 3; // 60 ms absorbs device/worker scheduling.
 void monitor_render(void* context, Slice<i16> pcm, u64) noexcept {
     clear_bytes(pcm.data, pcm.count * sizeof(i16));
-    auto& send = *static_cast<VoiceSend*>(context);
-    auto* shared = send.shared;
+    auto* shared = static_cast<VoiceSendShared*>(context);
     if (!shared || !pcm.data || !pcm.count)
         return;
     if (!read_acquire(&shared->monitor_enabled)) {
@@ -184,7 +183,7 @@ void monitor_output_configure(VoiceSend& send, const VoiceAudioSettings& setting
         send.shared->monitor_decoder_active = false;
         send.shared->monitor_started = false;
         write_release(&send.shared->monitor_enabled, 1);
-        if (voice_audio_output_start_device(&send.monitor_output, settings.output_device, monitor_render, &send))
+        if (voice_audio_output_start_device(&send.monitor_output, settings.output_device, monitor_render, send.shared))
             copy_bytes(send.monitor_output_device, settings.output_device, sizeof(send.monitor_output_device));
         else
             write_release(&send.shared->monitor_enabled, 0);
