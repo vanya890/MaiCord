@@ -52,7 +52,8 @@ cleanup() {
 }
 trap cleanup EXIT
 
-mkdir "$directory/config" "$directory/log" "$directory/pulse"
+mkdir "$directory/config" "$directory/log"
+mkdir -m 700 "$directory/pulse"
 export XDG_RUNTIME_DIR="$directory/pulse"
 export PULSE_RUNTIME_PATH="$directory/pulse"
 pulseaudio --daemonize=yes --exit-idle-time=-1 --disallow-exit --fail=yes -n \
