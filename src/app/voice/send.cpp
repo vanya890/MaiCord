@@ -197,7 +197,6 @@ inline void discard(VoiceSendShared& s) noexcept {
 void stop_capture(VoiceSend& send) noexcept {
     if (send.shared)
         write_release(&send.shared->monitor_enabled, 0);
-    voice_audio_output_stop(&send.monitor_output);
     AcquireSRWLockExclusive(send.lock.native());
     send.capture_visible = false;
     ReleaseSRWLockExclusive(send.lock.native());
