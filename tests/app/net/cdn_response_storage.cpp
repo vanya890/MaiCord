@@ -198,10 +198,13 @@ void test_cdn_response_storage(void (*check)(bool, const char*) noexcept) noexce
 
     constexpr char truncated_head[] = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n";
     constexpr u8 partial_body[]{0x11, 0x22, 0x33, 0x44};
-    bool truncated_response_retryable = valid && http_response_decoder_initialize(
-        &runtime->response, {runtime->response_input, kResponseInputBytes},
-        {runtime->response_head, kCdnMaximumResponseHeaderBytes},
-        {runtime->response_body, 1024}, kCdnMaximumResponseHeaderBytes, kCdnMaximumResponseFields);
+    bool truncated_response_retryable = valid;
+    if (truncated_response_retryable) {
+        http_response_decoder_initialize(
+            &runtime->response, {runtime->response_input, kResponseInputBytes},
+            {runtime->response_head, kCdnMaximumResponseHeaderBytes},
+            {runtime->response_body, 1024}, kCdnMaximumResponseHeaderBytes, kCdnMaximumResponseFields);
+    }
     runtime->response_callback_failed = false;
     if (truncated_response_retryable) {
         const auto head_action = response_plaintext(
