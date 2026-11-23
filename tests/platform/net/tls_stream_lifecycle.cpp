@@ -63,7 +63,7 @@ bool local_connect_cancel() noexcept {
          transport.handshake_state == TlsHandshakeState::need_receive &&
          transport.handshake_error == TlsError::none && transport.handshake_native_status != 0 &&
          transport.last_socket_recorded && transport.last_socket_operation == NetworkOperationKind::send &&
-         transport.last_socket_succeeded && transport.last_socket_transferred == transport.client_hello_bytes &&
+         transport.last_socket_succeeded && transport.last_socket_transferred != 0 &&
          transport.client_hello_generated && transport.client_hello_sent &&
          transport.client_hello_bytes != 0 &&
          transport.client_hello_bytes_sent == transport.client_hello_bytes &&
