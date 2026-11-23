@@ -57,9 +57,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          curl --fail --location --retry 3 --retry-all-errors --max-time 120 \\
-            'https://github.com/user-attachments/files/35247378/maicord.log' \\
-            --output maicord.log
+          curl --fail --location --retry 3 --retry-all-errors --max-time 120 'https://github.com/user-attachments/files/35247378/maicord.log' --output maicord.log
           test -s maicord.log
           wc -lc maicord.log
           sha256sum maicord.log
