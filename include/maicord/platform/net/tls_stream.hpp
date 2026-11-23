@@ -109,6 +109,7 @@ struct TlsStream {
     u32 client_hello_bytes;
     u32 client_hello_bytes_sent;
     i32 handshake_native_status;
+    TlsError handshake_error;
     TlsHandshakeState handshake_state;
     bool handshake_step_recorded;
     bool client_hello_generated;
