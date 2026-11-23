@@ -524,6 +524,11 @@ bool device_exists(Session* session, AudioFlow flow, const char* name, Waitable 
 }
 
 bool device_name_from_id(const wchar_t* id, char* name, u32 capacity) noexcept {
+    if (!name || !capacity)
+        return false;
+    name[0] = 0;
+    if (!id)
+        return false;
     u32 length = 0;
     for (; id[length]; ++length) {
         if (length + 1 >= capacity || id[length] >= 0x80)
