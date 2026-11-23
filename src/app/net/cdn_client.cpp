@@ -731,7 +731,13 @@ bool drive_transport_event(CdnClient* client, CdnClientRuntime* runtime, Network
             }
             const CdnClientError error = transport_error(runtime, current.error);
             note_reused_transport_failure(runtime, error, now_ms);
-            begin_drain(client, runtime, error, CdnHttpError::none, current.native_error);
+            // Preserve the native TLS status when Schannel/OpenSSL fails without a socket error.
+            const u32 native_error = current.native_error != 0
+                                         ? current.native_error
+                                         : current.error == TlsStreamError::tls
+                                               ? static_cast<u32>(runtime->transport.tls_status)
+                                               : 0;
+            begin_drain(client, runtime, error, CdnHttpError::none, native_error);
             return false;
         }
         if (current.kind == TlsStreamEventKind::waiting) {
