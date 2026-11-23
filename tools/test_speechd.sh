@@ -5,9 +5,10 @@
 #   tools/test_speechd.sh                    start a private daemon, build and run maicord_speechd_live through ctest
 #   tools/test_speechd.sh --binary PATH      start a private daemon, run an already built MaiCordSpeechdTests
 #
-# The daemon is private: a configuration directory, a unix socket and a log of its own in a temporary directory (nothing
-# of the user's speech-dispatcher is touched or spoken through; the dummy module makes no sound). The test reaches it
-# through $SPEECHD_ADDRESS, as every libspeechd client does. Needs speech-dispatcher (with sd_dummy) and libspeechd.so.2.
+# The daemon and PulseAudio are private: a configuration directory, a unix socket, a null sink and logs of their own in a
+# temporary directory. The dummy module can initialize against the null sink but never reaches the user's speakers. The
+# test reaches Speech Dispatcher through $SPEECHD_ADDRESS, as every libspeechd client does. Needs speech-dispatcher (with
+# sd_dummy), pulseaudio and libspeechd.so.2.
 #
 # Checked in the log: both texts arrive in order from the client "maicord" (the second interrupts the first: a cancel
 # comes between them), the text that is not UTF-8 never arrives, the multi-byte text arrives whole, and the client is
@@ -30,6 +31,7 @@ while [ "$#" -gt 0 ]; do
 done
 
 command -v speech-dispatcher >/dev/null || { echo "Missing tool: speech-dispatcher (apt install speech-dispatcher libspeechd2)" >&2; exit 1; }
+command -v pulseaudio >/dev/null || { echo "Missing tool: pulseaudio (apt install pulseaudio)" >&2; exit 1; }
 modules=""
 for candidate in /usr/lib/speech-dispatcher-modules /usr/lib64/speech-dispatcher-modules /usr/libexec/speech-dispatcher-modules \
         /usr/lib/x86_64-linux-gnu/speech-dispatcher-modules; do
@@ -39,17 +41,35 @@ done
 
 directory="$(mktemp -d)"
 daemon_pid=""
+pulse_started=0
 cleanup() {
     [ -n "$daemon_pid" ] && kill "$daemon_pid" 2>/dev/null
+    if [ "$pulse_started" = 1 ]; then
+        PULSE_RUNTIME_PATH="$directory/pulse" pulseaudio --kill 2>/dev/null
+    fi
     rm -rf "$directory"
     return 0
 }
 trap cleanup EXIT
 
-mkdir "$directory/config" "$directory/log"
+mkdir "$directory/config" "$directory/log" "$directory/pulse"
+export XDG_RUNTIME_DIR="$directory/pulse"
+export PULSE_RUNTIME_PATH="$directory/pulse"
+pulseaudio --daemonize=yes --exit-idle-time=-1 --disallow-exit --fail=yes -n \
+    -L "module-native-protocol-unix auth-anonymous=1 socket=$directory/pulse/native" \
+    -L "module-null-sink sink_name=maicord_speech_test" || { echo "Private PulseAudio did not start." >&2; exit 1; }
+pulse_started=1
+for _ in $(seq 1 50); do
+    [ -S "$directory/pulse/native" ] && break
+    sleep 0.1
+done
+[ -S "$directory/pulse/native" ] || { echo "Private PulseAudio did not create its socket." >&2; exit 1; }
+export PULSE_SERVER="unix:$directory/pulse/native"
+export PULSE_SINK=maicord_speech_test
 cat > "$directory/config/speechd.conf" <<EOF
 LogLevel 5
 LogDir "$directory/log"
+AudioOutputMethod "pulse"
 DefaultVolume 100
 AddModule "dummy" "sd_dummy" ""
 DefaultModule dummy
