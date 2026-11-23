@@ -52,10 +52,11 @@ namespace https_file_download_detail {
 inline constexpr u32 kMaximumRetries = 2;
 inline constexpr u32 kRetryBaseDelayMs = 250;
 inline constexpr u32 kRetryJitterMs = 150;
+// timeout is retryable only for the worker's idle watchdog; the overall deadline is checked separately.
 constexpr bool retryable_failure(HttpsFileDownloadError error, u16 status_code) noexcept {
     return error == HttpsFileDownloadError::tls || error == HttpsFileDownloadError::timeout ||
            (error == HttpsFileDownloadError::http &&
-            (status_code == 0 || status_code == 200 || status_code >= 500));
+            (status_code == 0 || status_code == 200 || (status_code >= 500 && status_code < 600)));
 }
 constexpr u32 retry_delay_ms(u32 attempt, u64 jitter_seed) noexcept {
     if (attempt == 0 || attempt > kMaximumRetries) return 0;
