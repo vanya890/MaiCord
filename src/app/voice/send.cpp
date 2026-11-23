@@ -81,6 +81,7 @@ void process(VoiceSend& send, u64 now_us) noexcept {
         wake_worker(send);
 }
 constexpr u32 kVoiceMonitorSampleCapacity = 16 * 1024;
+constexpr u32 kVoiceMonitorMaximumQueuedSamples = kVoiceFrameSamples * 2 * 5; // Bound latency to about 100 ms.
 constexpr u32 kVoiceMonitorPrebufferSamples = kVoiceFrameSamples * 2 * 3; // 60 ms absorbs device/worker scheduling.
 void monitor_render(void* context, Slice<i16> pcm, u64) noexcept {
     clear_bytes(pcm.data, pcm.count * sizeof(i16));
@@ -113,8 +114,8 @@ void monitor_enqueue(VoiceSendShared& shared, ConstSlice<i16> pcm, u32 frames, u
         return;
     const u32 read = static_cast<u32>(read_acquire(&shared.monitor_read));
     const u32 write = static_cast<u32>(read_acquire(&shared.monitor_write));
-    if (count > kVoiceMonitorSampleCapacity - (write - read))
-        return; // Drop a whole frame rather than block either real-time thread.
+    if (count > kVoiceMonitorMaximumQueuedSamples - minimum(write - read, kVoiceMonitorMaximumQueuedSamples))
+        return; // Drop a whole frame rather than block or build unbounded monitoring latency.
     for (u32 i = 0; i < frames; ++i) {
         const i16 left = pcm[i * channels];
         const i16 right = channels == 2 ? pcm[i * 2 + 1] : left;
