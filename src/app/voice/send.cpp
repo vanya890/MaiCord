@@ -81,6 +81,7 @@ void process(VoiceSend& send, u64 now_us) noexcept {
         wake_worker(send);
 }
 constexpr u32 kVoiceMonitorSampleCapacity = 16 * 1024;
+constexpr u32 kVoiceMonitorPrebufferSamples = kVoiceFrameSamples * 2 * 3; // 60 ms absorbs device/worker scheduling.
 void monitor_render(void* context, Slice<i16> pcm, u64) noexcept {
     clear_bytes(pcm.data, pcm.count * sizeof(i16));
     auto& send = *static_cast<VoiceSend*>(context);
@@ -93,10 +94,18 @@ void monitor_render(void* context, Slice<i16> pcm, u64) noexcept {
     }
     const u32 read = static_cast<u32>(read_acquire(&shared->monitor_read));
     const u32 write = static_cast<u32>(read_acquire(&shared->monitor_write));
-    const u32 count = minimum(pcm.count, write - read);
+    const u32 available = write - read;
+    if (!shared->monitor_started) {
+        if (available < kVoiceMonitorPrebufferSamples)
+            return;
+        shared->monitor_started = true;
+    }
+    const u32 count = minimum(pcm.count, available);
     for (u32 i = 0; i < count; ++i)
         pcm[i] = shared->monitor_samples[(read + i) & (kVoiceMonitorSampleCapacity - 1)];
     write_release(&shared->monitor_read, static_cast<LONG>(read + count));
+    if (count < pcm.count)
+        shared->monitor_started = false; // Rebuffer after an underrun instead of accumulating latency.
 }
 void monitor_enqueue(VoiceSendShared& shared, ConstSlice<i16> pcm, u32 frames, u8 channels) noexcept {
     const u32 count = frames * 2;
@@ -165,12 +174,14 @@ void monitor_output_configure(VoiceSend& send, const VoiceAudioSettings& setting
             write_release(&send.shared->monitor_read, 0);
             write_release(&send.shared->monitor_write, 0);
             send.shared->monitor_decoder_active = false;
+            send.shared->monitor_started = false;
         }
     }
     if (settings.self_monitor && send.shared && !voice_audio_output_running(send.monitor_output)) {
         write_release(&send.shared->monitor_read, 0);
         write_release(&send.shared->monitor_write, 0);
         send.shared->monitor_decoder_active = false;
+        send.shared->monitor_started = false;
         write_release(&send.shared->monitor_enabled, 1);
         if (voice_audio_output_start_device(&send.monitor_output, settings.output_device, monitor_render, &send))
             copy_bytes(send.monitor_output_device, settings.output_device, sizeof(send.monitor_output_device));
