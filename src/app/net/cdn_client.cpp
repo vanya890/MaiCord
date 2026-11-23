@@ -358,6 +358,12 @@ void begin_drain(CdnClient* client, CdnClientRuntime* runtime, CdnClientError er
             .field("transport_state", static_cast<u64>(runtime->transport.state))
             .field("socket_state", static_cast<u64>(runtime->transport.connection.state))
             .field("socket_pending_operation", pending_socket_operation(runtime->transport))
+            .field("socket_last_operation_recorded", runtime->transport.last_socket_recorded ? 1u : 0u)
+            .field("socket_last_operation", static_cast<u64>(runtime->transport.last_socket_operation))
+            .field("socket_last_transferred", static_cast<u64>(runtime->transport.last_socket_transferred))
+            .field("socket_last_succeeded", runtime->transport.last_socket_succeeded ? 1u : 0u)
+            .field("socket_last_native_error",
+                   static_cast<u64>(static_cast<u32>(runtime->transport.last_socket_native_error)))
             .field("socket_connect_pending", runtime->transport.connection.connect_pending ? 1u : 0u)
             .field("socket_send_pending", runtime->transport.connection.send_pending ? 1u : 0u)
             .field("socket_receive_pending", runtime->transport.connection.receive_pending ? 1u : 0u)
