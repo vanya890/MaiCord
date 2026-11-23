@@ -195,8 +195,16 @@ bool host_keep_alive_suppressed(CdnHost host, u64 now_ms) noexcept {
 void suppress_host_keep_alive(CdnHost host, u64 now_ms) noexcept {
     const u32 index = static_cast<u32>(host);
     if (host_wide(host) && index < kCdnHostCooldownCount) {
-        InterlockedExchange64(&g_keep_alive_suppressed_until[index],
-                              static_cast<LONG64>(deadline_after(now_ms, kCdnKeepAliveCooldownMs)));
+        const LONG64 desired = static_cast<LONG64>(deadline_after(now_ms, kCdnKeepAliveCooldownMs));
+        LONG64 observed = InterlockedCompareExchange64(&g_keep_alive_suppressed_until[index], 0, 0);
+        // Concurrent lane failures may arrive out of order. Never let an older
+        // observation shorten a newer host-wide cooldown.
+        while (observed < desired) {
+            const LONG64 previous =
+                InterlockedCompareExchange64(&g_keep_alive_suppressed_until[index], desired, observed);
+            if (previous == observed) break;
+            observed = previous;
+        }
         LogEvent("cdn_keep_alive_cooldown")
             .field("host_id", static_cast<u64>(index))
             .field("duration_ms", static_cast<u64>(kCdnKeepAliveCooldownMs))
