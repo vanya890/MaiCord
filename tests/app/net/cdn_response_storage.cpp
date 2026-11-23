@@ -39,9 +39,9 @@ void test_cdn_response_storage(void (*check)(bool, const char*) noexcept) noexce
     media_failure.client_error = CdnClientError::none;
     const u64 unclassified_retry_ms = account_media_failure_retry_delay_ms(media_failure);
     check(receive_retry_ms == kAccountMediaTransportFailureRetryMs &&
-              tls_retry_ms == kAccountMediaTransportFailureRetryMs &&
+              tls_retry_ms == kAccountMediaProtocolFailureRetryMs &&
               timeout_retry_ms == kAccountMediaTransportFailureRetryMs &&
-              response_retry_ms == kAccountMediaHttpFailureRetryMs &&
+              response_retry_ms == kAccountMediaProtocolFailureRetryMs &&
               decode_retry_ms == kAccountMediaFailureRetryMs &&
               unclassified_retry_ms == kAccountMediaFailureRetryMs,
           "media_negative_cache_uses_short_network_backoff_and_preserves_decode_cooldown");
