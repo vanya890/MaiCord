@@ -68,6 +68,25 @@ bool set_last_write(const wchar_t* path, u64 last_write) noexcept {
 }
 }
 void test_https_file_download(void (*check)(bool, const char*) noexcept) noexcept {
+    using namespace https_file_download_detail;
+    const bool retry_classes =
+        retryable_failure(HttpsFileDownloadError::tls, 0) &&
+        retryable_failure(HttpsFileDownloadError::http, 0) &&
+        retryable_failure(HttpsFileDownloadError::http, 200) &&
+        retryable_failure(HttpsFileDownloadError::http, 503) &&
+        !retryable_failure(HttpsFileDownloadError::http, 404) &&
+        !retryable_failure(HttpsFileDownloadError::http, 302) &&
+        !retryable_failure(HttpsFileDownloadError::http, 429) &&
+        !retryable_failure(HttpsFileDownloadError::file_write, 200) &&
+        !retryable_failure(HttpsFileDownloadError::timeout, 0) &&
+        !retryable_failure(HttpsFileDownloadError::cancelled, 0);
+    const u32 retry_one = retry_delay_ms(1, 0x123456789ABCDEF0ull);
+    const u32 retry_two = retry_delay_ms(2, 0x123456789ABCDEF0ull);
+    check(retry_classes && retry_one >= 250 && retry_one < 400 &&
+              retry_two >= 500 && retry_two < 650 && retry_delay_ms(0, 1) == 0 &&
+              retry_delay_ms(3, 1) == 0,
+          "download retries only transient TLS and response failures with bounded backoff");
+
     // A connection error after the last byte is written still commits; one
     // while body bytes are unwritten or missing does not.
     constexpr char wire[] = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello";
