@@ -484,6 +484,13 @@ void application_voice_settings_changed(bool) noexcept {
 }
 void application_voice_set_monitor(bool) noexcept {
 }
+bool self_monitor_enabled{};
+void application_voice_set_self_monitor(bool enabled) noexcept {
+    self_monitor_enabled = enabled;
+}
+bool application_voice_self_monitor() noexcept {
+    return self_monitor_enabled;
+}
 VoiceAudioStatus application_voice_status() noexcept {
     return {};
 }
