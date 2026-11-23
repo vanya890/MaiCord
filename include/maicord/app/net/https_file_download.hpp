@@ -64,7 +64,6 @@ constexpr u32 retry_delay_ms(u32 attempt, u64 jitter_seed) noexcept {
 }
 } // namespace https_file_download_detail
 
-//
 // Existing destinations require explicit overwrite consent and a matching
 // chooser snapshot, checked before staging and again immediately before commit.
 HttpsFileDownloadError https_file_download_start(HttpsFileDownload* download,
