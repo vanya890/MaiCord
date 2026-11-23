@@ -399,8 +399,22 @@ jobs:
           ATTEMPT: ${{ github.run_attempt }}
         run: |
           set -eu
-          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "linux-portable-$ATTEMPT" --dir "$RUNNER_TEMP/portable"
-          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "linux-client-$ATTEMPT" --dir "$RUNNER_TEMP/client"
+          download_artifact() {
+            artifact="$1"
+            destination="$2"
+            if gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "$artifact-$ATTEMPT" --dir "$destination"; then
+              return 0
+            fi
+            previous_attempt=$((ATTEMPT - 1))
+            if [ "$previous_attempt" -lt 1 ]; then
+              echo "Artifact $artifact-$ATTEMPT is unavailable on the first attempt." >&2
+              return 1
+            fi
+            echo "Artifact $artifact-$ATTEMPT is unavailable; using $artifact-$previous_attempt from the previous successful attempt."
+            gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "$artifact-$previous_attempt" --dir "$destination"
+          }
+          download_artifact linux-portable "$RUNNER_TEMP/portable"
+          download_artifact linux-client "$RUNNER_TEMP/client"
 
       - name: Run them in ${{ matrix.distro }}
         env:
