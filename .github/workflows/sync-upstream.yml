@@ -59,4 +59,4 @@ jobs:
             --base master \
             --head "$SYNC_BRANCH" \
             --title "chore: sync upstream $UPSTREAM_BRANCH" \
-            --body "Automated upstream synchronization from maj113/MaiCord:$UPSTREAM_BRANCH. The merge uses the `ours` conflict preference so fork-specific code wins only in overlapping conflict hunks; non-conflicting upstream changes are included. Review the diff and require CI before merging."
+            --body "Automated upstream synchronization from maj113/MaiCord:$UPSTREAM_BRANCH. The git merge uses the -X ours strategy option: fork-specific code wins only in overlapping conflict hunks, while non-conflicting upstream changes are included. Review the diff and require CI before merging."
