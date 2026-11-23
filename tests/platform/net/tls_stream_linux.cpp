@@ -164,6 +164,7 @@ bool request(Session* session, const char* text, bool pattern) noexcept {
         return false;
     }
     check(g_session.stream.handshake_step_recorded && g_session.stream.handshake_steps >= 2 &&
+              g_session.stream.handshake_error == TlsError::none &&
               g_session.stream.client_hello_generated && g_session.stream.client_hello_sent &&
               g_session.stream.client_hello_bytes != 0 &&
               g_session.stream.client_hello_bytes_sent == g_session.stream.client_hello_bytes &&
