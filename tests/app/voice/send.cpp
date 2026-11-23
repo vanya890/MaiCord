@@ -291,6 +291,63 @@ void test_pipeline(Check check) noexcept {
     voice_send_close(&send);
 }
 
+void test_monitor(Check check) noexcept {
+    static VoiceSend send;
+    static Recorder recorder;
+    static u32 capture_marker, output_marker;
+    send = {};
+    recorder = {};
+    recorder.ready = true;
+    send.applied = voice_audio_settings_defaults();
+    send.applied.stereo = true;
+    send.applied.monitor = true;
+    send.applied.self_monitor = true;
+    send.applied.voice_processing = false;
+    send.configured = true;
+    send.capture.runtime = &capture_marker; // A fake running capture: no hardware is opened by this test.
+    send.capture_channels = 2;
+    send.capture_processing = false;
+    send.monitor_output.runtime = &output_marker; // voice_audio_output_running() test seam.
+    check(voice_send_open(&send), "Voice monitor: allocate stereo Opus sender and decoder");
+    write_release(&send.shared->monitor_enabled, 1);
+
+    GatewayVoiceControl voice{};
+    voice_send_drive(&send, nullptr, voice, false, nullptr, nullptr);
+    Tone left{}, right{};
+    u64 now = kStart;
+    const VoiceSendTransport transport{&recorder, 7, kSsrc, recorder_ready, recorder_seal, recorder_send,
+                                       recorder_speaking};
+    feed_stereo(send, left, right, &now, 4, 14000, 3500);
+    voice_send_flush(&send, transport);
+    const bool test_frames_not_sent = recorder.count == 0 && !voice_send_queued(send);
+    feed_stereo(send, left, right, &now, 4, 14000, 3500);
+    voice_send_drive(&send, nullptr, voice, false, nullptr, nullptr);
+    const u32 test_samples = static_cast<u32>(read_acquire(&send.shared->monitor_write));
+    u64 test_left = 0, test_right = 0;
+    for (u32 i = 0; i + 1 < test_samples; i += 2) {
+        const i32 l = send.shared->monitor_samples[i];
+        const i32 r = send.shared->monitor_samples[i + 1];
+        test_left += static_cast<u64>(l * l);
+        test_right += static_cast<u64>(r * r);
+    }
+    const bool test_stereo = test_samples >= 1920 && test_left > test_right * 2;
+
+    // In a call, only a packet accepted by the transport is decoded for monitoring.
+    write_release(&send.shared->monitor_read, read_acquire(&send.shared->monitor_write));
+    voice_send_set_control(&send, {100, 20, VoiceInputMode::voice_activity, 50, 0, false, true, true, false});
+    feed_stereo(send, left, right, &now, 4, 14000, 3500);
+    voice_send_flush(&send, transport);
+    const u32 sent_samples = static_cast<u32>(read_acquire(&send.shared->monitor_write)) -
+                             static_cast<u32>(read_acquire(&send.shared->monitor_read));
+    check(test_frames_not_sent && test_stereo && recorder.packets >= 1 && sent_samples >= 1920,
+          "Voice monitor: test mode never leaks to the call; Opus playback preserves distinct stereo channels "
+          "and follows accepted outgoing packets");
+
+    send.capture.runtime = nullptr;
+    send.monitor_output.runtime = nullptr;
+    voice_send_close(&send);
+}
+
 // Capture pipeline -> transport encryption -> loopback UDP -> transport
 // decryption -> RTP strip -> DAVE -> jitter buffer -> Opus -> mixer.
 struct Loopback {
@@ -489,6 +546,7 @@ void loopback_case(Check check, bool synthetic_group, bool stereo) noexcept {
 void test_voice_send(Check check) noexcept {
     test_blocks(check);
     test_pipeline(check);
+    test_monitor(check);
     loopback_case(check, false, false);
     loopback_case(check, true, false);
     loopback_case(check, true, true);

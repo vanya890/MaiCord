@@ -25,7 +25,8 @@ struct VoiceAudioSettings {
     bool voice_processing;   // Windows communications effects (echo, noise, gain).
     bool monitor;            // Keep the microphone open for the settings level meter.
     bool stereo;             // Capture and send two distinct microphone channels.
-    u8 reserved[3];
+    bool self_monitor;        // Locally play the processed Opus packets; transient, never persisted.
+    u8 reserved[2];
 };
 static_assert(sizeof(VoiceAudioSettings) == 528);
 // Endpoint IDs are equal up to the first NUL or the buffer end.
