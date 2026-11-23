@@ -61,6 +61,7 @@ bool local_connect_cancel() noexcept {
          transport.connection.receive_pending && transport.outstanding_operations == 1 &&
          transport.handshake_step_recorded && transport.handshake_steps >= 2 &&
          transport.handshake_state == TlsHandshakeState::need_receive &&
+         transport.handshake_error == TlsError::none && transport.handshake_native_status != 0 &&
          transport.client_hello_generated && transport.client_hello_sent &&
          transport.client_hello_bytes != 0 &&
          transport.client_hello_bytes_sent == transport.client_hello_bytes &&
