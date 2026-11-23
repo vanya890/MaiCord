@@ -122,16 +122,22 @@ void test_cdn_response_storage(void (*check)(bool, const char*) noexcept) noexce
     for (auto& until : g_keep_alive_suppressed_until)
         InterlockedExchange64(&until, 0);
     CdnClientRuntime cooldown_runtime{};
+    CdnClientRuntime other_lane_runtime{};
     cooldown_runtime.command.host = CdnHost::cdn;
     cooldown_runtime.attempt_reused_connection = true;
+    other_lane_runtime.command.host = CdnHost::cdn;
+    other_lane_runtime.attempt_reused_connection = true;
     note_reused_transport_failure(&cooldown_runtime, CdnClientError::receive, 1'000);
+    // A later concurrent lane failure must extend, never shorten, the global deadline.
+    note_reused_transport_failure(&other_lane_runtime, CdnClientError::tls, 2'000);
+    note_reused_transport_failure(&other_lane_runtime, CdnClientError::tls, 500);
     // The cooldown is shared by all lane-owned clients, not stored in one runtime.
-    const bool cooldown_active = host_keep_alive_suppressed(CdnHost::cdn, 1'000) &&
-                                 host_keep_alive_suppressed(CdnHost::cdn, 60'999);
+    const bool cooldown_active = host_keep_alive_suppressed(CdnHost::cdn, 2'000) &&
+                                 host_keep_alive_suppressed(CdnHost::cdn, 61'999);
     const bool cooldown_is_host_scoped =
-        !host_keep_alive_suppressed(CdnHost::media, 1'000);
+        !host_keep_alive_suppressed(CdnHost::media, 2'000);
     const bool cooldown_expires =
-        !host_keep_alive_suppressed(CdnHost::cdn, 61'000);
+        !host_keep_alive_suppressed(CdnHost::cdn, 62'000);
     const bool dynamic_hosts_excluded =
         !host_keep_alive_suppressed(CdnHost::google_video, 1'000);
     InterlockedExchange64(&g_keep_alive_suppressed_until[static_cast<u32>(CdnHost::cdn)], 0);
