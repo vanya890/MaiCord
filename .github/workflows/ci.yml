@@ -326,7 +326,7 @@ jobs:
           names="$(grep -v -e '^#' -e '^\[' -e '^$' tools/linux_portable_tests.txt | paste -s -d , -)"
           names="$names,maicord_wayland_window_lifecycle,maicord_gpu_surface_wayland,maicord_dbus_wire,maicord_dbus_bus"
           names="$names,maicord_dbus_services,maicord_linux_notifications_mock,maicord_dbus_secure_buffer,maicord_dbus_desktop"
-          names="$names,maicord_atspi_bus,maicord_pulse_loopback,maicord_speechd_live"
+          names="$names,maicord_atspi_bus,maicord_capture_portal,maicord_capture_portal_bare,maicord_pulse_loopback,maicord_speechd_live"
           if [ "$PART" = portable ]; then selection=(--test-names "$names"); else selection=(--test-shard app --exclude-test-names "$names"); fi
           bash tools/build_linux.sh --test --skip-client --keep-intermediates --test-timeout-scale 3 "${selection[@]}"
 
