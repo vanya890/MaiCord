@@ -1,5 +1,6 @@
 // Exercise the shipping private response owner without a network or test-only API.
 #include "../../../src/app/net/cdn_client.cpp"
+#include "../../../src/app/media/account_media_internal.hpp"
 
 #include "maicord/core/win32_kernel.hpp"
 
@@ -10,7 +11,7 @@ void test_cdn_response_storage(void (*check)(bool, const char*) noexcept) noexce
         retryable_transport_error(CdnClientError::connect) &&
         retryable_transport_error(CdnClientError::send) &&
         retryable_transport_error(CdnClientError::receive) &&
-        !retryable_transport_error(CdnClientError::tls) &&
+        retryable_transport_error(CdnClientError::tls) &&
         !retryable_transport_error(CdnClientError::response) &&
         !retryable_transport_error(CdnClientError::timeout) &&
         !retryable_transport_error(CdnClientError::cancelled);
@@ -21,6 +22,25 @@ void test_cdn_response_storage(void (*check)(bool, const char*) noexcept) noexce
               transport_retry_delay_ms(0, 1) == 0 &&
               transport_retry_delay_ms(3, 1) == 0,
           "cdn_transport_retry_policy_is_bounded_exponential_and_excludes_permanent_failures");
+
+    AccountMediaRequestResult media_failure{};
+    media_failure.error = AccountMediaError::client;
+    media_failure.client_error = CdnClientError::receive;
+    const u64 receive_retry_ms = account_media_failure_retry_delay_ms(media_failure);
+    media_failure.client_error = CdnClientError::tls;
+    const u64 tls_retry_ms = account_media_failure_retry_delay_ms(media_failure);
+    media_failure.client_error = CdnClientError::timeout;
+    const u64 timeout_retry_ms = account_media_failure_retry_delay_ms(media_failure);
+    media_failure.client_error = CdnClientError::response;
+    const u64 response_retry_ms = account_media_failure_retry_delay_ms(media_failure);
+    media_failure.error = AccountMediaError::decode;
+    const u64 decode_retry_ms = account_media_failure_retry_delay_ms(media_failure);
+    check(receive_retry_ms == kAccountMediaTransportFailureRetryMs &&
+              tls_retry_ms == kAccountMediaTransportFailureRetryMs &&
+              timeout_retry_ms == kAccountMediaTransportFailureRetryMs &&
+              response_retry_ms == kAccountMediaHttpFailureRetryMs &&
+              decode_retry_ms == kAccountMediaFailureRetryMs,
+          "media_negative_cache_uses_short_network_backoff_and_preserves_decode_cooldown");
 
     // Drive the production drain/retry state machine without opening a socket.
     CdnClient retry_client{};
@@ -95,23 +115,26 @@ void test_cdn_response_storage(void (*check)(bool, const char*) noexcept) noexce
               handshake_receive_error && handshake_send_error && progress_resets_idle && idle_runtime.idle_deadline_ms == after_progress,
           "cdn_transport_idle_deadline_tracks_only_real_progress_and_respects_request_deadline");
 
+    for (auto& until : g_keep_alive_suppressed_until)
+        InterlockedExchange64(&until, 0);
     CdnClientRuntime cooldown_runtime{};
     cooldown_runtime.command.host = CdnHost::cdn;
     cooldown_runtime.attempt_reused_connection = true;
     note_reused_transport_failure(&cooldown_runtime, CdnClientError::receive, 1'000);
-    const bool cooldown_active = host_keep_alive_suppressed(&cooldown_runtime, CdnHost::cdn, 1'000) &&
-                                 host_keep_alive_suppressed(&cooldown_runtime, CdnHost::cdn, 60'999);
+    // The cooldown is shared by all lane-owned clients, not stored in one runtime.
+    const bool cooldown_active = host_keep_alive_suppressed(CdnHost::cdn, 1'000) &&
+                                 host_keep_alive_suppressed(CdnHost::cdn, 60'999);
     const bool cooldown_is_host_scoped =
-        !host_keep_alive_suppressed(&cooldown_runtime, CdnHost::media, 1'000);
+        !host_keep_alive_suppressed(CdnHost::media, 1'000);
     const bool cooldown_expires =
-        !host_keep_alive_suppressed(&cooldown_runtime, CdnHost::cdn, 61'000);
+        !host_keep_alive_suppressed(CdnHost::cdn, 61'000);
     const bool dynamic_hosts_excluded =
         !host_keep_alive_suppressed(&cooldown_runtime, CdnHost::google_video, 1'000);
     CdnClientRuntime fresh_runtime{};
     fresh_runtime.command.host = CdnHost::cdn;
     note_reused_transport_failure(&fresh_runtime, CdnClientError::receive, 1'000);
     const bool fresh_connection_not_suppressed =
-        !host_keep_alive_suppressed(&fresh_runtime, CdnHost::cdn, 1'000);
+        !host_keep_alive_suppressed(CdnHost::cdn, 1'000);
     check(cooldown_active && cooldown_is_host_scoped && cooldown_expires && dynamic_hosts_excluded &&
               fresh_connection_not_suppressed,
           "cdn_keep_alive_suppression_is_host_scoped_bounded_and_limited_to_static_hosts");
