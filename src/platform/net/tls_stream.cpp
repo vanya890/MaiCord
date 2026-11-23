@@ -203,6 +203,7 @@ TlsStreamEvent drive_handshake(TlsStream* stream) noexcept {
     ++stream->handshake_steps;
     stream->handshake_step_recorded = true;
     stream->handshake_native_status = step.native_status;
+    stream->handshake_error = step.error;
     stream->handshake_state = step.state;
     stream->handshake_last_input_bytes = incoming.count;
     stream->handshake_last_consumed = step.consumed;
