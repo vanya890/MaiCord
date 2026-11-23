@@ -425,7 +425,7 @@ AccountMediaRequestResult asynchronous_failure(const AccountMediaWorkerLane* lan
         const CdnClientResult status = cdn_client_status(&lane->media.client);
         failure.client_error = status.error;
         failure.retry_at_ms = deadline_after(
-            clock_monotonic_milliseconds(), account_media_failure_retry_delay_ms(failure));
+            clock_monotonic_milliseconds(), account_media_detail::account_media_failure_retry_delay_ms(failure));
         LogEvent("cdn_media_worker_failure")
             .field("client_error", static_cast<u64>(status.error))
             .error("native_error", status.native_error)
