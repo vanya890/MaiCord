@@ -143,8 +143,8 @@ AccountMediaRequestResult remember_failure(AccountMedia* media, const MediaAsset
                            failure.error == AccountMediaError::invalid_input ||
                            failure.error == AccountMediaError::target;
     slot->key = key;
-    slot->retry_at_ms = permanent ? ~0ull : maximum(failure.retry_at_ms,
-                                                    deadline_after(now_ms, kAccountMediaFailureRetryMs));
+    slot->retry_at_ms = permanent ? ~0ull : maximum(
+        failure.retry_at_ms, deadline_after(now_ms, account_media_failure_retry_delay_ms(failure)));
     slot->video_failure = failure.video_failure;
     failure.retry_at_ms = slot->retry_at_ms;
     media->last_failure = failure;
