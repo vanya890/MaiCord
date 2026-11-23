@@ -560,6 +560,13 @@ TlsStreamEvent tls_stream_handle_completion(TlsStream* stream, NetworkLoop* loop
         completion.kind == NetworkOperationKind::resolve && completion.resolver == &stream->resolver;
     if (!owned_socket && !owned_resolver)
         return event(TlsStreamEventKind::waiting);
+    if (owned_socket) {
+        stream->last_socket_recorded = true;
+        stream->last_socket_operation = completion.kind;
+        stream->last_socket_transferred = completion.transferred;
+        stream->last_socket_native_error = completion.native_error;
+        stream->last_socket_succeeded = completion.succeeded && !completion.stale;
+    }
     if (owned_socket && stream->outstanding_operations != 0) {
         --stream->outstanding_operations;
     }
