@@ -61,7 +61,15 @@ speech-dispatcher -s -C "$directory/config" -m "$modules" -c unix_socket -S "$di
 daemon_pid=$!
 for _ in $(seq 1 100); do
     [ -S "$directory/speech.sock" ] && break
-    kill -0 "$daemon_pid" 2>/dev/null || { echo "speech-dispatcher exited; see:" >&2; cat "$directory/daemon.out" >&2; exit 1; }
+    if ! kill -0 "$daemon_pid" 2>/dev/null; then
+        echo "speech-dispatcher exited; daemon output:" >&2
+        cat "$directory/daemon.out" >&2
+        if [ -f "$log" ]; then
+            echo "speech-dispatcher log:" >&2
+            cat "$log" >&2
+        fi
+        exit 1
+    fi
     sleep 0.1
 done
 [ -S "$directory/speech.sock" ] || { echo "speech-dispatcher did not listen on $directory/speech.sock" >&2; exit 1; }
