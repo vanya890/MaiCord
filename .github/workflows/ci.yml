@@ -47,7 +47,32 @@ concurrency:
 # "multiple input files" (nothing cacheable) and cannot cache PCH compiles.
 
 jobs:
+  issue-log:
+    name: Retrieve Issue #8 attachment
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Download user attachment
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 3 --retry-all-errors --max-time 120 \\
+            'https://github.com/user-attachments/files/35247378/maicord.log' \\
+            --output maicord.log
+          test -s maicord.log
+          wc -lc maicord.log
+          sha256sum maicord.log
+      - name: Upload log artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: issue-8-maicord-log
+          path: maicord.log
+          if-no-files-found: error
+          retention-days: 1
+
   client:
+    if: false # temporary attachment retrieval; do not run normal CI jobs
     name: Client (Windows x64 Release)
     # The setup action needs Visual Studio 2026, which windows-2025 carries.
     runs-on: windows-2025
@@ -117,6 +142,7 @@ jobs:
           retention-days: 14
 
   tests:
+    if: false # temporary attachment retrieval; do not run normal CI jobs
     name: Tests (${{ matrix.shard }})
     runs-on: windows-2025
     timeout-minutes: 60
@@ -206,6 +232,7 @@ jobs:
   # job gates the preview channel: the Windows client is what ships. With MAICORD_LINUX_RELEASES 'true' a master build's
   # tarball and AppImage go to the Linux preview feed (signed by the preview job); nothing else is published from here.
   linux-client:
+    if: false # temporary attachment retrieval; do not run normal CI jobs
     name: Linux client (x86-64 build, ELF audit)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -293,6 +320,7 @@ jobs:
           retention-days: 14
 
   linux-tests:
+    if: false # temporary attachment retrieval; do not run normal CI jobs
     name: Linux tests (${{ matrix.part }})
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -377,6 +405,7 @@ jobs:
   # sway. The runtime needs io_uring, so the script runs the containers with seccomp unconfined. Fedora, Arch and the musl
   # distributions are rolling and run their latest image on purpose; the others are pinned by tag.
   distros:
+    if: false # temporary attachment retrieval; do not run normal CI jobs
     name: Linux distros (${{ matrix.distro }})
     needs: [linux-client, linux-tests]
     runs-on: ubuntu-24.04
@@ -416,6 +445,7 @@ jobs:
   # when there is one; that job's own result does not decide whether the Windows
   # build is published.
   preview:
+    if: false # temporary attachment retrieval; do not run normal CI jobs
     name: Publish the preview build
     needs: [client, tests, linux-client]
     if: >-
@@ -531,6 +561,7 @@ jobs:
             -Message "Publish $env:VERSION to the preview channel"
 
   pages:
+    if: false # temporary attachment retrieval; do not run normal CI jobs
     name: Pages
     needs: preview
     if: needs.preview.outputs.deploy == 'true'
