@@ -1,0 +1,28 @@
+name: Retrieve Issue #8 attachment
+on:
+  pull_request:
+    branches: [master]
+    paths:
+      - .github/workflows/issue-8-attachment.yml
+permissions:
+  contents: read
+jobs:
+  retrieve:
+    name: Download Issue #8 log
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download attachment
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 3 --retry-all-errors --max-time 120 'https://github.com/user-attachments/files/35247378/maicord.log' --output "$RUNNER_TEMP/maicord.log"
+          test -s "$RUNNER_TEMP/maicord.log"
+          wc -lc "$RUNNER_TEMP/maicord.log"
+          sha256sum "$RUNNER_TEMP/maicord.log"
+      - name: Upload log artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: issue-8-maicord-log
+          path: ${{ runner.temp }}/maicord.log
+          if-no-files-found: error
+          retention-days: 1
