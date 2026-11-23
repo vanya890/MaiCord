@@ -129,7 +129,8 @@ void test_cdn_response_storage(void (*check)(bool, const char*) noexcept) noexce
     const bool cooldown_expires =
         !host_keep_alive_suppressed(CdnHost::cdn, 61'000);
     const bool dynamic_hosts_excluded =
-        !host_keep_alive_suppressed(&cooldown_runtime, CdnHost::google_video, 1'000);
+        !host_keep_alive_suppressed(CdnHost::google_video, 1'000);
+    InterlockedExchange64(&g_keep_alive_suppressed_until[static_cast<u32>(CdnHost::cdn)], 0);
     CdnClientRuntime fresh_runtime{};
     fresh_runtime.command.host = CdnHost::cdn;
     note_reused_transport_failure(&fresh_runtime, CdnClientError::receive, 1'000);
