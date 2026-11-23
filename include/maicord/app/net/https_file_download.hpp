@@ -52,7 +52,7 @@ inline constexpr u32 kMaximumRetries = 2;
 inline constexpr u32 kRetryBaseDelayMs = 250;
 inline constexpr u32 kRetryJitterMs = 150;
 constexpr bool retryable_failure(HttpsFileDownloadError error, u16 status_code) noexcept {
-    return error == HttpsFileDownloadError::tls ||
+    return error == HttpsFileDownloadError::tls || error == HttpsFileDownloadError::timeout ||
            (error == HttpsFileDownloadError::http &&
             (status_code == 0 || status_code == 200 || status_code >= 500));
 }
