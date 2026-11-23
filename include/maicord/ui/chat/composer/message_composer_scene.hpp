@@ -122,7 +122,6 @@ enum class MessageComposerControl : u8 {
 enum class MessageComposerSceneError : u8 {
     none,
     invalid_input,
-    widget,
     layout,
 };
 
@@ -259,7 +258,6 @@ struct MessageComposerScene {
     u16 command_bar_name_bytes, command_bar_detail_bytes;
     bool command_bar_error;
     u32 layout_passes;
-    u32 projection_passes;
     bool channel_allows_send;
     bool attachments_ready;
     bool can_attach;
@@ -297,6 +295,8 @@ struct MessageComposerScene {
 // Bot identity replaces the attachment button for a selected command.
 UiRect message_composer_scene_command_avatar(const MessageComposerScene&) noexcept;
 
+// scene is zeroed: never initialized, or released. Update and the functions that read the scene's widgets, strip
+// or strings take an initialized scene.
 bool message_composer_scene_initialize_owned(MessageComposerScene* scene) noexcept;
 // Returns true when geometry must be measured again. An unready bank is rejected;
 // nullptr restores the defaults. Paint-only changes do not invalidate layout.
@@ -306,14 +306,12 @@ bool message_composer_scene_bind_theme_styles(MessageComposerScene* scene,
 // its natural height. Below the inline width the GIF and sticker buttons fold
 // into the emoji picker; only below the compact width do the trailing actions
 // wrap into additional toolbar rows.
-float message_composer_scene_text_width(float composer_width,
-                                        const UiResolvedThemeStyles* styles = nullptr) noexcept;
+float message_composer_scene_toolbar_height(float composer_width,
+                                            const UiResolvedThemeStyles* styles = nullptr) noexcept;
 // False for accessories folded away at the current width.
 bool message_composer_scene_control_visible(const MessageComposerScene&, MessageComposerControl) noexcept;
 // Keyboard-focused plugin toolbar button, or kMessageComposerPluginSlots.
 u32 message_composer_scene_focused_plugin_slot(const MessageComposerScene&) noexcept;
-float message_composer_scene_toolbar_height(float composer_width,
-                                            const UiResolvedThemeStyles* styles = nullptr) noexcept;
 // attachments is a MessageComposerAttachmentRow; true selects the label row. The
 // typing strip above the surface is always part of the height, so showing or
 // hiding the indicator never moves the message list.

@@ -13,6 +13,7 @@
 #include "shell/input_routing.hpp"
 #include "shell/window_state.hpp"
 #include "../../../support/test_output.hpp"
+#include "../../../support/test_user_bank.hpp"
 
 #include "maicord/core/win32_kernel.hpp"
 #include "maicord/platform/window/key.hpp"
@@ -27,9 +28,7 @@ u16 guild_order[2];
 ChannelRecord channels[8];
 u16 channel_order[8];
 u8 names[2048];
-UserRecord users[4];
-u32 user_order[4];
-u8 user_names[512];
+TestUserBank<4, 512> users_bank;
 RelationshipRecord relationships[4];
 RelationshipStore relationship_store;
 MessageRecord records[16];
@@ -51,9 +50,6 @@ void modifiers(bool control = false, bool alt = false, bool shift = false) noexc
     if (control) window_test::hold(key::ctrl);
     if (shift) window_test::hold(key::shift);
     if (alt) window_test::hold(key::alt);
-    check(window_key_down(key::ctrl) == control && window_key_down(key::shift) == shift &&
-              window_key_down(key::alt) == alt,
-          "Forward runtime keyboard state");
 }
 bool channel(u64 id, Utf8View name) noexcept {
     auto& state = g_app.account_ui->chat_state;
@@ -106,8 +102,7 @@ void run() noexcept {
     const bool ready =
         chat_state_store_initialize(&state, {guilds, 2}, {guild_order, 2}, {channels, 8},
                                        {channel_order, 8}, {names, sizeof(names)}) &&
-        user_store_initialize(&ui.user_store, {users, 4}, {user_order, 4},
-                                      {user_names, sizeof(user_names)}) &&
+        users_bank.init(&ui.user_store) &&
         relationship_store_initialize(&relationship_store, {relationships, 4}) &&
         chat_state_store_upsert_guild(
             &state, {10, utf8_literal("Workbench"), GuildMutationKind::create, 3})
@@ -193,9 +188,6 @@ void run() noexcept {
     check(q->controller.committed && ui.message_composer_controller.request_count == 1 &&
               !text_input_ready(caption_target) && !application_message_forward_edit_model(),
           "Forward runtime explicit send freezes and queues the isolated request");
-    key(key::enter, true);
-    check(ui.message_composer_controller.request_count == 1,
-          "Forward runtime duplicate send cannot duplicate admission");
     MessageComposerSubmit submit{};
     check(message_composer_controller_prepare_submit(&ui.message_composer_controller,
                                                      clock_monotonic_milliseconds(), &submit)

@@ -20,6 +20,7 @@
 #include "maicord/platform/window/key.hpp"
 #include "../../support/window_fixture.hpp"
 #include "../../support/released_memory.hpp"
+#include "../../support/test_user_bank.hpp"
 
 namespace maicord::friends_runtime_test {
 using namespace app_detail;
@@ -44,14 +45,14 @@ ApplicationFriendsStorageMetrics application_friends_storage_metrics() noexcept 
 }
 struct AccountFixture { RestClient rest; } account{};
 UiWidget popup_widgets[32]{};UiLayoutNode popup_nodes[32]{};u8 modal_token{};
-UserRecord user_records[64]{};u32 user_order[64]{};u8 user_names[8192]{};
+TestUserBank<64, 8192> user_bank;
 struct Observations {
     u32 failures, submissions, builds, form_opens, input_layouts, input_syncs;
-    u64 request_id, user_id, profile_user, dm_user, call_channel, request_channel;
+    u64 request_id, user_id, profile_user, dm_user, call_channel;
     RelationshipOperation operation;
     RestMethod method;
     RestClientSubmitError admission;
-    bool settings, fail_build, requests_mode;
+    bool settings, fail_build;
     char body[256]; u32 body_bytes;
     char target[128];u32 target_bytes;
     char headers[128];u32 header_bytes; // the request's extra header lines (X-Context-Properties)
@@ -946,8 +947,7 @@ void run() noexcept {
     auto& ui = *g_app.account_ui;
     check(chat_state_store_initialize(&ui.chat_state, {ui.guild_record_storage, 16}, {ui.guild_order_storage, 16},
             {ui.channel_record_storage, 64}, {ui.channel_order_storage, 64}, {ui.chat_state_name_storage, 4096}) &&
-        user_store_initialize(&ui.user_store, {user_records, 64}, {user_order, 64},
-            {user_names, 8192}) && ui_scene_initialize_bootstrap(&g_app.shell_scene)&&
+        user_bank.init(&ui.user_store) && ui_scene_initialize_bootstrap(&g_app.shell_scene)&&
         popup_scene_initialize_owned(&g_app.popup_scene,8,{popup_widgets,32},{popup_nodes,32}),
         "friends: actual state/user stores and retained shell initialize with bounded fixture backing");
     g_app.renderer_ready = true;g_app.renderer.width = 1280;g_app.renderer.height = 700;g_app.renderer.dpi = 96;
@@ -1267,15 +1267,9 @@ bool application_private_channel_call(u64 channel) noexcept {
     friends_runtime_test::seen.call_channel = channel;return true;
 }
 bool application_private_channel_request_busy(u64) noexcept { return false; }
-bool application_private_channel_accept_request(u64 channel) noexcept {
-    friends_runtime_test::seen.request_channel = channel;return true;
-}
-bool application_private_channel_ignore_request(u64 channel) noexcept {
-    friends_runtime_test::seen.request_channel = ~channel;return true;
-}
-void application_private_channel_set_requests_mode(bool requests) noexcept {
-    friends_runtime_test::seen.requests_mode = requests;
-}
+bool application_private_channel_accept_request(u64) noexcept { return true; }
+bool application_private_channel_ignore_request(u64) noexcept { return true; }
+void application_private_channel_set_requests_mode(bool) noexcept {}
 bool application_motion_hover_tick(UiMotionHover* hover, u64 id, u64 now, const UiMotionStyle& style) noexcept {
     return ui_motion_hover_tick(hover, id, now, style, true);
 }

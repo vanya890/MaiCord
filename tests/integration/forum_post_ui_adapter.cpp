@@ -60,7 +60,7 @@ bool call(bool (*operation)(void*) noexcept, void* context = nullptr) noexcept {
     auto& r = *forum_adapter->renderer;
     const bool login = r.edit_selection_owner == &r.login_edit;
     g_app.renderer = r;
-    r = {};
+    reset_value(&r);
     rebase(g_app.renderer, login);
     forum_adapter->transferred = true;
     forum_adapter->measure->backend_context = &g_app.renderer;
@@ -68,7 +68,7 @@ bool call(bool (*operation)(void*) noexcept, void* context = nullptr) noexcept {
     const bool result = operation(context);
     r = g_app.renderer;
     rebase(r, g_app.renderer.edit_selection_owner == &g_app.renderer.login_edit);
-    g_app.renderer = {};
+    reset_value(&g_app.renderer);
     g_app.renderer.width = r.width;
     g_app.renderer.height = r.height;
     g_app.renderer.dpi = r.dpi;
@@ -379,16 +379,6 @@ bool forum_post_ui_adapter_submit(u64 id) noexcept {
             return application_forum_post_submit(*static_cast<u64*>(opaque),
                                                  clock_monotonic_milliseconds()) &&
                    application_forum_form_synchronize();
-        },
-        &id);
-}
-bool forum_post_ui_adapter_reject_before_wake(u64 id) noexcept {
-    return call(
-        +[](void* opaque) noexcept {
-            const u64 wake = application_forum_post_next_wake();
-            const u32 submits = forum_adapter->submissions;
-            return wake > 1 && !application_forum_post_submit(*static_cast<u64*>(opaque), wake - 1) &&
-                   forum_adapter->submissions == submits;
         },
         &id);
 }
@@ -953,6 +943,16 @@ bool clipboard_has_attachment() noexcept {
            (descriptors && IsClipboardFormatAvailable(descriptors)) || (png && IsClipboardFormatAvailable(png)) ||
            IsClipboardFormatAvailable(CF_DIBV5) || IsClipboardFormatAvailable(CF_DIB);
 }
+extern "C" __declspec(dllimport) HWND WINAPI GetClipboardOwner();
+// Whether the system clipboard changed since `sequence` and a window of this process owns it now: a write by the probe.
+// The sequence number is machine-wide: another program (the user, a clipboard history) changes it too, but then owns
+// the clipboard itself.
+bool clipboard_changed_here(DWORD sequence) noexcept {
+    DWORD process = 0;
+    const HWND owner = GetClipboardOwner();
+    return GetClipboardSequenceNumber() != sequence && owner && GetWindowThreadProcessId(owner, &process) &&
+           process == GetCurrentProcessId();
+}
 bool forum_media_ui_adapter_paste_file() noexcept {
     const DWORD sequence = GetClipboardSequenceNumber();
     const bool captured = call(+[](void*) noexcept {
@@ -1047,7 +1047,7 @@ bool forum_media_ui_adapter_paste_file() noexcept {
             return failure(13);
         return true;
     });
-    if (GetClipboardSequenceNumber() != sequence) {
+    if (clipboard_changed_here(sequence)) {
         log_u64(LogLevel::error, "probe", "forum_media_clipboard_sequence_changed", 1);
         return false;
     }

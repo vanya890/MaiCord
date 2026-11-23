@@ -38,7 +38,7 @@ struct CacheLeaseScope {
 };
 
 ConstSlice<u8> copy_result_etag(CdnMediaPipeline* pipeline, const ConstSlice<u8>& etag) noexcept {
-    if (!etag.data || etag.count == 0 || etag.count > sizeof(pipeline->result_etag)) {
+    if (etag.count == 0 || etag.count > sizeof(pipeline->result_etag)) {
         return {};
     }
     CopyMemory(pipeline->result_etag, etag.data, etag.count);
@@ -228,8 +228,6 @@ void reduce_webp_bytes(CdnMediaPipeline* pipeline, ConstSlice<u8> encoded, u32 e
     u8* alpha = base + output_bytes;
     u8* scratch = alpha + alpha_bytes;
     if (layout.alpha_chunk.data) {
-        if (!pipeline->webp_workspace)
-            return;
         const auto decoded = webp_alpha_decode(layout.alpha_chunk, layout.width, layout.height,
                                                pipeline->webp_workspace, {scratch, static_cast<u32>(pixels * 4u)},
                                                {alpha, static_cast<u32>(pixels)});
@@ -280,9 +278,7 @@ void decode_webp_bytes(CdnMediaPipeline* pipeline, ConstSlice<u8> encoded, CdnSt
         return;
     }
     if (parsed_image.codec == WebpCodec::vp8l_lossless) {
-        if (!pipeline->webp_workspace) {
-            return set_state(out, CdnStaticWebpState::invalid);
-        }
+        // decode_webp_bytes runs only behind the static WebP gates, which ask for webp_workspace.
         cdn_media_pipeline_ensure_scanlines(pipeline, u64{parsed_image.width} * parsed_image.height * 4u);
         out->decode =
             webp_lossless_decode_rgba8(encoded, &out->image, pipeline->webp_workspace,
@@ -489,12 +485,9 @@ bool frame_row(void* context, u32 y, const u8* rgba) noexcept {
 AnimatedWebpError decode_lossy_frame_rgba8(CdnMediaPipeline* pipeline, ConstSlice<u8> encoded,
                                            const AnimatedWebpFrame& frame, CdnAnimatedWebpResult* out) noexcept {
     ConstSlice<u8> image{}, alpha_chunk{};
-    const AnimatedWebpError chunks = animated_webp_frame_payloads(encoded, frame, &image, &alpha_chunk);
-    if (chunks != AnimatedWebpError::none)
-        return chunks;
-    WebpThumbnailLayout layout{};
-    if (webp_thumbnail_keyframe_layout(image, frame.width, frame.height, {}, &layout) != WebpThumbnailError::none)
-        return AnimatedWebpError::frame_decode;
+    animated_webp_frame_payloads(encoded, frame, &image, &alpha_chunk);
+    WebpThumbnailLayout layout;
+    webp_thumbnail_keyframe_layout(image, frame.width, frame.height, &layout);
     const auto align = [](u64 value) noexcept { return (value + 15u) & ~15ull; };
     const u64 pixels = u64{frame.width} * frame.height;
     const u64 output_bytes = align(pixels * 4u);
@@ -507,8 +500,6 @@ AnimatedWebpError decode_lossy_frame_rgba8(CdnMediaPipeline* pipeline, ConstSlic
     u8* alpha = base + output_bytes;
     u8* scratch = alpha + alpha_bytes;
     if (alpha_chunk.data) {
-        if (!pipeline->webp_workspace)
-            return AnimatedWebpError::invalid_input;
         if (!webp_alpha_decode(alpha_chunk, frame.width, frame.height, pipeline->webp_workspace,
                                {scratch, static_cast<u32>(pixels * 4u)}, {alpha, static_cast<u32>(pixels)})
                  .ok())
@@ -545,7 +536,7 @@ void decode_animated_webp_bytes(CdnMediaPipeline* pipeline, ConstSlice<u8> encod
                           saved.frames == frames && saved.frame_count <= capacity;
     if (retained) {
         animation = {saved.frames, saved.background_rgba, saved.frame_count, saved.play_count,
-                     saved.width, saved.height, saved.has_alpha, saved.has_color_profile};
+                     saved.width, saved.height, saved.has_alpha};
         out->decode.parse = {AnimatedWebpError::none};
     } else {
         out->decode.parse = animated_webp_parse(encoded, &animation, &workspace);
@@ -610,8 +601,7 @@ void decode_animated_webp_bytes(CdnMediaPipeline* pipeline, ConstSlice<u8> encod
     }
     if (!retained && content_identity != 0) {
         saved = {content_identity, animation.frames, animation.background_rgba, animation.frame_count,
-                 animation.play_count, animation.width, animation.height, animation.has_alpha,
-                 animation.has_color_profile, lossy_present};
+                 animation.play_count, animation.width, animation.height, animation.has_alpha, lossy_present};
     }
     if (requested.codec == AnimatedWebpCodec::vp8l_lossless) {
         out->rgba8 = ConstSlice<u8>{pipeline->scanline_storage, out->decode.frame_decode.rgba_bytes};
@@ -842,7 +832,7 @@ void decode_gif_bytes(CdnMediaPipeline* pipeline, ConstSlice<u8> encoded, u32 fr
     const GifParseResult parse = out->decode.parse;
     const GifFrame& requested = animation.frames[frame_index];
     cdn_media_pipeline_commit_scanlines(pipeline, u32{requested.width} * requested.height);
-    gif_decode_parsed_frame(&out->decode, encoded, animation, frame_index, pipeline->gif_workspace,
+    gif_decode_parsed_frame(&out->decode, encoded, animation, frame_index,
                             Slice<u8>{pipeline->scanline_storage, pipeline->scanline_capacity});
     out->decode.parse = parse;
     if (!out->decode.ok()) {
@@ -1132,18 +1122,13 @@ __forceinline void admit_response(Result* out, CdnMediaPipeline* pipeline, const
 
 } // namespace
 
-bool cdn_media_pipeline_initialize(CdnMediaPipeline* pipeline, EncodedMediaCache* cache,
+void cdn_media_pipeline_initialize(CdnMediaPipeline* pipeline, EncodedMediaCache* cache,
                                    Slice<u8> scanline_storage, u32 scanline_committed) noexcept {
-    if (!cache || !cache->entries || !cache->storage || !scanline_storage.data ||
-        scanline_storage.count == 0 || scanline_committed > scanline_storage.count) {
-        return false;
-    }
     reset_value<CdnMediaPipeline>(pipeline);
     pipeline->cache = cache;
     pipeline->scanline_storage = scanline_storage.data;
     pipeline->scanline_capacity = scanline_committed;
     pipeline->scanline_reserved = scanline_storage.count;
-    return true;
 }
 
 bool cdn_media_pipeline_commit_reserved_scanlines(CdnMediaPipeline* pipeline, u64 required) noexcept {
@@ -1366,14 +1351,13 @@ EncodedAudioError audio_error(OggOpusError error) noexcept {
 }
 EncodedAudioError audio_error(WavePcmError error) noexcept {
     using E = EncodedAudioError;
-    static constexpr E table[]{E::none,      E::invalid_input, E::malformed,
-                               E::unsupported, E::truncated,   E::capacity};
+    static constexpr E table[]{E::none, E::malformed, E::unsupported, E::truncated, E::capacity};
     return audio_error(table, error);
 }
 EncodedAudioError audio_error(Mp3Error error) noexcept {
     using E = EncodedAudioError;
-    static constexpr E table[]{E::none,      E::invalid_input, E::malformed, E::unsupported,
-                               E::truncated, E::capacity,      E::cancelled};
+    static constexpr E table[]{E::none,      E::invalid_input, E::malformed,
+                               E::unsupported, E::truncated,   E::cancelled};
     return audio_error(table, error);
 }
 inline CdnImageType audio_http_type(const MediaAssetKey& key) noexcept {
@@ -1398,7 +1382,7 @@ __declspec(noinline) EncodedAudioError parse_ogg_opus(EncodedAudioMetadata* meta
 }
 EncodedAudioError parse_audio(EncodedAudioMetadata* metadata, MediaAttachmentFormat format,
                               ConstSlice<u8> bytes, OggOpusCancelled cancelled, void* context) noexcept {
-    if (!bytes.data || !bytes.count)
+    if (!bytes.count)
         return EncodedAudioError::invalid_input;
     if (cancelled && cancelled(context))
         return EncodedAudioError::cancelled;
@@ -1453,7 +1437,7 @@ void cdn_media_pipeline_lookup_audio(CdnEncodedAudioResult* out, CdnMediaPipelin
                                      const MediaAssetKey& key, u64 now_seconds, OggOpusCancelled cancelled,
                                      void* context) noexcept {
     reset_value(out);
-    if (!pipeline->cache || !audio_key_valid(key)) {
+    if (!audio_key_valid(key)) {
         out->error = EncodedAudioError::invalid_input;
         return;
     }
@@ -1485,7 +1469,7 @@ void cdn_media_pipeline_admit_audio(CdnEncodedAudioResult* out, CdnMediaPipeline
                                     ConstSlice<u8> body, ConstSlice<u8> conditional_etag,
                                     OggOpusCancelled cancelled, void* context) noexcept {
     reset_value(out);
-    if (!pipeline->cache || !audio_key_valid(key)) {
+    if (!audio_key_valid(key)) {
         out->error = EncodedAudioError::invalid_input;
         return;
     }

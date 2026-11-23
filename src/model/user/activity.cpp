@@ -165,7 +165,7 @@ void append(UserActivityStore* s, u32 slot, ConstSlice<u8> encoded) noexcept {
 } // namespace
 
 u32 user_activities_write(const UserActivitySet& set, Slice<u8> output) noexcept {
-    if (!output.data || set.count > kUserActivityMaximum)
+    if (set.count > kUserActivityMaximum)
         return 0;
     Out w{output};
     w.scalar(kWireMarker);
@@ -267,7 +267,7 @@ bool user_activity_first_type(const UserActivityStore& s, u64 user, UserActivity
     return true;
 }
 bool user_activity_apply(UserActivityStore* s, const UserActivitySet& value, u64 scope, bool offline) noexcept {
-    if (!s || !value.user_id || value.count > kUserActivityMaximum)
+    if (!value.user_id || value.count > kUserActivityMaximum)
         return false;
     const u32 at = locate(*s, value.user_id);
     const bool exists = at < s->count && rows(*s)[order(*s)[at]].user_id == value.user_id;

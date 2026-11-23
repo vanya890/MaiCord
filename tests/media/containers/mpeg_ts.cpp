@@ -156,9 +156,6 @@ void run() noexcept {
     MpegTsReader header_reader{split_pes.view(),0,~u32{0},257};
     check(mpeg_ts_next(&header_reader,{storage,sizeof(storage)},&result) == E::none && result.pts == 93000 &&
         result.dts == 90000 && result.payload.count == 40, "PES timestamps may span transport packet boundaries");
-    reader = {bytes.view(),0,~u32{0},257};
-    check(mpeg_ts_next(&reader,{bytes.data,bytes.size},&result) == E::invalid_input && !reader.offset,
-        "PES output cannot overwrite its immutable transport source");
     constexpr u64 wrap = u64{1} << 33; u64 timestamp = 123;
     check(mpeg_ts_unwrap(5,wrap-10,&timestamp) && timestamp == wrap+5 &&
         mpeg_ts_unwrap(wrap-5,wrap+10,&timestamp) && timestamp == wrap-5,
@@ -213,9 +210,8 @@ void codecs() noexcept {
         compacted_count==count && bytes_equal(compacted,packed,count),"bounded in-place AVC compaction preserves every converted byte");
     const u32 prior=count;
     check(mpeg_ts_avc_sample({raw,generated.count},{packed,4},&count)==E::capacity && count==prior &&
-        mpeg_ts_avc_sample({raw,headers},{packed,sizeof(packed)},&count)==E::malformed && count==prior &&
-        mpeg_ts_avc_sample({raw,generated.count},{raw,sizeof(raw)},&count)==E::invalid_input,
-        "AVC repacking rejects capacity header-only and aliasing without publishing a new byte count");
+        mpeg_ts_avc_sample({raw,headers},{packed,sizeof(packed)},&count)==E::malformed && count==prior,
+        "AVC repacking rejects capacity and header-only units without publishing a new byte count");
     h264_fixture::write_aud(&generated,&bits,true);
     check(mpeg_ts_avc_sample({raw,generated.count},{packed,sizeof(packed)},&count)==E::unsupported && count==prior,
         "a PES containing a second access unit is not silently assigned one timestamp");
@@ -268,7 +264,7 @@ void packed_audio_tests() noexcept {
     const auto first=source.index.first_time;
     auto following=packed_audio(2840);
     check(mp4_segment_store_request(&store,1)==D::data_pending &&
-        mpeg_ts_segment_store_accept(&store,1,store.request_serial,following.view(),42667)==D::none &&
+        mpeg_ts_segment_store_accept(&store,1,following.view(),42667)==D::none &&
         store.available_end==first+4096 && store.received_count==2,
         "adjacent packed audio spans 33-bit rollover on the exact rational AAC sample grid");
     const auto* retained=mp4_segment_store_find(store,0);
@@ -277,7 +273,7 @@ void packed_audio_tests() noexcept {
     check(mp4_segment_store_extend(&store,0,3,false)==D::none && mp4_segment_store_request(&store,2)==D::data_pending,
         "packed audio demand advances within the same live store");
     auto gap=packed_audio(2840+3840+90000);
-    check(mpeg_ts_segment_store_accept(&store,2,store.request_serial,gap.view(),42667)==D::malformed &&
+    check(mpeg_ts_segment_store_accept(&store,2,gap.view(),42667)==D::malformed &&
         store.available_end==end && mp4_segment_store_find(store,0) && active_payload[0]==11,
         "a real packed-audio timestamp gap cannot be rounded away or overwrite active audio");
     mp4_fragment_source_release(&source);mp4_segment_store_release(&store);
@@ -354,20 +350,18 @@ void store_lifetimes() noexcept {
         "transport compaction exposes the exact borrowed AAC bytes through the existing sample cursor");
     const auto* borrowed=packet.bytes.data; const u64 initial=source.index.first_time;
     check(mp4_segment_store_request(&store,1)==D::data_pending &&
-        mpeg_ts_segment_store_accept(&store,1,store.request_serial,second.view(),21333)==D::none &&
+        mpeg_ts_segment_store_accept(&store,1,second.view(),21333)==D::none &&
         store.available_end==initial+2048 && borrowed[0]==11,"next transport file preserves the pinned payload and exact audio sample grid");
     Mp4FragmentPosition position{};
     check(mp4_fragment_source_prepare(&source,1,0,&position)==D::none && mp4_segment_store_request(&store,2)==D::data_pending,
         "transport candidate can be borrowed as a normal seek proposal");
     const auto generation=store.generation;
-    check(mpeg_ts_segment_store_accept(&store,2,store.request_serial,broken.view(),21333)==D::malformed &&
+    check(mpeg_ts_segment_store_accept(&store,2,broken.view(),21333)==D::malformed &&
         store.generation!=generation && !mp4_fragment_source_adopt(&source,position) && borrowed[0]==11 &&
         !mp4_segment_store_find(store,1) && mp4_segment_store_find(store,0),
         "failed candidate replacement invalidates stale proposals without changing active bytes");
-    const auto serial=store.request_serial;
-    check(mpeg_ts_segment_store_accept(&store,2,serial-1,third.view(),21333)==D::invalid_input &&
-        mpeg_ts_segment_store_accept(&store,2,serial,third.view(),21333)==D::none && borrowed[0]==11,
-        "transport receipt fences stale serials and reuses its bounded candidate storage");
+    check(mpeg_ts_segment_store_accept(&store,2,third.view(),21333)==D::none && borrowed[0]==11,
+        "transport receipt reuses its bounded candidate storage");
     check(store.initialization.committed==65536 && store.slots[0].storage.committed==65536 &&
         store.slots[1].storage.committed==65536,"small transport files retain only three bounded committed regions");
     mp4_fragment_source_release(&source); mp4_segment_store_release(&store);

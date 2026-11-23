@@ -44,8 +44,8 @@ PollControllerError vote_allowed(const PollController& c,u16 mask,u64 unix_now) 
     if (!c.source_active || !snapshot_valid(p) || !unix_now) return PollControllerError::invalid_input;
     if (c.vote_barrier!=PollControllerError::none) return c.vote_barrier;
     if (!p.can_vote || !p.can_inspect) return PollControllerError::forbidden;
-    if (p.finalized) return PollControllerError::finalized;
-    if (p.expiry_ms && unix_now>=p.expiry_ms) return PollControllerError::expired;
+    if (poll_controller_closed(p,unix_now))
+        return p.finalized ? PollControllerError::finalized : PollControllerError::expired;
     if ((mask>>p.answer_count) || (!p.multiple && mask && (mask&(mask-1))) ||
         (!mask && (!p.mine_known || !p.mine_mask)) ||
         (mask && p.mine_known && p.mine_mask && mask!=p.mine_mask &&
@@ -72,22 +72,21 @@ void retire_source(PollController& c) noexcept {
     c.after_user_id=0; c.voter_answer_id=0; c.voters_more=false; c.voters_failed=false;
 }
 }
+bool poll_controller_closed(const PollControllerSnapshot& p,u64 unix_now) noexcept {
+    return p.finalized || (p.expiry_ms && unix_now>=p.expiry_ms);
+}
 bool poll_controller_source_equal(const PollControllerSource& a,const PollControllerSource& b) noexcept {
     return actor_equal(a.actor,b.actor) && a.channel_id==b.channel_id && a.message_id==b.message_id &&
         a.channel_epoch==b.channel_epoch && a.handle.slot==b.handle.slot &&
         a.handle.generation==b.handle.generation && a.poll_content_revision==b.poll_content_revision &&
         a.channel_generation==b.channel_generation;
 }
-void poll_controller_initialize(PollController* c) noexcept {
-    reset_value(c); c->initialized=true;
-}
 void poll_controller_close(PollController* c) noexcept {
-    if (!c->initialized) return;
     retire_source(*c); c->source_active=false; reset_value(&c->snapshot); advance(*c);
 }
 PollControllerResult poll_controller_observe(PollController* c,const PollControllerSnapshot& p,
                                             bool authoritative_refresh) noexcept {
-    if (!c->initialized || !snapshot_valid(p))
+    if (!snapshot_valid(p))
         return {PollControllerError::invalid_input};
     const bool replaced=!c->source_active || !poll_controller_source_equal(c->snapshot.source,p.source) ||
                         !answers_equal(c->snapshot,p);
@@ -129,21 +128,21 @@ PollControllerResult poll_controller_observe(PollController* c,const PollControl
     }
     return result(*c,PollControllerError::none,true);
 }
+// Closing ends any local vote work quietly: the card shows the results, and the Gateway's MESSAGE_UPDATE brings
+// the final tally. No error, barrier or refresh is set.
 PollControllerResult poll_controller_expire(PollController* c,u64 unix_now) noexcept {
-    if (!c->initialized || !unix_now) return {PollControllerError::invalid_input};
-    if (!c->source_active || !c->snapshot.expiry_ms || unix_now<c->snapshot.expiry_ms)
-        return result(*c);
-    const bool changed=c->vote_barrier!=PollControllerError::expired;
-    if (c->pending_ready && c->pending.kind==PollControllerWorkKind::vote) drop_pending(*c);
-    if (c->flight.active && c->flight.command.kind==PollControllerWorkKind::vote)
-        c->flight.retired=true;
-    c->desired_active=false; c->vote_phase=PollControllerVotePhase::failed;
-    c->vote_barrier=PollControllerError::expired;
-    if (changed && c->snapshot.can_inspect && !c->snapshot.finalized) c->refresh_required=true;
-    return result(*c,PollControllerError::expired,changed);
+    if (!c->source_active || !poll_controller_closed(c->snapshot,unix_now)) return result(*c);
+    const bool vote_pending=c->pending_ready && c->pending.kind==PollControllerWorkKind::vote;
+    const bool vote_flight=c->flight.active && !c->flight.retired &&
+                           c->flight.command.kind==PollControllerWorkKind::vote;
+    const bool changed=vote_pending || vote_flight || c->desired_active;
+    if (vote_pending) drop_pending(*c);
+    if (vote_flight) c->flight.retired=true;
+    if (changed) { c->desired_active=false; c->vote_phase=PollControllerVotePhase::idle; }
+    return result(*c,PollControllerError::none,changed);
 }
 PollControllerResult poll_controller_queue_vote(PollController* c,u16 mask,u64 now,u64 unix_now) noexcept {
-    if (!c->initialized || !now) return {PollControllerError::invalid_input};
+    if (!now) return {PollControllerError::invalid_input};
     if (c->vote_phase==PollControllerVotePhase::uncertain)
         return result(*c,PollControllerError::uncertain);
     if (c->flight.active || c->pending_ready || c->desired_active)
@@ -164,8 +163,7 @@ PollControllerResult poll_controller_queue_vote(PollController* c,u16 mask,u64 n
 }
 PollControllerResult poll_controller_queue_voter_page(PollController* c,u32 answer,u64 after,
                                                       u32 limit,u64 now) noexcept {
-    if (!c->initialized || !c->source_active || !now || !limit ||
-        limit>kReactionUsersMaximumPage) return {PollControllerError::invalid_input};
+    if (!c->source_active || !now) return {PollControllerError::invalid_input};
     if (!c->snapshot.can_inspect) return result(*c,PollControllerError::forbidden);
     bool found=false;
     for (u32 i=0;i<c->snapshot.answer_count;++i) found|=c->snapshot.answer_ids[i]==answer;
@@ -183,7 +181,7 @@ PollControllerResult poll_controller_queue_voter_page(PollController* c,u32 answ
     return result(*c,PollControllerError::none,true);
 }
 PollControllerResult poll_controller_queue_refresh(PollController* c,u64 now) noexcept {
-    if (!c->initialized || !c->source_active || !now) return {PollControllerError::invalid_input};
+    if (!c->source_active || !now) return {PollControllerError::invalid_input};
     if (!c->snapshot.can_inspect) return result(*c,PollControllerError::forbidden);
     if (c->pending_ready) return result(*c,PollControllerError::busy);
     if (!advance(*c)) return result(*c,PollControllerError::exhausted);
@@ -193,14 +191,14 @@ PollControllerResult poll_controller_queue_refresh(PollController* c,u64 now) no
 }
 bool poll_controller_prepare(const PollController& c,u64 now,u64 unix_now,
                               PollControllerCommand* command) noexcept {
-    if (!c.initialized || !c.pending_ready || c.flight.active || !now ||
+    if (!c.pending_ready || c.flight.active || !now ||
         now<c.pending.due_at_ms || !flight_current(c,c.pending,unix_now)) return false;
     *command=c.pending; return true;
 }
 bool poll_controller_admit(PollController* c,const PollControllerCommand& command,u64 request_id,
                            u64 now,u64 unix_now,PollControllerTicket* ticket) noexcept {
     PollControllerCommand current{};
-    if (!request_id || !poll_controller_prepare(*c,now,unix_now,&current) ||
+    if (!poll_controller_prepare(*c,now,unix_now,&current) ||
         !command_equal(command,current)) return false;
     reset_value(&c->flight); c->flight.command=current; c->flight.ticket={request_id,current.epoch};
     c->flight.active=true; drop_pending(*c);
@@ -208,7 +206,7 @@ bool poll_controller_admit(PollController* c,const PollControllerCommand& comman
     *ticket=c->flight.ticket; return true;
 }
 PollControllerResult poll_controller_submit_failed(PollController* c,u64 now) noexcept {
-    if (!c->initialized || !c->pending_ready || c->flight.active || !now)
+    if (!c->pending_ready || c->flight.active || !now)
         return {PollControllerError::invalid_input};
     if (c->pending.busy_retries<kPollControllerMaximumBusyRetries) {
         c->pending.due_at_ms=deadline_after(now,50ull<<c->pending.busy_retries);
@@ -281,7 +279,7 @@ PollControllerResult complete_flight(PollController* c,const PollControllerComma
         c->refresh_required=false;
         return result(*c,PollControllerError::none,true);
     }
-    if ((!voters.data && voters.count) || voters.count>command.limit) {
+    if (voters.count>command.limit) {
         c->voters_failed=true; return result(*c,PollControllerError::decode,true);
     }
     for (u32 i=0;i<voters.count;++i) {
@@ -301,8 +299,7 @@ PollControllerResult complete_flight(PollController* c,const PollControllerComma
 PollControllerResult poll_controller_complete(PollController* c,PollControllerTicket ticket,
     const RestClientResponse& response,u64 now,u64 unix_now,bool body_valid,
     ConstSlice<ReactionUser> voters) noexcept {
-    if (!c->initialized || !c->flight.active || !ticket.request_id ||
-        response.request_id!=ticket.request_id || c->flight.ticket.request_id!=ticket.request_id ||
+    if (!c->flight.active || response.request_id!=ticket.request_id || c->flight.ticket.request_id!=ticket.request_id ||
         c->flight.ticket.epoch!=ticket.epoch) return {PollControllerError::stale,false,true};
     const bool stale=c->flight.retired || !flight_current(*c,c->flight.command,unix_now);
     // The command is read from the flight, which nothing below consults.

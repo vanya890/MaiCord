@@ -24,7 +24,7 @@ namespace settings_detail {
 
 bool resolve_palette(void*, u64 control, u32 choice, BackgroundTheme* output) noexcept {
     // The current device's accent dot uses the theme accent.
-    if (output && choice == kUiSettingsAccentChoice && settings_list_control(control)) {
+    if (choice == kUiSettingsAccentChoice && settings_list_control(control)) {
         const Color accent = application_theme().accent;
         *output = background_theme_defaults();
         output->colors[0] = background_color_pack(accent);
@@ -33,7 +33,7 @@ bool resolve_palette(void*, u64 control, u32 choice, BackgroundTheme* output) no
     }
     SettingBinding binding{};
     control_node(control, &binding);
-    if (output && binding == SettingBinding::installed_themes) {
+    if (binding == SettingBinding::installed_themes) {
         // An installed theme shows its own preview; the Browse themes tile has none.
         const auto installed = application_custom_theme_installed();
         const u32 at = installed_theme_at(choice);
@@ -64,15 +64,13 @@ const UiSettingsControl* choice_control(const ApplicationSettingsChoice& choice)
         !ui_page_key_equal(settings->scene.selected_page, choice.token.page) ||
         settings->registry.revision != choice.token.registry_revision)
         return nullptr;
+    // ui_settings_scene_update admitted the content: a choice row holds 1 to 1024 choices and a valid selection.
     const auto* content = &settings->scene.content;
-    if (content->revision != choice.token.content_revision || content->controls.count > 8192 ||
-        !content->controls.data || choice.control_index >= content->controls.count)
+    if (content->revision != choice.token.content_revision || choice.control_index >= content->controls.count)
         return nullptr;
     const auto& control = content->controls[choice.control_index];
     return control.id == choice.control_id && control.kind == UiSettingsControlKind::choice && control.enabled &&
-                   control.choices.count == choice.choice_count && control.choices.count &&
-                   control.choices.count <= kUiSettingsChoiceMaximum &&
-                   (control.selected_choice < control.choices.count || control.selected_choice == kUiSettingsNoChoice)
+                   control.choices.count == choice.choice_count
                ? &control
                : nullptr;
 }
@@ -113,10 +111,11 @@ bool project_choice(ApplicationSettingsChoice choice) noexcept {
     return false;
 }
 
+// Called by activate, which found the settings scene.
 static bool open_choice(const UiSettingsTarget& target) noexcept {
     auto* settings = g_app.settings;
     ApplicationSettingsChoice choice{};
-    const auto* control = settings ? ui_settings_scene_control(settings->scene, target, &choice.control_index) : nullptr;
+    const auto* control = ui_settings_scene_control(settings->scene, target, &choice.control_index);
     if (!control || control->kind != UiSettingsControlKind::choice || !control->enabled ||
         !ui_settings_scene_control_anchor(settings->scene, target, &choice.anchor))
         return false;

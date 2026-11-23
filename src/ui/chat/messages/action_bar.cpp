@@ -192,7 +192,7 @@ MessageActionBarResult message_action_bar_open(MessageActionBar* bar, const Mess
                                                MessageSceneHit hit, const MessageRecord& message,
                                                const ReactionPreferenceStore* preferences,
                                                MessageActionBarOptions options) noexcept {
-    if (!bar || !scene.active || hit.message_id == 0 || hit.message_id != message.id ||
+    if (!scene.active || hit.message_id == 0 || hit.message_id != message.id ||
         !supported_delivery(message)) {
         return reject(hit.message_id != 0 && message.id != 0 ? MessageActionBarError::unsupported_message
                                                              : MessageActionBarError::invalid_input);
@@ -258,15 +258,11 @@ bool message_action_bar_reconfigure(MessageActionBar* bar, const MessageScene& s
                                     bool* changed) noexcept {
     if (changed)
         *changed = false;
-    if (!bar)
-        return false;
     if (!bar->active)
         return true;
-    const MessageStoreResult found = scene.timeline && scene.timeline->store
-                                         ? message_store_find(*scene.timeline->store, bar->message_id)
-                                         : MessageStoreResult{};
-    const MessageRecord* record =
-        found.ok() ? message_store_resolve(*scene.timeline->store, found.handle) : nullptr;
+    const MessageRecord* record = scene.timeline && scene.timeline->store
+                                      ? message_store_find_record(*scene.timeline->store, bar->message_id)
+                                      : nullptr;
     const MessageSceneRowWidget* row = owner_row(scene, *bar);
     const u32 revision = bar->revision;
     if (!record || !row ||
@@ -284,17 +280,12 @@ bool message_action_bar_synchronize(MessageActionBar* bar, const MessageScene& s
     if (changed) {
         *changed = false;
     }
-    if (!bar) {
-        return false;
-    }
     if (!bar->active) {
         return true;
     }
-    const MessageStoreResult found = scene.timeline && scene.timeline->store
-                                         ? message_store_find(*scene.timeline->store, bar->message_id)
-                                         : MessageStoreResult{};
-    const MessageRecord* message =
-        found.ok() ? message_store_resolve(*scene.timeline->store, found.handle) : nullptr;
+    const MessageRecord* message = scene.timeline && scene.timeline->store
+                                       ? message_store_find_record(*scene.timeline->store, bar->message_id)
+                                       : nullptr;
     const MessageSceneRowWidget* row = nullptr;
     for (u32 index = 0; message && index < scene.count; ++index) {
         if (scene.rows[index].message_id == bar->message_id) {
@@ -328,9 +319,6 @@ bool message_action_bar_close(MessageActionBar* bar, bool* changed) noexcept {
     if (changed) {
         *changed = false;
     }
-    if (!bar) {
-        return false;
-    }
     if (!bar->active) {
         return true;
     }
@@ -356,8 +344,6 @@ bool message_action_bar_set_occluders(MessageActionBar* bar, const UiRect* occlu
                                       bool* changed) noexcept {
     if (changed)
         *changed = false;
-    if (!bar || (count && !occluders) || count > kMessageActionBarOccluderCount)
-        return false;
     for (u32 index = 0; index < kMessageActionBarOccluderCount; ++index) {
         const UiRect next = index < count && ui_rect_has_area(occluders[index]) ? occluders[index] : UiRect{};
         bar->occluders[index] = next;
@@ -376,12 +362,12 @@ bool message_action_bar_set_occluders(MessageActionBar* bar, const UiRect* occlu
     return true;
 }
 
+// An open bar has a message and its items (at most kMessageActionBarCapacity, message_action_bar_open); a closed
+// one has no visible rectangle.
 MessageActionBarHit message_action_bar_hit_test(const MessageActionBar& bar, float x, float y) noexcept {
     const UiRect visible = message_action_bar_visible_rectangle(bar);
-    if (!bar.active || bar.message_id == 0 || bar.item_count == 0 ||
-        bar.item_count > kMessageActionBarCapacity || !ui_rect_contains(visible, x, y)) {
+    if (!ui_rect_contains(visible, x, y))
         return MessageActionBarHit{};
-    }
     for (u32 index = 0; index < bar.item_count; ++index) {
         const MessageActionBarItem& item = bar.items[index];
         if (ui_rect_contains(item.rectangle, x, y)) {
@@ -394,8 +380,6 @@ MessageActionBarHit message_action_bar_hit_test(const MessageActionBar& bar, flo
 }
 
 bool message_hover_scroll_gate_observe(MessageHoverScrollGate* gate, u32 generation, double scroll) noexcept {
-    if (!gate)
-        return false;
     const bool moved = gate->scroll_known && (gate->generation != generation || gate->scroll - scroll > .5 ||
                                               scroll - gate->scroll > .5);
     gate->scroll = scroll;
@@ -408,8 +392,6 @@ bool message_hover_scroll_gate_observe(MessageHoverScrollGate* gate, u32 generat
 }
 
 bool message_hover_scroll_gate_pointer(MessageHoverScrollGate* gate, float x, float y) noexcept {
-    if (!gate)
-        return false;
     // Windows repeats WM_MOUSEMOVE at an unchanged position (activation,
     // capture changes); only a real move ends the scroll suppression.
     if (!gate->pointer_known || gate->pointer_x != x || gate->pointer_y != y)
@@ -434,7 +416,7 @@ static bool set_hover(MessageActionBar* bar, float x, float y) noexcept {
 MessageActionBarPointerResult message_action_bar_track_pointer(
     MessageActionBar* bar, MessageScene* scene, float x, float y, const ReactionPreferenceStore* preferences,
     MessageActionBarPolicy policy, void* policy_context) noexcept {
-    if (!bar || !scene || !scene->active || !scene->timeline || !scene->timeline->store) {
+    if (!scene->active || !scene->timeline || !scene->timeline->store) {
         return MessageActionBarPointerResult{{}, 0, MessageActionBarError::invalid_input, false};
     }
     const UiWidgetHandle prior = scene->widgets.hovered;
@@ -443,8 +425,7 @@ MessageActionBarPointerResult message_action_bar_track_pointer(
     if (retained.inside && policy) {
         // Authority (and Shift expansion) may change while the pointer stays inside.
         const u16 capabilities = policy(policy_context, bar->message_id);
-        const auto found = message_store_find(*scene->timeline->store, bar->message_id);
-        const auto* record = found.ok() ? message_store_resolve(*scene->timeline->store, found.handle) : nullptr;
+        const auto* record = message_store_find_record(*scene->timeline->store, bar->message_id);
         if (!record || effective_capabilities(*record, capabilities) != bar->capabilities) {
             message_action_bar_reconfigure(bar, *scene, preferences, MessageActionBarOptions{capabilities});
             retained = message_action_bar_hit_test(*bar, x, y);
@@ -459,11 +440,8 @@ MessageActionBarPointerResult message_action_bar_track_pointer(
     } else {
         message = message_scene_hit_test(*scene, x, y);
         next = message.message_id != 0 ? message.widget : ui_widget_invalid_handle();
-        const MessageStoreResult found =
-            message.message_id != 0 ? message_store_find(*scene->timeline->store, message.message_id)
-                                    : MessageStoreResult{};
-        const MessageRecord* record =
-            found.ok() ? message_store_resolve(*scene->timeline->store, found.handle) : nullptr;
+        // No stored message has id 0, so a miss finds no record.
+        const MessageRecord* record = message_store_find_record(*scene->timeline->store, message.message_id);
         if (record && supported_delivery(*record)) {
             const MessageActionBarResult opened = message_action_bar_open(
                 bar, *scene, message, *record, preferences,

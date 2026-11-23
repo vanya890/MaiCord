@@ -1,6 +1,7 @@
 #include "media_visibility_internal.hpp"
 #include "../../support/ui_scene_fixtures.hpp"
 #include "../../support/model_store_fixtures.hpp"
+#include "../../support/search_rows.hpp"
 #include "../../support/account_module_fake.hpp"
 #include "maicord/media/core/presentation_policy.hpp"
 #include "maicord/ui/text/regional_flag.hpp"
@@ -497,8 +498,7 @@ bool seed_scene(VisibilityFixture& fixture, AccountUiRuntime& ui) noexcept {
                                   {fixture.text, 64}) ||
         !message_rich_store_initialize(&ui.message_rich_store, {fixture.rich_records, 3},
                                        {fixture.rich_order, 3}, {fixture.rich_text, 2048}) ||
-        !user_store_initialize(&ui.user_store, {fixture.users, 1}, {fixture.user_order, 1},
-                                       {fixture.user_names, 32}))
+        !fixture.user_bank.init(&ui.user_store))
         return false;
     for (u32 index = 0; index < 3; ++index) {
         const u64 message_id = 100 + index;
@@ -966,8 +966,6 @@ void run_search_avatar_test(ApplicationMediaPump& pump) noexcept {
                                       utf8_literal("Original result"),
                                       {},
                                       true,
-                                      i == 0,
-                                      24,
                                       770 + i,
                                       utf8_literal("a_0123456789abcdef0123456789abcdef")};
                               return true;
@@ -978,7 +976,9 @@ void run_search_avatar_test(ApplicationMediaPump& pump) noexcept {
     content.phase = UiSearchPhase::ready;
     content.revision = 1;
     const auto* previous_search = g_app.renderer.search_scene;
-    bool valid = ui_search_scene_update(&scene, &source, &content, {312, 0, 1200, 800}, {312, 0, 1200, 48});
+    static SearchRows rows;
+    bool valid = search_rows_publish(&rows, &source) &&
+                 ui_search_scene_update(&scene, &source, &content, {312, 0, 1200, 800}, {312, 0, 1200, 48});
     g_app.renderer.search_scene = &scene;
     AvatarMedia media{};
     valid = valid && search_avatar_media_resolve(scene, 0, &media);
@@ -1037,8 +1037,8 @@ void run_settings_avatar_test(ApplicationMediaPump& pump) noexcept {
     UiPage page{};
     UiPageRegistry registry{};
     static UiSettingsScene scene{};
-    bool valid = ui_page_registry_initialize(&registry, {&page, 1}) &&
-                 ui_page_registry_register(&registry, {{1, 4}, utf8_literal("My account"), &content}).ok() &&
+    ui_page_registry_initialize(&registry, {&page, 1});
+    bool valid = ui_page_registry_register(&registry, {{1, 4}, utf8_literal("My account"), &content}).ok() &&
                  ui_settings_scene_update(&scene, &registry, {0, 0, 1280, 800});
     auto* previous = g_app.renderer.settings_scene;
     g_app.renderer.settings_scene = &scene;
@@ -1063,9 +1063,9 @@ void run_settings_avatar_test(ApplicationMediaPump& pump) noexcept {
         // The same page through the synchronous emitter (the renderer's path) publishes the same commands.
         UiTextEmitter emitter{};
         UiTextOutput emit_output{nullptr, &emitter};
+        ui_text_emitter_initialize(&emitter);
         const bool ok = ui_text_command_stream_initialize(&text, {commands, 256}, {owned, sizeof(owned)}) &&
                         ui_settings_scene_text_output(scene, kDefaultTheme, &text_output) &&
-                        ui_text_emitter_initialize(&emitter) &&
                         ui_settings_scene_text_output(scene, kDefaultTheme, &emit_output) &&
                         emitter.signature == text.signature && paint_stream_initialize(&paint) &&
                         paint_stream_reset(&paint, 1280, 800) && ui_settings_scene_paint(scene, kDefaultTheme, &paint);
@@ -1188,8 +1188,8 @@ void run_settings_avatar_test(ApplicationMediaPump& pump) noexcept {
     preview_content.preview = &sample;
     UiPage preview_page{};
     UiPageRegistry preview_registry{};
-    valid = ui_page_registry_initialize(&preview_registry, {&preview_page, 1}) &&
-            ui_page_registry_register(&preview_registry, {{1, 5}, utf8_literal("Accessibility"), &preview_content}).ok() &&
+    ui_page_registry_initialize(&preview_registry, {&preview_page, 1});
+    valid = ui_page_registry_register(&preview_registry, {{1, 5}, utf8_literal("Accessibility"), &preview_content}).ok() &&
             ui_settings_scene_update(&scene, &preview_registry, {0, 0, 1280, 800});
     MediaAssetKey shown[8]{};
     UiRect shown_rect[8]{};
@@ -1265,8 +1265,8 @@ void run_profile_editor_preview_test(ApplicationMediaPump& pump) noexcept {
     UiPage page{};
     UiPageRegistry registry{};
     static UiSettingsScene scene{};
-    const bool paged = ui_page_registry_initialize(&registry, {&page, 1}) &&
-                       ui_page_registry_register(&registry, {{1, 2}, utf8_literal("Profiles"), &content}).ok() &&
+    ui_page_registry_initialize(&registry, {&page, 1});
+    const bool paged = ui_page_registry_register(&registry, {{1, 2}, utf8_literal("Profiles"), &content}).ok() &&
                        ui_settings_scene_update(&scene, &registry, {0, 0, 1280, 800});
     check(paged, "profile editor preview: the editor's settings scene opens");
     valid = valid && paged;

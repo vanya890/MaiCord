@@ -53,6 +53,10 @@ inline constexpr u32 kScanlineStorageBytes = maximum(2'097'664u, kGifPixelMaximu
 // scanlines are reserved and commit as they fill.
 inline constexpr u32 kCacheTableBytes = kCacheEntryStorageBytes + kCachePageOwnerBytes + kCacheIndexBytes;
 static_assert(kCacheTableBytes % 4096u == 0);
+// encoded_media_cache_initialize takes these as they are.
+static_assert(is_power_of_two(kAccountMediaCacheIndexCapacity) &&
+              kAccountMediaCacheIndexCapacity >= 2 * kAccountMediaCacheEntryCapacity &&
+              kAccountMediaCacheEntryCapacity < kEncodedMediaCacheFreePage);
 inline constexpr u32 kOwnedAllocationBytes = kCacheTableBytes + kCacheStorageBytes + kScanlineStorageBytes;
 
 } // namespace
@@ -70,7 +74,7 @@ AccountMediaRequestResult result(AccountMediaRequestState state,
 
 bool png_animation_body(const ConstSlice<u8>& body) noexcept {
     static constexpr u8 signature[] = {137, 80, 78, 71, 13, 10, 26, 10};
-    if (!body.data || body.count < sizeof(signature) || !bytes_equal(body.data, signature, sizeof(signature)))
+    if (body.count < sizeof(signature) || !bytes_equal(body.data, signature, sizeof(signature)))
         return false;
     for (u32 cursor = sizeof(signature); body.count - cursor >= 12;) {
         const u32 length = byte_load_be32(body.data + cursor);
@@ -236,7 +240,9 @@ bool fit_frame(AccountMedia* media, const MediaFit& fit, MediaFitRegion source, 
                               {block + output_space, static_cast<u32>(scratch)});
     for (u32 y = 0; ok && y < source.height; ++y) {
         const u8* row = rows.row(y, block + output_space + scratch);
-        ok = row && media_fit_push_row(&sink, row);
+        ok = row != nullptr;
+        if (ok)
+            media_fit_push_row(&sink, row);
     }
     auto& pipeline = media->pipeline;
     ok = ok && cdn_media_pipeline_ensure_scanlines(&pipeline, output);
@@ -790,24 +796,15 @@ AccountMediaRequestResult account_media_initialize(AccountMedia* media, EncodedM
             reinterpret_cast<u32*>(storage + kCacheEntryStorageBytes + kCachePageOwnerBytes);
         u8* encoded_storage = storage + kCacheTableBytes;
         scanlines = encoded_storage + kCacheStorageBytes;
-        if (!encoded_media_cache_initialize(
-                &media->cache, Slice<EncodedMediaCacheEntry>{entries, kAccountMediaCacheEntryCapacity},
-                Slice<u16>{page_owners, kAccountMediaCachePageCapacity},
-                Slice<u8>{encoded_storage, kCacheStorageBytes},
-                Slice<u32>{index_buckets, kAccountMediaCacheIndexCapacity}, true)) {
-            pages_release(media->allocation);
-            SecureZeroMemory(media, sizeof(*media));
-            return result(AccountMediaRequestState::failed, AccountMediaError::cache);
-        }
+        encoded_media_cache_initialize(
+            &media->cache, Slice<EncodedMediaCacheEntry>{entries, kAccountMediaCacheEntryCapacity},
+            Slice<u16>{page_owners, kAccountMediaCachePageCapacity},
+            Slice<u8>{encoded_storage, kCacheStorageBytes},
+            Slice<u32>{index_buckets, kAccountMediaCacheIndexCapacity}, true);
         cache = &media->cache;
         media->owns_cache = true;
     }
-    if (!cdn_media_pipeline_initialize(&media->pipeline, cache, Slice<u8>{scanlines, kScanlineStorageBytes},
-                                       0)) {
-        pages_release(media->allocation);
-        SecureZeroMemory(media, sizeof(*media));
-        return result(AccountMediaRequestState::failed, AccountMediaError::cache);
-    }
+    cdn_media_pipeline_initialize(&media->pipeline, cache, Slice<u8>{scanlines, kScanlineStorageBytes}, 0);
     media->pipeline.scanline_owner = media;
     media->pipeline.grow_scanlines = grow_scanlines;
     media->started = true;

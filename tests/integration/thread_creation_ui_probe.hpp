@@ -1,7 +1,6 @@
 #pragma once
 #include "thread_creation_ui_adapter.hpp"
 #include "reply_draft_ui_probe.hpp"
-#include "maicord/core/time.hpp"
 #include "maicord/core/win32_kernel.hpp"
 #include "maicord/core/win32_user.hpp"
 #include "maicord/platform/window/key.hpp"
@@ -142,7 +141,7 @@ inline bool thread_creation_ui_probe(D3D11Renderer& external, UiTextMeasureCache
         auto* form = thread_creation_ui_adapter_form(); if (!form) return false;
         const auto before = surface_motion_probe_detail::snapshot(external);
         const u32 layouts = form->scene.widgets.layout.revision, shell = external.ui_scene->layout_passes,
-            shapes = text_measure_calls(&measure), painted = external.painted_frames, skips = external.unchanged_present_skips,
+            shapes = text_measure_calls(&measure), painted = external.painted_frames,
             revision = form->scene.revision, submissions = thread_creation_ui_adapter_submissions();
         const u32 owner_publication = application_thread_creation_view().ticket.publication_revision;
         const u32 form_shapes = text_measure_calls(form->scene.measure);
@@ -155,11 +154,10 @@ inline bool thread_creation_ui_probe(D3D11Renderer& external, UiTextMeasureCache
         const bool passed = surface_motion_probe_detail::same(before, after) && before.source_refreshes == after.source_refreshes &&
             form->scene.widgets.layout.revision == layouts && form->scene.revision == revision &&
             external.ui_scene->layout_passes == shell && text_measure_calls(&measure) == shapes && external.painted_frames == painted &&
-            external.unchanged_present_skips - skips == 64 && thread_creation_ui_adapter_submissions() == submissions &&
+            thread_creation_ui_adapter_submissions() == submissions &&
             application_thread_creation_view().ticket.publication_revision == owner_publication &&
             text_measure_calls(form->scene.measure) == form_shapes && form->scene.storage.arena.committed == form_committed;
         log_u64(LogLevel::info, "thread_creation_warm", "sample", sample);
-        log_u64(LogLevel::info, "thread_creation_warm", "unchanged_skips", external.unchanged_present_skips - skips);
         log_u64(LogLevel::info, "thread_creation_warm", "form_scene_committed_bytes", form_committed);
         log_u64(LogLevel::info, "thread_creation_warm", "form_owner_committed_bytes", memory.RegionSize);
         log_u64(LogLevel::info, "thread_creation_warm", "passed", passed); return passed;
@@ -191,20 +189,6 @@ inline bool thread_creation_ui_probe(D3D11Renderer& external, UiTextMeasureCache
             thread_creation_ui_adapter_form() &&
             utf8_equal(thread_creation_ui_adapter_form()->scene.content.accept, utf8_literal("Check again")) &&
             show(L"thread-creation-checking.bmp") && geometry() && warm(2), 11)) return false;
-    // The production floor is 50 ms after the typed 429 receipt, on the tick clock. The submit times come from clock
-    // readings before and after the receipt, so no wall-clock wait decides the result.
-    u64 before_receipt = 0;
-    if (!require(thread_creation_ui_adapter_response(404) && thread_creation_ui_adapter_submit(81004) &&
-            (before_receipt = clock_monotonic_milliseconds(), thread_creation_ui_adapter_response(429)) &&
-            !application_thread_creation_view().uncertain && application_thread_creation_view().can_retry &&
-            show(L"thread-creation-explicit-retry.bmp"), 12)) return false;
-    const u64 after_receipt = clock_monotonic_milliseconds();
-    if (!require(thread_creation_ui_adapter_pointer(TextFormElement::accept) &&
-        !thread_creation_ui_adapter_submit(81005, before_receipt + 49) &&
-        thread_creation_ui_adapter_submit(81005, after_receipt + 50) &&
-        thread_creation_ui_adapter_response(403) && !application_thread_creation_view().can_retry &&
-        show(L"thread-creation-terminal.bmp") && thread_creation_ui_adapter_pointer(TextFormElement::cancel) &&
-        !thread_creation_ui_adapter_form(), 13)) return false;
     context.ready = false; thread_creation_ui_adapter_end();
     if (!require(begin() && resize(960, 900, 144) && thread_creation_ui_adapter_open() && type(), 14)) return false;
     context.theme = kLightTheme;

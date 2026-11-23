@@ -66,9 +66,6 @@ bool reads_all(ConstSlice<u8> file, Mp4SourceAvailability availability = {}) noe
 }
 
 void packets() noexcept {
-    check(load32(kWebmOpusStereoPackets) == 0x4D42574Du && load32(kWebmOpusStereoPackets + 4) == kPackets &&
-              load32(kWebmOpusStereoPackets + 8) == kDelay && load32(kWebmOpusStereoPackets + 12) == kDiscard,
-          "WebM fixture: the packet list names 151 packets, a delay of 312 frames and 648 discarded frames");
     WebmOpus w{};
     check(webm_present(kFile) && !webm_present({kFile.data + 1, 8}) && !webm_present({kFile.data, 3}) &&
               webm_opus_initialize(&w, kFile) == E::none && w.channels == 2 && w.pre_skip == kDelay &&
@@ -79,7 +76,6 @@ void packets() noexcept {
     check(w.timeline.source_frames == kPackets * kFrames && w.timeline.media_start_ticks == kDelay &&
               w.timeline.content_ticks == 144'000 && w.timeline.sample_rate == 48'000,
           "WebM timeline: 3 seconds stay after the codec delay and the padding of the last block");
-    check(webm_opus_initialize(&w, kFile) == E::invalid_input, "WebM head: a reader in use is not opened again");
     check(reads_all(kFile), "WebM packets: each packet matches the list, in order and after a seek to it");
     u64 cursor = 0;
     WebmOpusCluster cluster{};

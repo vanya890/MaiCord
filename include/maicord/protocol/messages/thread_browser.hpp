@@ -97,7 +97,8 @@ struct ThreadBrowserPostPage {
     u32 post_count, text_bytes;
 };
 bool thread_browser_request_valid(const ThreadBrowserRequest&) noexcept;
-// GET only, with no request body. Writers preserve output on every failure.
+// GET only, with no request body. Takes a request that thread_browser_request_valid accepted and a buffer of
+// kThreadBrowserMaximumTargetBytes.
 ThreadBrowserResult thread_browser_write_target(
     const ThreadBrowserRequest&, Slice<u8>) noexcept;
 // Candidate scratch may be changed on failure; the output descriptor is only
@@ -119,6 +120,7 @@ ThreadBrowserResult thread_browser_decode_posts(
     Slice<u32> structural_scratch, Slice<ThreadBrowserRow> row_scratch,
     Slice<char> name_scratch, Slice<ThreadBrowserPost> post_scratch, Slice<char> text_scratch,
     ThreadBrowserPage* output, ThreadBrowserPostPage* post_output) noexcept;
+// Text views of a decoded page; index must be below its row_count (post_count for the posts).
 Utf8View thread_browser_row_name(const ThreadBrowserPage&, u32 index) noexcept;
 Utf8View thread_browser_post_preview(const ThreadBrowserPostPage&, u32 index) noexcept;
 Utf8View thread_browser_post_author_name(const ThreadBrowserPostPage&, u32 index) noexcept;

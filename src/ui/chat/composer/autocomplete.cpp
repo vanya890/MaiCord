@@ -1,7 +1,7 @@
 #include "maicord/ui/chat/composer/autocomplete.hpp"
 #include "maicord/ui/text/emoji_catalog.hpp"
 #include "maicord/ui/text/regional_flag.hpp"
-#include "maicord/core/ascii.hpp"
+#include "maicord/core/ascii_search.hpp"
 #include "maicord/core/decimal.hpp"
 #include "maicord/core/memory.hpp"
 #include "maicord/model/guild/member_store.hpp"
@@ -92,9 +92,9 @@ bool set_emoji_insertion(ComposerAutocompleteSuggestion* suggestion, Utf8View gl
     return true;
 }
 
+// The caller appended `name` as the label and drops the row when set_emoji_insertion refuses `glyph`.
 bool set_emoji_label(ComposerAutocompleteSuggestion* suggestion, Utf8View name, Utf8View glyph) noexcept {
-    if (!name.data || !glyph.data || name.bytes == 0 || glyph.bytes == 0 ||
-        glyph.bytes + name.bytes + 4u > sizeof(suggestion->label_storage)) {
+    if (glyph.bytes + name.bytes + 4u > sizeof(suggestion->label_storage)) {
         return false;
     }
     u32 cursor = 0;
@@ -278,9 +278,10 @@ void append_mention_extras(ComposerAutocomplete* autocomplete, const MessageComp
     RoleCandidate roles[kMentionAutocompleteLimit]{};
     const u32 role_room = kMentionAutocompleteLimit - autocomplete->count;
     u32 role_count = 0;
-    for (u32 index = 0; state.roles && index < state.role_count; ++index) {
-        const RoleRecord& role = state.roles[index];
-        if (role.guild_id != guild_id || role.id == guild_id || !(role.mentionable || mention_everyone))
+    const auto guild_roles = chat_state_store_guild_roles(state, guild_id);
+    for (u32 index = 0; index < guild_roles.count; ++index) {
+        const RoleRecord& role = guild_roles[index];
+        if (role.id == guild_id || !(role.mentionable || mention_everyone))
             continue;
         const Utf8View name = chat_state_store_role_name(state, role);
         if (!name.data || !name.bytes || !subsequence_folded_ascii(name, query))
@@ -528,7 +529,7 @@ void append_mention_users(ComposerAutocomplete* autocomplete, const MessageCompo
             if (row.kind != MemberListRowKind::member || !row.user_id)
                 continue;
             const Utf8View label =
-                member_store ? member_list_row_label(row, *member_store, users, state) : Utf8View{};
+                member_store ? member_list_row_label(row, *member_store, users, state, guild_id) : Utf8View{};
             ranking.offer(users, {row.user_id, index, row.status, label}, query);
         }
     }
@@ -575,8 +576,6 @@ bool emoji_query_word(Utf8View name, Utf8View query, bool fold) noexcept {
 
 // `query` is lowercased.
 u32 emoji_match_points(Utf8View name, Utf8View query) noexcept {
-    if (!name.data)
-        return 1;
     return 1 + (name.bytes == query.bytes && ascii_equal_ignore_case(name, query) ? 4 : 0) +
            (emoji_query_word(name, query, true) || emoji_query_word(name, query, false) ? 2 : 0) +
            (starts_with_folded_ascii(name, query) ? 1 : 0);
@@ -667,9 +666,10 @@ void append_emoji_suggestions(ComposerAutocomplete* autocomplete, const ChatStat
     ranking.prepare(preferences ? reaction_preferences_table(*preferences, ReactionPreferenceKind::message) : nullptr);
     const Utf8View search{key, key_bytes};
     emoji_catalog_search(search, offer_unicode_emoji, &ranking);
-    for (u32 i = 0; i < state.emoji_count; ++i) {
-        const auto& emoji = state.emojis[i];
-        if (emoji.guild_id != state.selected_guild_id || !chat_state_store_emoji_usable(state, emoji))
+    const auto guild_emojis = chat_state_store_guild_emojis(state, state.selected_guild_id);
+    for (u32 i = 0; i < guild_emojis.count; ++i) {
+        const auto& emoji = guild_emojis[i];
+        if (!chat_state_store_emoji_usable(state, emoji))
             continue;
         const auto name = chat_state_store_emoji_name(emoji);
         if (emoji_search_name_matches(name, search))
@@ -760,9 +760,6 @@ bool composer_autocomplete_build(ComposerAutocomplete* autocomplete, const Messa
                                  const ChatStateStore& state, const GuildMemberStore* member_store,
                                  const MessageStore* messages, const ReactionPreferenceStore* preferences,
                                  bool game_mentions) noexcept {
-    if (!autocomplete) {
-        return false;
-    }
     autocomplete->count = 0;
     autocomplete->token_begin = 0;
     autocomplete->token_end = 0;

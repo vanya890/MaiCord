@@ -9,6 +9,7 @@
 #include "maicord/core/time.hpp"
 #include "maicord/core/decimal.hpp"
 #include "maicord/model/user/store.hpp"
+#include "../../support/test_user_bank.hpp"
 
 namespace maicord {
 namespace {
@@ -21,11 +22,8 @@ u8 g_message_rich_text[4 * 1024];
 
 void test_user_store() noexcept {
     UserStore store{};
-    UserRecord records[2]{};
-    u32 order[2]{};
-    u8 names[64]{};
-    const bool initialized = user_store_initialize(&store, Slice<UserRecord>{records, 2},
-                                                           Slice<u32>{order, 2}, Slice<u8>{names, 64});
+    TestUserBank<2, 64> bank;
+    const bool initialized = bank.init(&store);
     const UserStoreResult alice = user_store_upsert(&store, 1, utf8_literal("Alice"));
     const UserStoreResult bob = user_store_upsert(&store, 2, utf8_literal("Bob"));
     const UserStoreResult touch = user_store_upsert(&store, 1, utf8_literal("Alice"));
@@ -69,11 +67,9 @@ void test_user_store() noexcept {
            "user_store_validation");
 
     UserStore paired{};
-    UserRecord paired_records[2]{};
-    u32 paired_order[2]{};
-    u8 paired_names[64]{};
+    TestUserBank<2, 64> paired_bank;
     const bool paired_ready =
-        user_store_initialize(&paired, {paired_records, 2}, {paired_order, 2}, {paired_names, 64}) &&
+        paired_bank.init(&paired) &&
         user_store_upsert(&paired, 1, utf8_literal("Alice"), utf8_literal("alice")).ok() &&
         user_store_upsert(&paired, 2, utf8_literal("Bob"), utf8_literal("bob")).ok();
     const u32 paired_revision = paired.revision;
@@ -110,12 +106,10 @@ void test_user_store() noexcept {
            "user_store_equal_concatenation_retains_name_boundaries");
 
     // A user without a global name sends its username as the display name: the bank holds it once.
-    UserRecord loner_records[2]{};
-    u32 loner_order[2]{};
-    u8 loner_names[256]{};
+    TestUserBank<2, 256> loner_bank;
     UserStore loners{};
     const bool loner_stored =
-        user_store_initialize(&loners, {loner_records, 2}, {loner_order, 2}, {loner_names, 256}) &&
+        loner_bank.init(&loners) &&
         user_store_upsert(&loners, 9001, utf8_literal("loner"), utf8_literal("loner")).ok();
     const UserRecord* loner = user_store_find(loners, 9001);
     const u32 loner_revision = loner ? loner->revision : 0;
@@ -200,7 +194,7 @@ void test_message_store() noexcept {
                ordered1->id == 200 && ordered2 && ordered2->id == 300,
            "message_store_sorted_stable_order");
     expect(message_store_set_presentation_flags(&store, 200, message_presentation_mentions_current_user) &&
-               message_store_resolve(store, message_store_find(store, 200).handle)->presentation_flags ==
+               message_store_find_record(store, 200)->presentation_flags ==
                    message_presentation_mentions_current_user &&
                message_store_set_presentation_flags(&store, 200, message_presentation_none) &&
                !message_store_set_presentation_flags(&store, 200, 0x80u),
@@ -237,7 +231,8 @@ void test_message_store() noexcept {
     expect(
         message_store_upsert(&store, MessageInput{700, 7, 17, 7'000, 0, Utf8View{malformed, 2}, 0}).error ==
                 MessageStoreError::invalid_utf8 &&
-            message_store_find(store, 999).error == MessageStoreError::not_found,
+            message_store_find(store, 999).error == MessageStoreError::not_found &&
+            !message_store_find_record(store, 999) && !message_store_find_record(MessageStore{}, 200),
         "message_store_utf8_and_not_found");
 
     MessageRecord small_records[2]{};
@@ -267,13 +262,14 @@ void test_message_store() noexcept {
         "message_store_in_place_fixture");
     const MessageHandle in_place_10 = message_store_find(in_place_store, 10).handle;
     const MessageHandle in_place_20 = message_store_find(in_place_store, 20).handle;
-    expect(message_store_upsert(&in_place_store, MessageInput{10, 1, 1, 1, 4, utf8_literal("bb"), 1,
-                                                              MessageContentAvailability::restricted})
-                   .ok() &&
-               message_store_delete(&in_place_store, 30) &&
-               message_store_upsert(&in_place_store, MessageInput{40, 1, 1, 4, 0, utf8_literal("dddd"), 0})
-                   .ok() &&
-               message_store_compact_in_place(&in_place_store) && message_store_resolve(in_place_store, in_place_10) &&
+    const bool mutated =
+        message_store_upsert(&in_place_store, MessageInput{10, 1, 1, 1, 4, utf8_literal("bb"), 1,
+                                                           MessageContentAvailability::restricted})
+            .ok() &&
+        message_store_delete(&in_place_store, 30) &&
+        message_store_upsert(&in_place_store, MessageInput{40, 1, 1, 4, 0, utf8_literal("dddd"), 0}).ok();
+    message_store_compact_in_place(&in_place_store);
+    expect(mutated && in_place_store.text_used == 6 && message_store_resolve(in_place_store, in_place_10) &&
                message_store_resolve(in_place_store, in_place_20) &&
                message_store_resolve(in_place_store, in_place_10)->content_availability ==
                    MessageContentAvailability::restricted &&
@@ -326,6 +322,22 @@ void test_message_store() noexcept {
                 message_store_content(replace_store, message_store_find(replace_store, 1).handle),
                 utf8_literal("123456")),
         "message_store_replacement_compacts_without_scratch");
+    // An edit that grows moves its text past a newer message's text; compaction still keeps every message's text.
+    MessageRecord moved_records[3]{};
+    u32 moved_order[3]{};
+    u8 moved_text[12]{};
+    MessageStore moved_store{};
+    const auto moved = [&](u64 id) noexcept {
+        return message_store_content(moved_store, message_store_find(moved_store, id).handle);
+    };
+    expect(message_store_initialize(&moved_store, {moved_records, 3}, {moved_order, 3}, {moved_text, 12}) &&
+               message_store_upsert(&moved_store, MessageInput{1, 1, 1, 1, 0, utf8_literal("aa"), 0}).ok() &&
+               message_store_upsert(&moved_store, MessageInput{2, 1, 1, 2, 0, utf8_literal("bb"), 0}).ok() &&
+               message_store_upsert(&moved_store, MessageInput{1, 1, 1, 1, 3, utf8_literal("cccc"), 0}).ok() &&
+               message_store_upsert(&moved_store, MessageInput{3, 1, 1, 3, 0, utf8_literal("dddddd"), 0}).ok() &&
+               moved_store.text_used == 12 && utf8_equal(moved(1), utf8_literal("cccc")) &&
+               utf8_equal(moved(2), utf8_literal("bb")) && utf8_equal(moved(3), utf8_literal("dddddd")),
+           "message_store_compaction_keeps_text_an_edit_moved");
 
     MessageRecord overlap_records[3]{};
     u32 overlap_order[3]{};
@@ -854,11 +866,6 @@ void test_message_rich_store() noexcept {
                    inline_field_layout.heights[kMessageRichEmbedItemOffset] + 2.0f * (kMessageEmbedBlockGap + 40.0f),
            "message_rich_inline_embed_fields_share_one_estimated_row");
 
-    const char invalid_bytes[] = {static_cast<char>(0xC0), static_cast<char>(0xAF)};
-    reactions[0].name = Utf8View{invalid_bytes, 2};
-    expect(message_rich_store_apply(&store, 900, 19, reaction_update).error ==
-               MessageRichStoreError::invalid_utf8,
-           "message_rich_store_reject_invalid_utf8");
     expect(message_rich_store_delete(&store, 901) &&
                message_rich_store_delete(&store, 900) && store.count == 0 &&
                !message_rich_store_find(store, 900) && message_rich_store_delete(&store, 900) &&

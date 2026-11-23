@@ -1257,7 +1257,7 @@ bool build_layout(D3D11Renderer* renderer, const Theme& theme,
     // A frame whose inputs differ from the last build only in the message
     // timeline replays everything painted before it (see RendererShellSegment).
     const u64 segment_key =
-        stamp && stamp->valid && !content_hidden && !friends_requests_active
+        stamp && !content_hidden && !friends_requests_active
             ? shell_segment_key(*stamp, composer_presentation, renderer->paint_stream)
             : 0;
     const bool segment_replayed = replay_shell && segment_key &&
@@ -1647,6 +1647,10 @@ bool build_layout(D3D11Renderer* renderer, const Theme& theme,
     // Rail mention badges and their cutout ring sit above the server icons.
     if (!shell_presentation_build_guild_rail_overlay(*renderer->ui_scene, renderer->guild_rail_scene, theme,
                                                      &renderer->paint_stream))
+        return layout_step_failed(__LINE__);
+    // The account panel's status sits above its avatar.
+    if (!shell_presentation_build_account_status_overlay(*renderer->ui_scene, renderer->navigation_view, theme,
+                                                         &renderer->paint_stream))
         return layout_step_failed(__LINE__);
     // The server banner's header scrim, glass edge and dropdown sit above its picture.
     if (!shell_presentation_build_guild_banner_overlay(*renderer->ui_scene, renderer->navigation_view,
@@ -2487,7 +2491,6 @@ bool d3d11_renderer_paint_layout(D3D11Renderer* renderer, const Theme& theme,
         renderer_paint_diff_commit(renderer);
         renderer->draw_calls_last_frame = 0;
         renderer->media_draws_last_frame = 0;
-        ++renderer->unchanged_present_skips;
         return true;
     }
 

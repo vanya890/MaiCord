@@ -9,7 +9,7 @@ inline constexpr u32 kSearchAvatarMediaSlots = kUiSearchVisibleRows + kUiSearchF
 inline bool search_choice_avatar_media_resolve(const UiSearchScene& scene, u32 index,
                                                AvatarMedia* out) noexcept {
     const auto* source = scene.choice_source;
-    if (!out || !source || index >= source->rows.count)
+    if (!source || index >= source->rows.count)
         return false;
     const auto& row = source->rows[index];
     MediaAssetKey key;
@@ -25,14 +25,11 @@ inline bool search_avatar_media_resolve(const UiSearchScene& scene, u32 slot,
     if (slot >= kUiSearchVisibleRows)
         return search_choice_avatar_media_resolve(scene, slot - kUiSearchVisibleRows, out);
     UiRect rectangle{}, clip{};
-    if (!out || !ui_search_scene_avatar(scene, slot, &rectangle, &clip))
+    if (!ui_search_scene_avatar(scene, slot, &rectangle, &clip))
         return false;
     const auto& row = scene.visible[slot];
     MediaAssetKey key;
     if (!row.author_id || !avatar_media_key(row.author_id, row.avatar_hash, &key))
-        return false;
-    if (const auto* native = ui_search_scene_message_scene(scene);
-        native && !message_scene_find_row(*native, scene.first + slot))
         return false;
     *out = {key, row.avatar_hash, rectangle, clip};
     return true;

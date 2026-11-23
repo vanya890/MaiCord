@@ -9,7 +9,6 @@
 #include "../chat/composer/commands.hpp"
 
 #include "maicord/core/log.hpp"
-#include "maicord/core/time.hpp"
 #include "maicord/ui/layout/scrollbar.hpp"
 
 #include "maicord/platform/window/key.hpp"
@@ -139,7 +138,7 @@ static UiScrollbarGeometry application_scrollbar_geometry(ScrollbarDragKind kind
 static bool apply_scrollbar_pointer(float pointer_y) noexcept {
     const ScrollbarDragKind kind = g_app.scrollbar_drag;
     const UiScrollbarGeometry geometry = application_scrollbar_geometry(kind);
-    if (kind == ScrollbarDragKind::none || !geometry.visible) {
+    if (!geometry.visible) {
         return false;
     }
     const float target =

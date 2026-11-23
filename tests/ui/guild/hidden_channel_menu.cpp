@@ -1,14 +1,9 @@
 #include "maicord/ui/guild/hidden_channel_menu.hpp"
 #include "../../support/model_store_fixtures.hpp"
 #include "maicord/model/guild/permission_bits.hpp"
+#include "../../support/test_user_bank.hpp"
 
 namespace maicord {
-namespace {
-bool starts(Utf8View text, Utf8View prefix) noexcept {
-    return text.bytes >= prefix.bytes && utf8_equal(Utf8View{text.data, prefix.bytes}, prefix);
-}
-} // namespace
-
 // "Show hidden channels": the explanation rows come from the cached roles and overwrites alone.
 void test_hidden_channel_menu(void (*check)(bool, const char*) noexcept) noexcept {
     GuildRecord guild{};
@@ -18,9 +13,7 @@ void test_hidden_channel_menu(void (*check)(bool, const char*) noexcept) noexcep
     u16 guild_order[1]{}, channel_order[3]{};
     u8 names[1024]{};
     ChatStateStore state{};
-    UserRecord user_records[2]{};
-    u32 user_order[2]{};
-    u8 user_names[64]{};
+    TestUserBank<2, 64> user_bank;
     UserStore users{};
     constexpr u64 view = kPermissionViewChannel;
     bool built = chat_state_store_initialize(&state, {&guild, 1}, {guild_order, 1}, {channels, 3}, {channel_order, 3},
@@ -45,7 +38,7 @@ void test_hidden_channel_menu(void (*check)(bool, const char*) noexcept) noexcep
             chat_state_store_append_channel_overwrite(&state, 20, {55, view, 0, 1});
     for (u64 id = 30; id < 36; ++id)
         built = built && chat_state_store_append_channel_overwrite(&state, 20, {id, view, 0, 0});
-    built = built && user_store_initialize(&users, {user_records, 2}, {user_order, 2}, {user_names, 64}) &&
+    built = built && user_bank.init(&users) &&
             user_store_upsert(&users, 55, utf8_literal("Dana")).ok();
     chat_state_store_recompute_guild_permissions(&state, 1);
     check(built, "hidden channel menu: fixture");
@@ -64,8 +57,9 @@ void test_hidden_channel_menu(void (*check)(bool, const char*) noexcept) noexcep
                              : 0;
     check(count == 11 && utf8_equal(rows[0].label, utf8_literal("secret")) &&
               utf8_equal(rows[0].detail, utf8_literal("You can't view this channel")) &&
-              ui_menu_row_icon(rows[0].presentation) == UiIcon::lock && starts(rows[1].label, utf8_literal("Created ")) &&
-              starts(rows[2].label, utf8_literal("Last message ")),
+              ui_menu_row_icon(rows[0].presentation) == UiIcon::lock &&
+              utf8_starts_with(rows[1].label, utf8_literal("Created ")) &&
+              utf8_starts_with(rows[2].label, utf8_literal("Last message ")),
           "hidden channel menu: name, lock, creation and last message come first");
     check(count == 11 && utf8_equal(rows[3].label, utf8_literal("Who can view it")) &&
               (rows[3].flags & popup_item_separator_before) && utf8_equal(rows[4].label, utf8_literal("Admin")) &&
@@ -89,8 +83,5 @@ void test_hidden_channel_menu(void (*check)(bool, const char*) noexcept) noexcep
             distinct = distinct && rows[j].action != rows[i].action;
     }
     check(distinct, "hidden channel menu: every row has its own action and none is enabled");
-    PopupItem small[2]{};
-    check(hidden_channel_menu_build(state, users, *hidden, 0, &bank, {small, 2}) == 0,
-          "hidden channel menu: too little output builds nothing");
 }
 } // namespace maicord

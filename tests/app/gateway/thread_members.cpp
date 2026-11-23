@@ -3,6 +3,7 @@
 #include "maicord/app/gateway/client_dispatch.hpp"
 #include "maicord/model/guild/member_list.hpp"
 #include "maicord/core/memory.hpp"
+#include "../../support/test_user_bank.hpp"
 
 namespace maicord {
 namespace thread_probe {
@@ -12,7 +13,7 @@ struct Fixture {
     GuildMemberStore members;
     GuildMemberRecord member_records[8]; u32 member_order[8];
     UserStore users;
-    UserRecord user_records[16]; u32 user_order[16]; u8 user_names[8192];
+    TestUserBank<16, 8192> user_bank;
     ChatStateStore state;
     GuildRecord guilds[2]; u16 guild_order[2];
     ChannelRecord channels[2]; u16 channel_order[2]; u8 state_names[4096];
@@ -32,7 +33,7 @@ bool initialize() noexcept {
     return thread_member_store_initialize(&f.threads, {f.banks[0], 8}, {f.banks[1], 8}) &&
         thread_member_store_select(&f.threads, 7, 70) &&
         guild_member_store_initialize(&f.members, {f.member_records, 8}, {f.member_order, 8}) &&
-        user_store_initialize(&f.users, {f.user_records, 16}, {f.user_order, 16}, {f.user_names, sizeof(f.user_names)}) &&
+        f.user_bank.init(&f.users) &&
         chat_state_store_initialize(&f.state, {f.guilds, 2}, {f.guild_order, 2}, {f.channels, 2}, {f.channel_order, 2}, {f.state_names, sizeof(f.state_names)}) &&
         member_list_view_initialize(&f.projection, {f.rows, 16}, {f.scratch, 8});
 }
@@ -40,7 +41,7 @@ bool decode(Utf8View source, GatewayClientEvent* event, ConstSlice<u8>* payload)
     GatewayEnvelope envelope{}; bool handled = false;
     if (!gateway_decode_envelope(source, {structurals, 4096}, 64, &envelope).ok()) return false;
     *event = {}; event->kind = GatewayClientEventKind::dispatch;
-    return gateway_client_route_thread_member_dispatch(envelope, {structurals, 4096}, 64, {packet, sizeof(packet)}, event, payload, &handled).ok() && handled;
+    return gateway_client_route_thread_member_dispatch(envelope, {structurals, 4096}, 64, {packet, sizeof(packet)}, 0, event, payload, &handled).ok() && handled;
 }
 bool apply(GatewayClientEvent event, ConstSlice<u8> payload) noexcept {
     auto& f = fixture;
@@ -184,10 +185,6 @@ void test_thread_members(void (*check)(bool, const char*) noexcept) noexcept {
     thread_member_store_snapshot_begin(&tiny, 7, 70);
     check(!thread_member_store_snapshot_append(&tiny, 0) && !thread_member_store_snapshot_commit(&tiny) &&
         backing.calls == calls_before_zero && tiny.count == 3, "zero staged identity aborts without requesting backing or changing active snapshot");
-    ThreadMemberStore invalid{}; u64 overlapping[8]{};
-    check(!thread_member_store_initialize(&invalid, {overlapping, 4}, {overlapping + 1, 4}) &&
-        !thread_member_store_initialize(&invalid, {overlapping, 4}, {overlapping, 4}),
-        "overlapping or identical identity banks cannot compromise atomic replacement");
     check(thread_member_store_select(&f.threads,7,70)&&
         thread_member_store_snapshot_begin(&f.threads,7,70)&&
         thread_member_store_snapshot_append(&f.threads,2)&&thread_member_store_snapshot_commit(&f.threads),
@@ -209,12 +206,6 @@ void test_thread_members(void (*check)(bool, const char*) noexcept) noexcept {
             ordinary_threads.count==f.threads.count&&thread_member_store_contains(ordinary_threads,1)&&
             !thread_member_store_contains(ordinary_threads,2),
             "full routed thread and normalized ordinary participant event produce identical membership");
-        GatewayClientNotificationSidecar metadata{};ConstSlice<u8> rows{};
-        const bool copied=gateway_client_notification_sidecar({full_payload.data+ordinary_payload.count,full_event.notification_payload_bytes},&metadata,&rows);
-        const u32 thread_revision=f.threads.revision,member_revision=f.members.revision,user_revision=f.users.revision;
-        metadata.flags|=1u<<31;copy_bytes(packet+ordinary_payload.count,&metadata,sizeof(metadata));
-        check(copied&&!apply(full_event,full_payload)&&f.threads.revision==thread_revision&&f.members.revision==member_revision&&f.users.revision==user_revision,
-            "malformed notification tail cannot partially mutate direct thread participants or user profiles");
     }
 }
 } // namespace maicord

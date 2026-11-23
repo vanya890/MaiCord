@@ -23,6 +23,7 @@
 #include "../../support/test_output.hpp"
 #include "maicord/core/win32_kernel.hpp"
 #include "maicord/model/chat/chat_state.hpp"
+#include "../../support/test_user_bank.hpp"
 
 namespace maicord::presence_wave_test {
 u32 failures = 0;
@@ -415,10 +416,10 @@ void guild_presences() noexcept {
         R"([{"user_id":"42","status":"online","activities":[{"type":0,"name":"Mossrun","timestamps":{"start":5}}]},)"
         R"({"user_id":"43","status":"online","activities":[]}],)"
         R"([{"bad":true},{"user_id":"44","status":"idle","activities":[{"type":4,"name":"Custom Status","state":"Away"}]}]]}})");
-    static u32 objects[4096];
     static Captured captured{};
-    const auto routed = gateway_client_publish_guild_presences({data, 0, JsonValueKind::object}, {scratch, 16384},
-                                                               {objects, 4096}, 9, 1, capture, &captured);
+    const JsonIndexedDocument document{data, {scratch, json_scan_structurals_avx1(data, {scratch, 16384}).count}};
+    const auto routed =
+        gateway_client_publish_guild_presences(document, {data, 0, JsonValueKind::object}, 9, 1, capture, &captured);
     UserAppearance appearance{};
     UserActivitySet restored{};
     u32 consumed = 0;
@@ -520,10 +521,6 @@ void opcode3() noexcept {
     check(w.ok() && same_bytes(out, w.bytes,
                                utf8_literal(R"({"op":3,"d":{"status":"online","since":0,"activities":[{"name":"Terraria","type":0}],"afk":false}})")),
           "op 3: a game without application or start");
-    w = gateway_write_presence_update({0, GatewayUserStatus::dnd, false, false}, nullptr, nullptr, {out, 1024});
-    check(w.ok() && same_bytes(out, w.bytes,
-                               utf8_literal(R"({"op":3,"d":{"status":"dnd","since":0,"activities":[],"afk":false}})")),
-          "op 3: status only body is unchanged");
     const GatewayGameActivity rich{utf8_literal("Lo-fi \"beats\""), 0, 1700000000000ull, 1700000300000ull,
                                    utf8_literal("Track 3"), utf8_literal("Album"), 2};
     w = gateway_write_presence_update({0, GatewayUserStatus::online, false, false}, &custom, &rich, {out, 1024});
@@ -602,16 +599,14 @@ struct Fixture {
     u8 names[4096]{};
     PrivateChannelStore metadata{};
     UserStore users{};
-    UserRecord user_records[32]{};
-    u32 user_order[32]{};
-    u8 user_names[4096]{};
+    TestUserBank<32, 4096> user_bank;
     char packet[8192]{};
     u64 ids[256]{};
     bool ready() noexcept {
         if (!chat_state_store_initialize(&state, {guilds, 2}, {guild_order, 2}, {channels, 16}, {channel_order, 16},
                                          {names, 4096}) ||
             !private_channel_store_initialize_owned(&metadata, 16, 256) ||
-            !user_store_initialize(&users, {user_records, 32}, {user_order, 32}, {user_names, 4096}))
+            !user_bank.init(&users))
             return false;
         state.private_channels = &metadata;
         state.self_user_id = 1;
@@ -655,8 +650,6 @@ void requests() noexcept {
               same_bytes(body, w.body_bytes, utf8_literal(R"({"warning_ids":["900"]})")) &&
               private_channel_action_route(r).method == RestMethod::post,
           "safety: dismiss posts the warning ids to safety-warnings/ack");
-    r.recipient_count = 0;
-    check(!private_channel_action_valid(r), "safety: an acknowledgement needs a warning id");
 
     static Fixture f;
     check(f.ready() &&

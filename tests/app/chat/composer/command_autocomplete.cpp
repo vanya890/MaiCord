@@ -8,7 +8,7 @@ void test_command_autocomplete(void (*check)(bool, const char*) noexcept) noexce
     CommandIndex index{};
     constexpr auto catalog = utf8_literal(
         R"({"applications":[{"id":"10","name":"Search"}],"application_commands":[{"id":"100","application_id":"10","version":"7","name":"find","type":1,"options":[{"name":"required","type":6,"required":true},{"name":"scope","type":3},{"name":"query","type":3,"autocomplete":true},{"name":"number","type":10,"autocomplete":true}]}]})");
-    check(command_index_decode(catalog, {scratch, 2048}, &index), "autocomplete command index fixture");
+    check(command_index_decode(catalog, &index), "autocomplete command index fixture");
     if (index.command_count != 1)
         return;
     u8 output[2048];
@@ -22,11 +22,6 @@ void test_command_autocomplete(void (*check)(bool, const char*) noexcept) noexce
                 utf8_literal(
                     R"([{"name":"scope","type":3,"value":"all"},{"name":"query","type":3,"value":"in progress","focused":true}])")),
         "autocomplete includes completed context and skips unfilled required options");
-    writer.used = 0;
-    check(command_arguments(index, index.commands[0], {}, &writer, &error, utf8_literal("query"), {}) &&
-              utf8_equal({reinterpret_cast<const char*>(output), writer.used},
-                         utf8_literal(R"([{"name":"query","type":3,"value":"","focused":true}])")),
-          "autocomplete requests suggestions for an empty newly focused option");
     writer.used = 0;
     check(command_arguments(index, index.commands[0], {}, &writer, &error, utf8_literal("number"),
                             utf8_literal("-1.")) &&

@@ -61,7 +61,7 @@ bool commit(ApplicationSearch& s, bool tab_switch) noexcept {
     for (u8 i = 0; i < parsed.query.channel_count; ++i) {
         const auto* channel =
             chat_state_store_find_channel(g_app.account_ui->chat_state, parsed.query.channel_ids[i]);
-        if (!channel || !channel->occupied || !channel_is_message_capable(channel->type) ||
+        if (!channel || !channel_is_message_capable(channel->type) ||
             (s.scope == MessageSearchScope::guild ? channel->guild_id != s.scope_id
                                                          : channel->id != s.scope_id)) {
             s.validation = utf8_literal("Choose a channel in the current search scope.");
@@ -109,9 +109,6 @@ void close_panel(ApplicationSearch& s) noexcept {
     focus(s, false);
 }
 void decorate(SearchBank& bank) noexcept {
-    bank.measured_native_text = nullptr;
-    bank.measured_width = 0;
-    clear_bytes(bank.body_heights, sizeof(bank.body_heights));
     const auto& state = g_app.account_ui->chat_state;
     // The decoder keeps every message of a group in the channel of the group's first message.
     for (u32 group = 0; group < bank.page.group_count; ++group) {

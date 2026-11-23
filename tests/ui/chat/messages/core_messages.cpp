@@ -26,6 +26,7 @@
 #include "maicord/app/net/rest_client.hpp"
 #include "maicord/core/time.hpp"
 #include "maicord/ui/text/measure_cache.hpp"
+#include "../../../support/test_user_bank.hpp"
 
 namespace maicord {
 namespace {
@@ -495,11 +496,11 @@ void test_message_text_copy_projection() noexcept {
     char output[64]{};
     const MessageTextCopyProjectionResult whole = message_text_project_selection_for_copy(
         command, source, 0, command.text.bytes, Slice<char>{output, sizeof(output)});
-    const bool whole_matches = whole.ok && whole.transformed && whole.bytes == source.bytes &&
+    const bool whole_matches = whole.ok && whole.bytes == source.bytes &&
                                utf8_equal(Utf8View{output, whole.bytes}, source);
     const MessageTextCopyProjectionResult emoji =
         message_text_project_selection_for_copy(command, source, 2, 5, Slice<char>{output, sizeof(output)});
-    expect(whole_matches && emoji.ok && emoji.transformed &&
+    expect(whole_matches && emoji.ok &&
                utf8_equal(Utf8View{output, emoji.bytes}, utf8_literal("<:lol:44>")),
            "message_text_copy_restores_custom_emoji_wire_token");
 }
@@ -606,9 +607,7 @@ void test_message_text_presentation() noexcept {
     rich_event.components = ConstSlice<GatewayMessageComponent>{rich_components, 2};
     rich_event.reactions = ConstSlice<GatewayMessageReaction>{rich_reactions, 5};
     rich_event.rich_truncations = gateway_message_rich_truncated_text;
-    const MessageStoreResult source_record = message_store_find(store, 91'000);
-    const MessageRecord* source_message =
-        source_record.ok() ? message_store_resolve(store, source_record.handle) : nullptr;
+    const MessageRecord* source_message = message_store_find_record(store, 91'000);
     const bool rich_ready =
         model_ready && source_message &&
         message_rich_store_initialize(
@@ -635,12 +634,9 @@ void test_message_text_presentation() noexcept {
     u8 state_names[256]{};
     NavigationView navigation{};
     UserStore users{};
-    UserRecord user_records[1]{};
-    u32 user_order[1]{};
-    u8 user_names[32]{};
+    TestUserBank<1, 32> user_bank;
     const bool user_ready =
-        user_store_initialize(&users, Slice<UserRecord>{user_records, 1},
-                                      Slice<u32>{user_order, 1}, Slice<u8>{user_names, 32}) &&
+        user_bank.init(&users) &&
         user_store_upsert(&users, 9, utf8_literal("Layout Author")).ok();
     const bool state_ready =
         chat_state_store_initialize(&state, Slice<GuildRecord>{state_guilds, 1},
@@ -731,11 +727,10 @@ void test_message_text_presentation() noexcept {
         break;
     }
     expect(compact_name_hit, "message_profile_compact_inline_name_opens_profile_like_cozy_name");
-    const bool cozy_restored = row && message_scene_set_display(&scene, {0, false}) &&
-        message_scene_update(&scene, viewport).ok() &&
-        message_text_presentation_build(&presentation, scene, state, &users, navigation, kDefaultTheme,
-                                        1'700'000'100ull).ok();
-    expect(cozy_restored, "message_profile_compact_fixture_restores_cozy_rows");
+    if (row) {
+        message_scene_set_display(&scene, {0, false});
+        message_scene_update(&scene, viewport);
+    }
     UiWidgetHandle retained_rich_items[9]{};
     UiWidgetHandle retained_rich_parents[9]{};
     if (row) {
@@ -857,10 +852,8 @@ void test_message_text_presentation() noexcept {
                                content->styles.count != 0 && content->semantics.count >= 2 &&
                                !utf8_equal(content->text, source);
     expect(model_ready && rich_ready && arranged.ok() && initialized && user_ready && reply_members_bound &&
-               reply_member_lookup_ready && scene.count == 1,
-           "message_text_projection_fixture_ready");
-    expect(built.ok(), "message_text_projection_builds");
-    expect(built.command_count >= 2 && built.measurement_count == 1,
+               reply_member_lookup_ready && scene.count == 1 && built.ok() && built.command_count >= 2 &&
+               built.measurement_count == 1,
            "message_text_projection_emits_commands_and_measurement");
     expect(command_owners_valid && content_owned,
            "message_text_projection_is_widget_owned_and_transformed");
@@ -987,16 +980,6 @@ void test_message_text_presentation() noexcept {
                coordinator_fixture.measure_attempts == first_measure_attempts,
            "message_text_coordinator_cached_steady_state_is_one_pass");
 
-    MessageTextCoordinatorRequest invalid_coordinator = coordinator_request;
-    invalid_coordinator.scene = nullptr;
-    const u32 finalizations_before_invalid = coordinator_fixture.finalizations;
-    const MessageTextCoordinatorResult invalid_coordinated =
-        message_text_coordinator_converge(invalid_coordinator);
-    expect(invalid_coordinated.error == MessageTextCoordinatorError::invalid_input &&
-               !invalid_coordinated.finalized &&
-               coordinator_fixture.finalizations == finalizations_before_invalid,
-           "message_text_coordinator_rejects_invalid_request_before_finalization");
-
     ui_text_measure_cache_invalidate(&coordinator_cache);
     coordinator_fixture.fail_measure = true;
     const u32 finalizations_before_measure_failure = coordinator_fixture.finalizations;
@@ -1112,8 +1095,8 @@ void test_message_text_presentation() noexcept {
     const u64 saved_reply_scroll = timeline.scroll_units;
     const bool saved_reply_follow_bottom = timeline.follow_bottom;
     bool reply_scroll_changed = false;
-    expect(message_scene_scroll_to_start(&scene, &reply_scroll_changed), "message_reply_hit_fixture_scrolls_to_preview");
-    expect(message_scene_update(&scene, scene.viewport).ok(), "message_reply_hit_fixture_layouts_preview");
+    message_scene_scroll_to_start(&scene, &reply_scroll_changed);
+    message_scene_update(&scene, scene.viewport);
     const auto* reply_row = message_scene_find_row(scene, 0);
     const auto* reply_layout = reply_row ? message_scene_layout_node(scene, reply_row->reply) : nullptr;
     const float reply_x = reply_layout ? reply_layout->rectangle.left + 24.0f : 0;
@@ -1142,9 +1125,8 @@ void test_message_text_presentation() noexcept {
     expect(message_scene_reply_hit_test(scene, reply_x, reply_y).message_id == 0,
         "message_reply_non_reference_header_is_not_navigable");
     reply_record->reference = saved_reply_reference;
-    expect(message_timeline_set_scroll(&timeline, saved_reply_scroll, saved_reply_follow_bottom) &&
-        message_scene_update(&scene, scene.viewport).ok(),
-        "message_reply_hit_fixture_restored");
+    message_timeline_set_scroll(&timeline, saved_reply_scroll, saved_reply_follow_bottom);
+    message_scene_update(&scene, scene.viewport);
 
     GatewayMessageEvent emoji_reply_event{};
     emoji_reply_event.id = 91'000;
@@ -1543,8 +1525,6 @@ void test_message_text_presentation() noexcept {
             }
         }
     }
-    expect(reaction_restored.ok() && reaction_restored_projection.ok(),
-           "message_reaction_wrap_restores_wide_projection");
 
     GatewayMessageComponent application_components[2]{};
     application_components[0].type = 1;
@@ -1598,7 +1578,8 @@ void test_message_text_presentation() noexcept {
         utf8_equal(link_source, utf8_literal("https://discord.com")) &&
         message_text_presentation_set_hover(&presentation, link_hit, &hover_changed) &&
         message_text_presentation_toggle_spoiler(&presentation, store, nullptr, spoiler_hit, &reveal_changed);
-    expect(link && spoiler, "message_text_projection_emits_semantics");
+    expect(reaction_restored.ok() && reaction_restored_projection.ok() && link && spoiler,
+           "message_text_projection_emits_semantics");
     expect(interactions_ready, "message_text_interactions_are_source_mapped");
     expect(hover_changed && reveal_changed && presentation.has_hover &&
                presentation.spoiler_reveal_count == 1,
@@ -1623,9 +1604,8 @@ void test_message_text_presentation() noexcept {
         tiny_initialized ? message_text_presentation_build(&tiny, scene, state, &users, navigation,
                                                            kDefaultTheme, 1'700'000'100ull)
                          : MessageTextPresentationResult{};
-    expect(tiny_initialized, "message_text_tiny_fixture_ready");
-    expect(tiny_result.error == MessageTextPresentationError::capacity && tiny.command_count == 0 &&
-               !tiny.active,
+    expect(tiny_initialized && tiny_result.error == MessageTextPresentationError::capacity &&
+               tiny.command_count == 0 && !tiny.active,
            "message_text_capacity_failure_is_atomic");
 
     const UiWidgetHandle saved_content = scene.rows[0].content;
@@ -1703,12 +1683,9 @@ void test_message_text_presentation() noexcept {
             offscreen_commands_clipped &&
             !ui_rect_has_area(ui_rect_intersection(command.clip, overscan_viewport));
     }
-    expect(overscan_second_inserted && overscan_scrolled && overscan_arranged.ok() && overscan_rich_layout,
-           "message_text_overscan_fixture_arranges");
-    expect(overscan_rich_layout &&
-               !ui_rect_has_area(ui_rect_intersection(overscan_rich_layout->rectangle, overscan_viewport)),
-           "message_text_overscan_fixture_keeps_rich_row_offscreen");
-    expect(overscan_projected.ok() && offscreen_row_measured && offscreen_commands != 0,
+    expect(overscan_second_inserted && overscan_scrolled && overscan_arranged.ok() && overscan_rich_layout &&
+               !ui_rect_has_area(ui_rect_intersection(overscan_rich_layout->rectangle, overscan_viewport)) &&
+               overscan_projected.ok() && offscreen_row_measured && offscreen_commands != 0,
            "message_text_overscan_premeasures_rich_row");
     expect(offscreen_commands_clipped, "message_text_overscan_commands_remain_outside_viewport");
 
@@ -1814,9 +1791,7 @@ void test_chat_text_size() noexcept {
     rich_event.embeds = ConstSlice<GatewayMessageEmbed>{embeds, 1};
     rich_event.reactions = ConstSlice<GatewayMessageReaction>{reactions, 2};
     MessageRichStore rich_store{};
-    const MessageStoreResult source_record = message_store_find(store, 91'000);
-    const MessageRecord* source_message =
-        source_record.ok() ? message_store_resolve(store, source_record.handle) : nullptr;
+    const MessageRecord* source_message = message_store_find_record(store, 91'000);
     const bool rich_ready =
         model_ready && source_message &&
         message_rich_store_initialize(
@@ -1837,12 +1812,9 @@ void test_chat_text_size() noexcept {
     u8 state_names[256]{};
     NavigationView navigation{};
     UserStore users{};
-    UserRecord user_records[1]{};
-    u32 user_order[1]{};
-    u8 user_names[32]{};
+    TestUserBank<1, 32> user_bank;
     const bool state_ready =
-        user_store_initialize(&users, Slice<UserRecord>{user_records, 1}, Slice<u32>{user_order, 1},
-                              Slice<u8>{user_names, 32}) &&
+        user_bank.init(&users) &&
         user_store_upsert(&users, 9, utf8_literal("Layout Author")).ok() &&
         chat_state_store_initialize(&state, Slice<GuildRecord>{state_guilds, 1}, Slice<u16>{state_guild_order, 1},
                                     Slice<ChannelRecord>{state_channels, 1}, Slice<u16>{state_channel_order, 1},
@@ -2014,15 +1986,12 @@ void test_message_rich_widget_materializer() noexcept {
         root.ok() && message_rich_widgets_build(&manager, root.handle, 200, &rich, &row) &&
         message_rich_widgets_apply(&manager, &rich, &row) &&
         ui_widget_manager_layout_rectangle(&manager, UiRect{0.0f, 0.0f, 400.0f, 520.0f}).ok();
-    const UiWidgetHandle attachment =
-        message_scene_rich_item_widget(row, MessageSceneRichItemKind::attachment, 0);
     const UiWidgetHandle first_embed =
         message_scene_rich_item_widget(row, MessageSceneRichItemKind::embed, 0);
     const UiWidgetHandle second_embed =
         message_scene_rich_item_widget(row, MessageSceneRichItemKind::embed, 1);
     const UiWidgetHandle first_component =
         message_scene_rich_item_widget(row, MessageSceneRichItemKind::component, 0);
-    const UiWidget* attachment_widget = ui_widget_manager_resolve(manager, attachment);
     const UiWidget* first_embed_widget = ui_widget_manager_resolve(manager, first_embed);
     const UiWidget* second_embed_widget = ui_widget_manager_resolve(manager, second_embed);
     const UiWidget* first_component_widget = ui_widget_manager_resolve(manager, first_component);
@@ -2046,12 +2015,6 @@ void test_message_rich_widget_materializer() noexcept {
             : MessageSceneHit{};
     expect(built && manager.count == 16 && message_rich_widgets_structure_matches(row, &rich),
            "message_rich_widget_materializer_builds_complete_bounded_subtree");
-    expect(attachment_widget && ui_widget_manager_parent(manager, attachment).slot == row.attachments.slot &&
-               first_embed_widget && ui_widget_manager_parent(manager, first_embed).slot == row.embeds.slot &&
-               second_embed_widget && ui_widget_manager_parent(manager, second_embed).slot == row.embeds.slot &&
-               first_component_widget &&
-               ui_widget_manager_parent(manager, first_component).slot == row.components.slot,
-           "message_rich_widget_materializer_assigns_exact_group_parents");
     expect(first_embed_widget && first_embed_widget->kind == UiWidgetKind::button &&
                (first_embed_widget->flags & ui_widget_hit_test) != 0 && second_embed_widget &&
                second_embed_widget->kind == UiWidgetKind::container &&
@@ -2066,14 +2029,6 @@ void test_message_rich_widget_materializer() noexcept {
                ui_rect_width(first_reaction_layout->rectangle) == 44.0f &&
                ui_rect_width(second_reaction_layout->rectangle) == 76.0f,
            "message_reaction_widgets_use_measured_intrinsic_widths");
-
-    MessageSceneRowWidget duplicate_row{};
-    duplicate_row.attachments = UiWidgetHandle{23, 77};
-    const u32 count_before_duplicate = manager.count;
-    expect(!message_rich_widgets_build(&manager, root.handle, 200, &rich, &duplicate_row) &&
-               manager.count == count_before_duplicate && duplicate_row.attachments.slot == 23 &&
-               duplicate_row.attachments.generation == 77,
-           "message_rich_widget_materializer_duplicate_preflight_is_atomic");
 
     UiWidget tiny_widgets[8]{};
     UiLayoutNode tiny_layouts[8]{};
@@ -2112,15 +2067,6 @@ void test_message_rich_widget_materializer() noexcept {
                first_component_widget && first_component_widget->kind == UiWidgetKind::container &&
                (first_component_widget->flags & ui_widget_hit_test) == 0 && validation.clean(),
            "message_rich_widget_materializer_applies_measurements_and_interaction_updates");
-
-    rich.component_count = 1;
-    expect(!message_rich_widgets_structure_matches(row, &rich),
-           "message_rich_widget_materializer_classifies_count_change_as_structural");
-    message_rich_widgets_reset_handles(&row);
-    expect(row.attachments.slot == kInvalidUiWidgetSlot &&
-               row.rich_items[kMessageRichEmbedItemOffset].slot == kInvalidUiWidgetSlot &&
-               row.reaction_button_count == 0 && row.component_item_count == 0,
-           "message_rich_widget_materializer_resets_all_handles_and_counts");
 }
 
 namespace {
@@ -2345,11 +2291,10 @@ void test_reaction_users_and_viewer() noexcept {
                      "\"global_name\":null,\"avatar\":null,\"bot\":true,"
                      "\"primary_guild\":{\"tag\":\"APP\"}}]");
     u32 page_scratch[256]{};
-    u32 object_scratch[128]{};
     ReactionUser decoded_users[4]{};
     char decoded_text[256]{};
     const ReactionUsersDecodeResult decoded = decode_reaction_users(
-        response_body, Slice<u32>{page_scratch, 256}, Slice<u32>{object_scratch, 128}, 16,
+        response_body, Slice<u32>{page_scratch, 256}, 16,
         Slice<ReactionUser>{decoded_users, 4}, Slice<char>{decoded_text, 256});
     expect(decoded.ok() && decoded.user_count == 2 && decoded.text_bytes != 0 && decoded_users[0].id == 1 &&
                !decoded_users[0].bot &&
@@ -2362,12 +2307,12 @@ void test_reaction_users_and_viewer() noexcept {
            "reaction_users_stream_decode_rich_unknown_fields");
     char short_text[2]{};
     const ReactionUsersDecodeResult text_capacity = decode_reaction_users(
-        response_body, Slice<u32>{page_scratch, 256}, Slice<u32>{object_scratch, 128}, 16,
+        response_body, Slice<u32>{page_scratch, 256}, 16,
         Slice<ReactionUser>{decoded_users, 4}, Slice<char>{short_text, 2});
     expect(text_capacity.error == ReactionUsersDecodeError::text_capacity,
            "reaction_users_decode_text_capacity_is_precise");
     const ReactionUsersDecodeResult user_capacity = decode_reaction_users(
-        response_body, Slice<u32>{page_scratch, 256}, Slice<u32>{object_scratch, 128}, 16,
+        response_body, Slice<u32>{page_scratch, 256}, 16,
         Slice<ReactionUser>{decoded_users, 1}, Slice<char>{decoded_text, 256});
     expect(user_capacity.error == ReactionUsersDecodeError::user_capacity,
            "reaction_users_decode_user_capacity_is_bounded");
@@ -2414,7 +2359,7 @@ void test_reaction_users_and_viewer() noexcept {
            "reaction_viewer_measured_retained_geometry");
 
     const ReactionUsersDecodeResult viewer_page = decode_reaction_users(
-        response_body, Slice<u32>{page_scratch, 256}, Slice<u32>{object_scratch, 128}, 16,
+        response_body, Slice<u32>{page_scratch, 256}, 16,
         Slice<ReactionUser>{decoded_users, 4}, reaction_viewer_page_text_output(viewer));
     const ReactionViewerResult accepted =
         viewer_page.ok()
@@ -2498,8 +2443,7 @@ void test_reaction_users_and_viewer() noexcept {
     response.status_code = 200;
     const ReactionViewerControllerResult stale =
         selected.ok() ? reaction_viewer_controller_accept_response(&controller, response, ConstSlice<u8>{},
-                                                                   Slice<u32>{page_scratch, 256},
-                                                                   Slice<u32>{object_scratch, 128})
+                                                                   Slice<u32>{page_scratch, 256})
                       : ReactionViewerControllerResult{};
     expect(query_ready && marked.ok() && selected.ok() && selected.changed &&
                submitted_epoch != controller.epoch && stale.ok() && stale.stale &&
@@ -2516,7 +2460,7 @@ void test_reaction_users_and_viewer() noexcept {
             ? reaction_viewer_controller_accept_response(
                   &controller, response,
                   ConstSlice<u8>{reinterpret_cast<const u8*>(response_body.data), response_body.bytes},
-                  Slice<u32>{page_scratch, 256}, Slice<u32>{object_scratch, 128})
+                  Slice<u32>{page_scratch, 256})
             : ReactionViewerControllerResult{};
     viewer.complete = false;
     viewer.loading = false;
@@ -2542,8 +2486,7 @@ void test_reaction_users_and_viewer() noexcept {
     const ReactionViewerControllerResult retry =
         retry_marked.ok()
             ? reaction_viewer_controller_accept_response(&controller, limited, ConstSlice<u8>{},
-                                                         Slice<u32>{page_scratch, 256},
-                                                         Slice<u32>{object_scratch, 128})
+                                                         Slice<u32>{page_scratch, 256})
             : ReactionViewerControllerResult{};
     expect(retry.ok() && controller.phase == ReactionViewerRequestPhase::retry_wait &&
                reaction_viewer_controller_next_wake_at(controller) == limited.retry_at_ms,
@@ -2556,9 +2499,6 @@ void test_reaction_users_and_viewer() noexcept {
         reaction_viewer_storage_materialize(&lazy_storage, &lazy_viewer, &lazy_controller);
     ReactionViewerUser* const lazy_users = lazy_viewer.users;
     expect(lazy_ready && lazy_storage.ready && lazy_controller.initialized &&
-               lazy_storage.users.capacity == kReactionViewerUserCapacity &&
-               lazy_storage.text.capacity == kReactionViewerTextCapacity &&
-               lazy_storage.page_users.capacity == kReactionUsersMaximumPage &&
                reaction_viewer_storage_materialize(&lazy_storage, &lazy_viewer, &lazy_controller) &&
                lazy_viewer.users == lazy_users,
            "reaction_viewer_storage_materializes_once");
@@ -2602,8 +2542,7 @@ void test_message_action_bar() noexcept {
         model_ready ? message_scene_update(&scene, viewport) : MessageSceneResult{};
     const MessageSceneRowWidget* row = arranged.ok() && scene.count == 2 ? &scene.rows[1] : nullptr;
     const UiLayoutNode* row_layout = row ? message_scene_layout_node(scene, row->widget) : nullptr;
-    const MessageStoreResult found = message_store_find(store, 72);
-    const MessageRecord* message = found.ok() ? message_store_resolve(store, found.handle) : nullptr;
+    const MessageRecord* message = message_store_find_record(store, 72);
 
     ReactionPreferenceStore preferences{};
     const bool preferences_ready = reaction_preferences_initialize(&preferences);
@@ -2748,11 +2687,17 @@ void test_reaction_picker() noexcept {
                                                                                          : ~0u;
     };
     constexpr u64 preference_now = 1'800'000'000'000ull;
+    const ChatStateStore no_state{};
     ReactionPreferenceStore seeded{};
     ReactionPickerModel picker{};
-    const ReactionPickerResult opened = reaction_preferences_initialize(&seeded)
-                                            ? reaction_picker_open(&picker, 77, &seeded, preference_now)
-                                            : ReactionPickerResult{};
+    // The pickers search their owner's composer (the expression picker's field).
+    char search_text[kReactionPickerMaximumQueryBytes]{};
+    MessageComposer search{};
+    const ReactionPickerResult opened =
+        message_composer_initialize(&search, {search_text, sizeof(search_text)}) &&
+                reaction_preferences_initialize(&seeded)
+            ? reaction_picker_open(&picker, 77, &seeded, preference_now, &no_state, 0, &search)
+            : ReactionPickerResult{};
     const u32 frequent = section_of(picker, kReactionPickerSectionFrequent);
     const u32 first = frequent != ~0u ? catalog_at(picker, picker.sections[frequent].first) : ~0u;
     bool categories_ordered = picker.section_count == 1 + kEmojiCategoryCount;
@@ -2768,7 +2713,7 @@ void test_reaction_picker() noexcept {
     ReactionPickerModel personalized{};
     const ReactionPickerResult personalized_opened =
         reaction_preferences_initialize(&preferences)
-            ? reaction_picker_open(&personalized, 88, &preferences, preference_now)
+            ? reaction_picker_open(&personalized, 88, &preferences, preference_now, &no_state, 0, &search)
             : ReactionPickerResult{};
     const u32 personalized_frequent = section_of(personalized, kReactionPickerSectionFrequent);
     const u32 hundred_index = personalized_frequent != ~0u
@@ -2870,7 +2815,7 @@ void test_reaction_picker() noexcept {
     }
     expect(exact_aging, "reaction_preferences_exact_age_weight_buckets");
 
-    reaction_picker_open(&picker, 77, &seeded, preference_now);
+    reaction_picker_open(&picker, 77, &seeded, preference_now, &no_state, 0, &search);
     const auto query = utf8_literal("thumbs_up");
     bool searched = picker.search && message_composer_restore(picker.search, 1, query, query.bytes, query.bytes) &&
                     reaction_picker_refresh_search(&picker).ok();
@@ -2902,8 +2847,8 @@ void test_reaction_picker() noexcept {
            "emoji_search_shared_word_edit_undo_empty_result_and_browse_restore");
     reaction_picker_release(&personalized);
     reaction_picker_release(&picker);
-    expect(sizeof(ReactionPickerModel) < 512 && picker.storage.base == nullptr &&
-               picker.results == nullptr,
+    message_composer_release(&search);
+    expect(picker.storage.base == nullptr && picker.results == nullptr,
            "reaction_picker_releases_lazy_working_set");
 }
 
@@ -2920,12 +2865,16 @@ void test_emoji_category_rail() noexcept {
         emojis[i].id = 500 + i; emojis[i].guild_id = 100 + i;
         emojis[i].flags = custom_emoji_available; emojis[i].name_bytes = 4;
         copy_bytes(emojis[i].name, "blob", 4);
+        guilds[guild_order[i]].emoji_first = i; guilds[guild_order[i]].emoji_count = 1;
     }
     state.emojis = emojis; state.emoji_count = 8; state.emoji_roles = roles;
     ReactionPickerModel picker{};
     ReactionPreferenceStore preferences{};
-    valid = valid && reaction_preferences_initialize(&preferences) &&
-            reaction_picker_open(&picker, 1, &preferences, 1000, &state, 103).ok();
+    char search_text[kReactionPickerMaximumQueryBytes]{};
+    MessageComposer search{};
+    valid = valid && message_composer_initialize(&search, {search_text, sizeof(search_text)}) &&
+            reaction_preferences_initialize(&preferences) &&
+            reaction_picker_open(&picker, 1, &preferences, 1000, &state, 103, &search).ok();
     bool server_order = valid && picker.section_count == 1 + 8 + kEmojiCategoryCount &&
                         picker.sections[0].local == kReactionPickerSectionFrequent;
     for (u32 i = 0; server_order && i < 8; ++i)

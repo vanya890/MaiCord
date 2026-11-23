@@ -26,10 +26,13 @@
 #include "maicord/model/guild/member_store.hpp"
 #include "maicord/ui/chat/private_channel_rows.hpp"
 #include "maicord/ui/widgets/presence.hpp"
+#include "../../support/test_user_bank.hpp"
 
 namespace maicord::profile_runtime_test {
 using namespace app_detail;
 u32 failures, mutations, reads;
+// How often the card asked for a note, and how many profile reads it had sent by the last ask.
+u32 notes_asked, reads_at_note;
 u8 read_operation;
 u64 read_user, read_guild, request_id;
 RestClient rest;
@@ -48,11 +51,9 @@ bool opened_trusted;
 UiRect field_picker_anchor;
 u64 field_picker_owner;
 u32 field_picker_closes;
-// Games the profile asked the game cache for (bit: id - 500), the game whose
-// profile opened, and the Settings page opened.
+// Games the profile asked the game cache for (bit: id - 500) and the game whose profile opened.
 u32 wanted_games;
 u64 opened_game;
-UiPageKey opened_page;
 GuildRecord guild;
 u16 guild_order;
 RoleRecord roles[21];
@@ -368,6 +369,22 @@ void page_under_profile() noexcept {
     application_content_page_close();
     g_app.renderer.dpi = 0;
 }
+// Issue 30: a card that opens on its profile GET sends that GET before it asks for the user's note, so its bio and
+// mutual servers arrive one round trip sooner. The note still loads after it, and a cached card asks for it at once.
+void profile_before_note(const UiRect& anchor) noexcept {
+    auto& p = *g_app.profile;
+    const u32 asked = notes_asked, before = reads;
+    const bool held = application_profile_open(48, anchor) && p.scene.phase == ProfilePhase::loading &&
+                      notes_asked == asked && p.scene.note_loading;
+    const bool sent = application_profile_submit(800) && reads == before + 1 && read_operation == 0 && read_user == 48;
+    check(held && sent && notes_asked == asked + 1 && reads_at_note == before + 1,
+          "profile runtime: an opening card sends its profile GET before it asks for the note");
+    response(200, utf8_literal(R"({"user":{"id":"48","username":"bot"}})"));
+    check(p.scene.phase == ProfilePhase::ready && application_profile_close() && application_profile_open(48, anchor) &&
+              p.scene.phase == ProfilePhase::ready && notes_asked == asked + 2,
+          "profile runtime: a cached card asks for the note at once");
+    application_profile_close();
+}
 void run() noexcept {
     const bool initialized = setup();
     check(initialized, "profile runtime: real profile scene opens with an eighteen-role member snapshot");
@@ -568,10 +585,8 @@ void run() noexcept {
           "profile runtime: the full profile closes, and its message field's emoji popout with it");
     // A profile GET that fails (404 Unknown User): the card stays open on what the client cached, the name, and the
     // notice, and its full profile lays out the same way.
-    static UserRecord user_records[4];
-    static u32 user_order[4];
-    static u8 user_names[256];
-    const bool cached = user_store_initialize(&users, {user_records, 4}, {user_order, 4}, {user_names, 256}) &&
+    static TestUserBank<4, 256> user_bank;
+    const bool cached = user_bank.init(&users) &&
                         user_store_upsert(&users, 44, utf8_literal("Cached Name")).ok();
     const bool requested = cached && application_profile_open(44, anchor) && application_profile_submit(400) &&
                            read_operation == 0 && read_user == 44 && read_guild == 7;
@@ -623,6 +638,7 @@ void run() noexcept {
           "profile runtime: a Board game opens its game profile in place of the full profile");
     own_status(anchor);
     page_under_profile();
+    profile_before_note(anchor);
     application_profile_release();
     VirtualFree(g_app.account_ui, 0, MEM_RELEASE);
     g_app.account_ui = nullptr;
@@ -754,6 +770,8 @@ bool application_user_menu_open(u64, UiRect, u64, UserMenuSource, ConstSlice<Pop
     return false;
 }
 Utf8View application_user_note(u64, bool* loading) noexcept {
+    ++profile_runtime_test::notes_asked;
+    profile_runtime_test::reads_at_note = profile_runtime_test::reads;
     if (loading)
         *loading = false;
     return {};
@@ -810,8 +828,7 @@ bool application_game_profile_open(u64 id) noexcept {
     profile_runtime_test::opened_game = id;
     return true;
 }
-bool application_settings_open_page(UiPageKey page) noexcept {
-    profile_runtime_test::opened_page = page;
+bool application_settings_open_page(UiPageKey) noexcept {
     return true;
 }
 bool queue_private_conversation(PrivateConversationOperation, u64) noexcept {

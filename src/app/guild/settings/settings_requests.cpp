@@ -435,13 +435,11 @@ bool application_guild_settings_response(const RestClientResponse& response, Utf
     case Op::safety_update:
         p.safety_base.verification_level = p.safety_draft.verification_level;
         p.safety_base.explicit_content_filter = p.safety_draft.explicit_content_filter;
-        p.safety_echo = true;
         p.safety_echo_until = deadline_after(now, kEchoMs);
         continue_save();
         break;
     case Op::mfa:
         p.safety_base.mfa_level = p.safety_draft.mfa_level;
-        p.safety_echo = true;
         p.safety_echo_until = deadline_after(now, kEchoMs);
         break;
     case Op::emoji_create:
@@ -488,7 +486,6 @@ bool application_guild_settings_response(const RestClientResponse& response, Utf
     }
     case Op::role_update:
         copy_value(&p.role_base, p.role_draft);
-        p.role_echo = true;
         p.role_echo_until = deadline_after(now, kEchoMs);
         continue_save();
         break;
@@ -589,11 +586,8 @@ void application_guild_settings_gateway(const GatewayClientEvent& event, const U
         return;
     if (event.dispatch_kind == GatewayClientDispatchKind::guild_bulk_ban_update) {
         GuildBulkBanUpdate update{};
-        if (guild_bulk_ban_update_decode(body, {owner->scratch, kScratchUnits}, &update)) {
+        if (guild_bulk_ban_update_decode(body, {owner->scratch, kScratchUnits}, &update))
             members_bulk_ban_update(update);
-            if (owner->scene.active)
-                repaint();
-        }
         return;
     }
     if (event.dispatch_kind == GatewayClientDispatchKind::guild_stickers_update) {
@@ -629,13 +623,7 @@ void application_guild_settings_gateway(const GatewayClientEvent& event, const U
 }
 
 void application_guild_settings_bulk_ban_failed(u64 guild_id) noexcept {
-    if (!owner || owner->guild_id != guild_id)
-        return;
-    owner->selected_count = 0;
-    owner->bulk_failed = true;
-    owner->bulk_notice = utf8_literal("Mass ban failed");
-    if (owner->scene.active)
-        repaint();
+    members_bulk_ban_update({guild_id, 0, 1});
 }
 
 u64 application_guild_settings_caret_wake() noexcept {

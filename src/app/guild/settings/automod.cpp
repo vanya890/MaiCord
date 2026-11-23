@@ -1,6 +1,5 @@
 #include "page_common.hpp"
 #include "maicord/core/virtual_memory.hpp"
-#include "maicord/core/name_list.hpp"
 
 // AutoMod: the server's rules by trigger, in the official page's sections
 // (Members, Content), each set up, edited, switched on or off and deleted in
@@ -591,8 +590,9 @@ void send(Op_ op, u64 target) noexcept {
     queue(Op::automod, target);
 }
 
+// The page's forms open only once its state is made.
 bool form_saved(TextFormOwnerKey key, Utf8View text) noexcept {
-    if (!form_valid(key) || !am() || busy())
+    if (!form_valid(key) || busy())
         return false;
     auto& s = *am();
     if (key.collection == form_custom_message) {
@@ -785,21 +785,20 @@ void activate(const SettingsLayerActivation& activation) noexcept {
     repaint();
 }
 
-void choose(Menu menu, u32 action) noexcept {
-    if (menu != Menu::automation || !am() || action < kMenuChoiceBase)
+// The page's popups open only once its state is made.
+void choose(Menu menu, u32 index) noexcept {
+    if (menu != Menu::automation)
         return;
     auto& s = *am();
     auto& d = s.draft;
-    const u32 index = action - kMenuChoiceBase;
     const Pending kind = s.menu;
     s.menu = Pending::none;
-    if (!s.editing || index >= kPopupCapacity)
+    if (!s.editing)
         return;
     const u64 id = owner->menu_channel[index];
     switch (kind) {
     case Pending::duration:
-        if (index < 6)
-            d.timeout_seconds = kDurations[index];
+        d.timeout_seconds = kDurations[index];
         break;
     case Pending::alert_channel:
         d.alert_channel = id;
@@ -879,9 +878,8 @@ void notice() noexcept {
 const PageOps kAutoModPage{load,    project,     activate, choose,  dirty,   can_save, next_save,
                            nullptr, ensure_data, notice,   invalid, nullptr};
 
+// Op::automod comes only from send, so the state exists in these three.
 bool automod_request(GuildAutomationRequest* request) noexcept {
-    if (!am())
-        return false;
     auto& s = *am();
     reset_value(request);
     request->operation = s.op;
@@ -906,12 +904,10 @@ bool automod_request(GuildAutomationRequest* request) noexcept {
 }
 
 bool automod_reading() noexcept {
-    return am() && am()->sent == Op_::automod_list;
+    return am()->sent == Op_::automod_list;
 }
 
 void automod_response(const RestClientResponse& response, const Utf8View& body) noexcept {
-    if (!am())
-        return;
     auto& s = *am();
     const bool ok = response.succeeded();
     if (s.sent == Op_::automod_list) {
@@ -943,8 +939,9 @@ void automod_response(const RestClientResponse& response, const Utf8View& body) 
     ensure_page_data();
 }
 
+// The one caller (application_guild_settings_release) has an owner.
 void automod_release() noexcept {
-    if (!owner || !am())
+    if (!am())
         return;
     pages_release(am());
     owner->automod = nullptr;
@@ -961,7 +958,7 @@ void automod_gateway(const GatewayClientEvent&, const Utf8View& body) noexcept {
         ensure_page_data();
 }
 
-void automod_safety_entry(Bank&) noexcept {
+void automod_safety_entry() noexcept {
     if (!community() || !page_allowed(Page::automod))
         return;
     push_category(control_safety_entry - 1, utf8_literal("AutoMod"),

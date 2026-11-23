@@ -58,9 +58,8 @@ UiLayoutStyle status_style() noexcept {
 }
 
 MemberListSceneResult failure(MemberListScene* scene, MemberListSceneError error) noexcept {
-    saturating_increment_if(scene, scene->rejected);
-    return MemberListSceneResult{error, scene ? scene->first : 0, scene ? scene->count : 0,
-                                 scene ? scene->scroll_dips : 0.0f, false};
+    saturating_increment(scene->rejected);
+    return MemberListSceneResult{error, scene->first, scene->count, scene->scroll_dips, false};
 }
 
 float clamp_scroll(const MemberListView& source, const UiRect& viewport,
@@ -115,10 +114,6 @@ bool source_current(const MemberListView* source,
 
 bool member_list_scene_initialize(MemberListScene* scene, Slice<MemberListRowWidget> rows,
                                   Slice<UiWidget> widgets, Slice<UiLayoutNode> layout_nodes) noexcept {
-    if (!scene || !rows.data || rows.count == 0 || !widgets.data || widgets.count == 0 ||
-        !layout_nodes.data || layout_nodes.count < widgets.count) {
-        return false;
-    }
     reset_value<MemberListScene>(scene);
     scene->focused_source_index = kUiListNoSelection;
     scene->rows = rows;
@@ -131,7 +126,7 @@ MemberListSceneResult member_list_scene_update(MemberListScene* scene,
                                                const UserStore* users,
                                                const ChatStateStore* state, const UiRect& viewport,
                                                float requested_scroll_dips) noexcept {
-    if (!scene || !scene->rows.data || !ui_rect_valid_or_empty(viewport) ||
+    if (!ui_rect_valid_or_empty(viewport) ||
         requested_scroll_dips != requested_scroll_dips || requested_scroll_dips < -1'000'000'000.0f ||
         requested_scroll_dips > 1'000'000'000.0f ||
         (source && (!source->rows.data || (!source->authoritative && source->count > source->rows.count) || (source->authoritative && source->resident_count > source->rows.count))) ||
@@ -178,10 +173,12 @@ MemberListSceneResult member_list_scene_update(MemberListScene* scene,
     if (range.count > scene->rows.count || !ui_widget_manager_reserve(&scene->widgets, required_widgets)) {
         return failure(scene, MemberListSceneError::capacity);
     }
+    const GuildMemberStatus self_status =
+        scene->self_presence ? static_cast<GuildMemberStatus>(*scene->self_presence) : GuildMemberStatus::unknown;
     const bool retained = scene->active && scene->source == source &&
                           scene->members == members && scene->users == users && scene->state == state &&
                           scene->source_revision == source->revision && scene->first == range.first &&
-                          scene->materialized_self_status == scene->self_status &&
+                          scene->materialized_self_status == self_status &&
                           scene->count == range.count && scene->source_count == member_list_view_count(*source) &&
                           source_current(source, members, users, state) &&
                           (!source->authoritative || !source->source_members ||
@@ -232,10 +229,10 @@ MemberListSceneResult member_list_scene_update(MemberListScene* scene,
              (resolved->member_slot < members->capacity && members->records[resolved->member_slot].occupied &&
               members->records[resolved->member_slot].user_id == resolved->user_id));
         MemberListRow source_row = resident ? *resolved : MemberListRow{};
-        // The account's own row shows its own status (self_status), not the server's.
-        if (source_row.kind == MemberListRowKind::member && scene->self_status != GuildMemberStatus::unknown &&
+        // The account's own row shows its own status (self_presence), not the server's.
+        if (source_row.kind == MemberListRowKind::member && self_status != GuildMemberStatus::unknown &&
             source_row.user_id && source_row.user_id == state->self_user_id)
-            source_row.status = scene->self_status;
+            source_row.status = self_status;
         const bool member_row = resident && source_row.kind == MemberListRowKind::member;
 
         const u32 id = 2u + source_index * kMemberListWidgetsPerRow;
@@ -283,7 +280,7 @@ MemberListSceneResult member_list_scene_update(MemberListScene* scene,
     scene->first = range.first;
     scene->count = range.count;
     scene->active = true;
-    scene->materialized_self_status = scene->self_status;
+    scene->materialized_self_status = self_status;
     ++scene->rebuilds;
     ++scene->layout_passes;
     if (restore_focus != 0) {
@@ -294,7 +291,7 @@ MemberListSceneResult member_list_scene_update(MemberListScene* scene,
 }
 
 MemberListSceneResult member_list_scene_scroll(MemberListScene* scene, float delta_dips) noexcept {
-    if (!scene || !ui_coordinate_valid(delta_dips)) {
+    if (!ui_coordinate_valid(delta_dips)) {
         return failure(scene, MemberListSceneError::invalid_input);
     }
     return member_list_scene_update(scene, scene->source, scene->members, scene->users, scene->state,
@@ -331,9 +328,6 @@ bool member_list_scene_row_resident(const MemberListScene& scene, u32 index) noe
 }
 
 bool member_list_scene_focus_user(MemberListScene* scene, u64 user_id) noexcept {
-    if (!scene) {
-        return false;
-    }
     if (user_id == 0) {
         scene->focused_user_id = 0;
         return ui_widget_manager_focus(&scene->widgets, ui_widget_invalid_handle());
@@ -370,7 +364,7 @@ Utf8View member_list_group_label(const MemberListScene& s, u32 index, Slice<char
     const auto& row = s.rows[index];
     if (!row.resident || row.source_row.kind == MemberListRowKind::member)
         return {};
-    const auto group_name = member_list_row_label(row.source_row, *s.members, *s.users, *s.state);
+    const auto group_name = member_list_row_label(row.source_row, *s.members, *s.users, *s.state, s.source->guild_id);
     u32 used = utf8_truncated_length(group_name, 128);
     // Group heading format: "ONLINE — 75,000" (ASCII letters uppercased, em dash, grouped digits).
     for (u32 i = 0; i < used; ++i) {
@@ -434,7 +428,7 @@ UiBadgeWidget member_list_badge_resolve(const MemberListScene& s, u32 index) noe
     const auto natural = ui_badge_widget_layout(s.measure, b, line);
     const float width = ui_rect_width(natural.outer);
     const auto name =
-        member_list_row_label(row.source_row, *s.members, *s.users, *s.state);
+        member_list_row_label(row.source_row, *s.members, *s.users, *s.state, s.source->guild_id);
     const auto* name_style = guild && guild->name.font_id ? guild : a;
     UiTextMeasureValue measured{};
     // "Next to names": the role dot's 12-DIP slot leads the name (shell_text_presentation_member_output).
@@ -493,8 +487,8 @@ UiRect member_list_app_check_hit(const MemberListScene& s, float x, float y, u64
     const auto badge = member_list_badge(s, static_cast<u32>(row - s.rows.data));
     const auto check = ui_app_badge_check(badge);
     if (!ui_rect_contains(check, x, y)) return {};
-    if (user_id) *user_id = row->user_id;
-    if (row_widget) *row_widget = row->widget;
+    *user_id = row->user_id;
+    *row_widget = row->widget;
     return check;
 }
 
@@ -605,7 +599,7 @@ const MemberMediaCacheEntry* member_media_entry(const MemberListScene& s, u32 in
                                                 const UiLayoutNode** row_node) noexcept {
     *row_node = nullptr;
     MemberMediaCache* cache = s.media_cache;
-    if (!cache || !s.active || !s.users || !s.source || index >= s.count)
+    if (!s.active || !s.users || !s.source || index >= s.count)
         return nullptr;
     const auto& row = s.rows[index];
     const u64 stamp = member_media_stamp(s);
@@ -640,13 +634,6 @@ void member_media_cache_reset(MemberMediaCache* cache) noexcept {
 
 bool member_media_place(const MemberListScene& s, u32 index, MemberMedia layer,
                         MemberMediaPlacement* out) noexcept {
-    if (!s.media_cache) {
-        ProfileMedia media;
-        if (!member_media_resolve(s, index, layer, &media))
-            return false;
-        *out = {media.key, media.rectangle, media.clip, media.circular};
-        return true;
-    }
     const UiLayoutNode* node = nullptr;
     const auto* entry = member_media_entry(s, index, &node);
     const u32 bit = 1u << static_cast<u32>(layer);
@@ -661,13 +648,6 @@ bool member_media_place(const MemberListScene& s, u32 index, MemberMedia layer,
 }
 
 bool member_plain_avatar_place(const MemberListScene& s, u32 index, MemberMediaPlacement* out) noexcept {
-    if (!s.media_cache) {
-        AvatarMedia media;
-        if (!member_plain_avatar_resolve(s, index, &media))
-            return false;
-        *out = {media.key, media.rectangle, media.clip, true};
-        return true;
-    }
     const UiLayoutNode* node = nullptr;
     const auto* entry = member_media_entry(s, index, &node);
     if (!entry || !entry->plain_avatar)
@@ -682,8 +662,6 @@ bool member_plain_avatar_place(const MemberListScene& s, u32 index, MemberMediaP
 }
 
 UiBadgeWidget member_list_badge(const MemberListScene& s, u32 index) noexcept {
-    if (!s.media_cache)
-        return member_list_badge_resolve(s, index);
     const UiLayoutNode* node = nullptr;
     const auto* entry = member_media_entry(s, index, &node);
     if (entry && !entry->badge && entry->badge_bytes == 0xFF)

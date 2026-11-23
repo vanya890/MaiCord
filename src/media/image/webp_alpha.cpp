@@ -79,7 +79,7 @@ WebpAlphaDecodeResult webp_alpha_decode(
     Vp8lWorkspace* workspace, Slice<u8> rgba_scratch,
     Slice<u8> alpha_output) noexcept {
     WebpAlphaDecodeResult result{};
-    if (!payload.data || payload.count == 0 || !alpha_output.data) {
+    if (payload.count == 0) {
         return alpha_failure(result, WebpAlphaError::invalid_input);
     }
     if (width == 0 || height == 0 ||
@@ -97,8 +97,9 @@ WebpAlphaDecodeResult webp_alpha_decode(
     if ((control & 0xC0u) != 0) {
         return alpha_failure(result, WebpAlphaError::reserved_bits);
     }
+    // Preprocessing 1 (level reduction) only tells how the encoder chose the values: the decode ignores it.
     const u8 preprocessing = (control >> 4) & 3u;
-    const u8 filter = (control >> 2) & 3u;
+    const auto filter = static_cast<WebpAlphaFilter>((control >> 2) & 3u);
     const u8 compression = control & 3u;
     if (preprocessing > 1) {
         return alpha_failure(
@@ -108,13 +109,8 @@ WebpAlphaDecodeResult webp_alpha_decode(
         return alpha_failure(
             result, WebpAlphaError::unsupported_compression);
     }
-    result.preprocessing =
-        static_cast<WebpAlphaPreprocessing>(preprocessing);
-    result.filter = static_cast<WebpAlphaFilter>(filter);
-    result.compression =
-        static_cast<WebpAlphaCompression>(compression);
 
-    if (result.compression == WebpAlphaCompression::raw) {
+    if (compression == 0) {
         if (payload.count != pixel_count + 1) {
             return alpha_failure(result, WebpAlphaError::data_size);
         }
@@ -122,12 +118,8 @@ WebpAlphaDecodeResult webp_alpha_decode(
     } else {
         const u64 required_scratch =
             static_cast<u64>(pixel_count) * 4u;
-        if (!workspace) {
-            return alpha_failure(result,
-                                 WebpAlphaError::invalid_input);
-        }
-        if (!rgba_scratch.data ||
-            rgba_scratch.count < required_scratch ||
+        // A null scratch or output has no room: the capacity checks reject it.
+        if (rgba_scratch.count < required_scratch ||
             (reinterpret_cast<usize>(rgba_scratch.data) & 3u) != 0) {
             return alpha_failure(result,
                                  WebpAlphaError::scratch_capacity);
@@ -156,9 +148,9 @@ WebpAlphaDecodeResult webp_alpha_decode(
         }
     }
 
-    for (u32 y = 0; y < height && result.filter != WebpAlphaFilter::none; ++y) {
+    for (u32 y = 0; y < height && filter != WebpAlphaFilter::none; ++y) {
         u8* const row = alpha_output.data + y * width;
-        webp_alpha_unfilter_row(result.filter, row, y ? row - width : nullptr, width);
+        webp_alpha_unfilter_row(filter, row, y ? row - width : nullptr, width);
     }
     result.alpha_bytes = pixel_count;
     result.error = WebpAlphaError::none;

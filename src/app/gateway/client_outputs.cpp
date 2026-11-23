@@ -20,10 +20,8 @@ u64 mix_ranges(u64 hash, const GatewayMemberSubscriptionRange* ranges, u32 count
 
 // The member list ranges of every channel the frame names.
 u64 ranges_digest(const GatewayGuildSubscription& subscription) noexcept {
-    const GatewayMemberSubscriptionRange single{subscription.range_first, subscription.range_last};
-    u64 hash = mix_ranges(hash64_mix(kHash64Seed, subscription.channel_id),
-                          subscription.range_count ? subscription.ranges : &single,
-                          subscription.range_count ? subscription.range_count : 1);
+    u64 hash = mix_ranges(hash64_mix(kHash64Seed, subscription.channel_id), subscription.ranges,
+                          subscription.range_count);
     for (u32 c = 0; c < subscription.channel_count; ++c)
         hash = mix_ranges(hash64_mix(hash, subscription.channels[c].channel_id), subscription.channels[c].ranges,
                           subscription.channels[c].range_count);
@@ -87,25 +85,22 @@ OutboundDrive drive_guild_subscription(GatewayClientRuntime* runtime, u64 now_ms
     if (!changed) {
         return OutboundDrive::idle;
     }
-    GatewayGuildSubscription prepared{};
-    if (!gateway_subscription_thread_owner_prepare(runtime->thread_subscription_owner, subscription,
-                                                   &prepared))
-        return OutboundDrive::failed;
+    gateway_subscription_thread_owner_prepare(runtime->thread_subscription_owner, &subscription);
     GatewayClientRuntime::SentGuildSubscription* sent = nullptr;
     u64 ranges = 0;
-    if (!shape_guild_subscription(runtime, &prepared, &sent, &ranges)) {
+    if (!shape_guild_subscription(runtime, &subscription, &sent, &ranges)) {
         runtime->sent_subscription_revision = revision; // The server already holds all of it.
         return OutboundDrive::idle;
     }
     if (!acquire_send(runtime, now_ms))
         return OutboundDrive::rate_limited;
     const GatewayCommandWriteResult command = gateway_write_guild_subscriptions_bulk(
-        prepared, Slice<u8>{runtime->gateway_payload, sizeof(runtime->gateway_payload)});
+        subscription, Slice<u8>{runtime->gateway_payload, sizeof(runtime->gateway_payload)});
     const auto result = send_control_command(runtime, command, SendPurpose::guild_subscription);
     if (result == OutboundDrive::sending) {
         runtime->active_subscription_revision = revision;
-        gateway_subscription_thread_owner_admit(&runtime->thread_subscription_owner, prepared);
-        note_guild_subscription(runtime, sent, prepared.guild_id, ranges);
+        gateway_subscription_thread_owner_admit(&runtime->thread_subscription_owner, subscription);
+        note_guild_subscription(runtime, sent, subscription.guild_id, ranges);
     }
     return result;
 }
@@ -523,16 +518,10 @@ bool publish_private_channel(void* opaque, u32, JsonValue value) noexcept {
 namespace client_detail {
 
 PrivateChannelPublish publish_private_channels(GatewayClient* client, GatewayClientRuntime* runtime,
-                                               JsonValue channels, u64 sequence, u64 now_ms) noexcept {
+                                               const JsonIndexedDocument& document, JsonValue channels,
+                                               u64 sequence, u64 now_ms) noexcept {
     PrivateChannelPublish context{client, runtime, sequence, now_ms, {}, false};
-    const JsonScanResult scan = json_scan_structurals_avx1(channels.source, main_index_view(runtime));
-    if (!scan.ok()) {
-        context.route = route_decode_error({scan.error_offset, GatewayEventDecodeError::scan_failed, scan.error});
-        return context;
-    }
-    const JsonReadResult read =
-        json_visit_value_array(channels, ConstSlice<u32>{main_index_view(runtime).data, scan.count}, 64,
-                               publish_private_channel, &context);
+    const JsonReadResult read = json_visit_indexed_array(document, channels, 64, publish_private_channel, &context);
     if (!read.ok() && context.route.ok() && !context.publish_failed)
         context.route = route_decode_error(
             {read.error_offset, GatewayEventDecodeError::invalid_json, JsonScanError::none, read.error});

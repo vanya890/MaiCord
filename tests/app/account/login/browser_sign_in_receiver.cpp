@@ -2,6 +2,7 @@
 #include "maicord/app/account/login/browser_sign_in_receiver.hpp"
 #include "maicord/core/decimal.hpp"
 #include "maicord/core/memory.hpp"
+#include "../../../support/test_output.hpp"
 
 namespace maicord {
 namespace {
@@ -15,11 +16,6 @@ bool wait_phase(const BrowserSignInReceiver* receiver, BrowserSignInReceiverPhas
         if (now >= end || !event || WaitForSingleObject(event, static_cast<DWORD>(end - now)) == WAIT_FAILED) return false;
     }
     return true;
-}
-bool contains(const u8* data, u32 bytes, Utf8View needle) noexcept {
-    for (u32 i = 0; i + needle.bytes <= bytes; ++i)
-        if (bytes_equal(data + i, needle.data, needle.bytes)) return true;
-    return false;
 }
 struct Wire {
     u8 data[2048];
@@ -79,7 +75,7 @@ void live_worker(void (*check)(bool, const char*) noexcept) noexcept {
     if (secure_buffer_initialize(&exchange, kBrowserSignInMaximumBodyBytes).ok()) {
         const u64 candidate = browser_sign_in_receiver_status(&receiver).candidate_id;
         check(browser_sign_in_receiver_take_exchange(&receiver, 7, candidate, &exchange).ok() &&
-                contains(exchange.data, exchange.bytes, utf8_literal("\"handoff_token\":\"synthetic-token\"")) &&
+                test_contains(secure_buffer_view(exchange), utf8_literal("\"handoff_token\":\"synthetic-token\"")) &&
                 browser_sign_in_receiver_finish_exchange(&receiver, 7, candidate, true).phase == BrowserSignInReceiverPhase::complete,
             "receiver worker: the candidate leaves once, bound to the attempt key");
         secure_buffer_release(&exchange);
@@ -96,10 +92,6 @@ void test_browser_sign_in_receiver(void (*check)(bool, const char*) noexcept) no
     BrowserSignInReceiver receiver{};
     check(browser_sign_in_receiver_status(&receiver).phase == BrowserSignInReceiverPhase::empty &&
         !browser_sign_in_receiver_notification_handle(&receiver), "empty browser receiver has no handles, retained credentials or published candidate");
-    check(browser_sign_in_receiver_start(&receiver, 0, 1000).error == BrowserSignInReceiverError::invalid_input &&
-        browser_sign_in_receiver_start(&receiver, 1, 999).error == BrowserSignInReceiverError::invalid_input &&
-        browser_sign_in_receiver_start(&receiver, 1, 300001).error == BrowserSignInReceiverError::invalid_input && !receiver.runtime,
-        "invalid generations/deadlines fail before creating a worker/listener");
     SecureBuffer output{};
     const auto initialized = secure_buffer_initialize(&output, 256);
     check(initialized.ok(), "browser fixture uses externally owned locked snapshot output");

@@ -909,8 +909,6 @@ bool start_ceremony(bool registering) noexcept {
 
 KeyFailure failure_of(WebAuthnCeremonyError error) noexcept {
     switch (error) {
-    case WebAuthnCeremonyError::unavailable:
-        return KeyFailure::unavailable;
     case WebAuthnCeremonyError::cancelled:
         return KeyFailure::cancelled;
     case WebAuthnCeremonyError::timed_out:
@@ -1674,7 +1672,7 @@ bool application_account_settings_project(SettingBinding binding, UiSettingsCont
         control->enabled = self && idle;
         return true;
     case SettingBinding::devices_logout_all: {
-        if (!b || !(g_owner.loaded & load_sessions))
+        if (!(g_owner.loaded & load_sessions))
             return false;
         bool others = false;
         for (u32 i = 0; i < g_owner.session_count; ++i)
@@ -1683,7 +1681,7 @@ bool application_account_settings_project(SettingBinding binding, UiSettingsCont
         return others;
     }
     case SettingBinding::data_usage_statistics:
-        if (!b || !(g_owner.loaded & load_consents))
+        if (!(g_owner.loaded & load_consents))
             return false;
         control->checked = b->consents.usage_statistics;
         control->enabled = idle;
@@ -1740,7 +1738,7 @@ u32 application_account_settings_list(SettingBinding binding, Slice<UiSettingsCo
                     : binding == SettingBinding::connections_list   ? load_connections
                     : binding == SettingBinding::security_keys_list ? load_keys
                                                                     : 0;
-    if (!b || !load || !(g_owner.loaded & load))
+    if (!(g_owner.loaded & load))
         return 0;
     if (binding == SettingBinding::connections_list) {
         const u32 count = connection_rows(binding, controls, presentation);
@@ -1955,7 +1953,7 @@ bool application_account_settings_activate(SettingBinding binding, bool checked,
 bool application_account_settings_activate_row(u64 id, bool checked, u32 choice) noexcept {
     scope();
     const auto* b = g_owner.bank;
-    if (!b || id < kSettingsListFirst || !online() || action_pending() || g_owner.form_shown)
+    if (!b || !online() || action_pending() || g_owner.form_shown)
         return false;
     const auto binding = settings_list_binding(id);
     const u32 index = settings_list_index(id);
@@ -2013,7 +2011,7 @@ u64 application_account_settings_next_wake() noexcept {
 }
 
 bool application_account_settings_submit(u64 request_id, u64 now_ms) noexcept {
-    if (!request_id || !application_account_settings_pending(now_ms) || !bank())
+    if (!application_account_settings_pending(now_ms) || !bank())
         return false;
     auto& b = *g_owner.bank;
     AccountSettingsRequest request{};

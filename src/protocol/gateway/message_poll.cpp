@@ -51,8 +51,6 @@ bool text(JsonValue value, Text* bank, u32 byte_limit, u32 scalar_limit, Utf8Vie
     JsonString string{};
     if (!json_value_as_string(value, &string))
         return false;
-    if (bank->used > sizeof(bank->data))
-        return false;
     // One decode both sizes and writes the text: a text too long for the room is measured without a write.
     const u32 room = static_cast<u32>(sizeof(bank->data)) - bank->used;
     const auto decoded = json_string_decode_utf8(string, {bank->data + bank->used, minimum(byte_limit, room)});
@@ -418,33 +416,9 @@ GatewayEventDecodeResult gateway_decode_message_poll(JsonValue data, const JsonI
                                                      const GatewayMessagePollScratch& scratch,
                                                      GatewayMessagePoll* output,
                                                      bool require_complete) noexcept {
-    if (!output || !text_used || *text_used > text_output.count ||
-        (!text_output.data && text_output.count) || (!scratch.answers.data && scratch.answers.count) ||
-        (!scratch.answer_counts.data && scratch.answer_counts.count) || !maximum_depth ||
-        !data.source.data || !data.source.bytes || data.source.bytes > 256 * 1024 || !document.input.data ||
-        (!document.structurals.data && document.structurals.count))
-        return decode_failure(GatewayEventDecodeError::invalid_input);
-    const void* banks[] = {text_output.data, scratch.answers.data, scratch.answer_counts.data, output,
-                           text_used};
-    const u64 sizes[] = {
-        text_output.count, static_cast<u64>(scratch.answers.count) * sizeof(GatewayMessagePollAnswer),
-        static_cast<u64>(scratch.answer_counts.count) * sizeof(GatewayMessagePollAnswerCount),
-        sizeof(*output), sizeof(*text_used)};
-    for (u32 i = 0; i < 5; ++i) {
-        if (byte_ranges_conflict(banks[i], sizes[i], document.input.data, document.input.bytes) ||
-            byte_ranges_conflict(banks[i], sizes[i], document.structurals.data,
-                    static_cast<u64>(document.structurals.count) * sizeof(u32)) ||
-            byte_ranges_conflict(banks[i], sizes[i], &scratch, sizeof(scratch)) ||
-            byte_ranges_conflict(banks[i], sizes[i], &document, sizeof(document)))
-            return decode_failure(GatewayEventDecodeError::invalid_input);
-        for (u32 j = i + 1; j < 5; ++j)
-            if (byte_ranges_conflict(banks[i], sizes[i], banks[j], sizes[j]))
-                return decode_failure(GatewayEventDecodeError::invalid_input);
-    }
-    const auto input_start = reinterpret_cast<usize>(document.input.data);
-    const auto value_start = reinterpret_cast<usize>(data.source.data);
-    if (value_start < input_start || value_start - input_start > document.input.bytes ||
-        data.source.bytes > document.input.bytes - (value_start - input_start))
+    // Both callers (the rich message decode, the REST poll message) give their own text, answer and count arrays,
+    // apart from the document, and a value the document's visitor produced.
+    if (data.source.bytes > 256 * 1024)
         return decode_failure(GatewayEventDecodeError::invalid_input);
     if (data.kind == JsonValueKind::null_value) {
         if (data.source.bytes != 4 || !bytes_equal(data.source.data, "null", 4))
@@ -454,8 +428,6 @@ GatewayEventDecodeResult gateway_decode_message_poll(JsonValue data, const JsonI
     }
     if (data.kind != JsonValueKind::object)
         return decode_failure(GatewayEventDecodeError::invalid_data, data.source_offset);
-    if (!document.structurals.data || !document.structurals.count)
-        return decode_failure(GatewayEventDecodeError::invalid_input);
     Poll context;  // The text bank and answer tables are read only below their counts.
     context.document = &document;
     context.depth = maximum_depth;
@@ -478,10 +450,8 @@ GatewayEventDecodeResult gateway_decode_message_poll(JsonValue data, const JsonI
                 return decode_failure(GatewayEventDecodeError::invalid_data, data.source_offset);
         }
     }
-    context.value.answers = {context.answers, context.answer_count};
-    context.value.answer_counts = {context.counts, context.count_count};
-    if (!gateway_message_poll_valid(context.value))
-        return decode_failure(GatewayEventDecodeError::invalid_data, data.source_offset);
+    // Every check of a published poll was made above: known fields, each with its bit, at most 10 answers and counts
+    // with distinct nonzero IDs, counts only of named answers, and bounded UTF-8 text (text()).
     if (context.answer_count > scratch.answers.count || context.count_count > scratch.answer_counts.count ||
         context.bank.used > text_output.count - *text_used)
         return decode_failure(GatewayEventDecodeError::message_content_capacity, data.source_offset);
@@ -503,25 +473,14 @@ GatewayEventDecodeResult gateway_decode_message_poll(JsonValue data, const JsonI
     *output = context.value;
     return decode_failure(GatewayEventDecodeError::none);
 }
-GatewayEventDecodeResult gateway_decode_message_poll_vote(JsonValue data, Slice<u32> structural_scratch,
+GatewayEventDecodeResult gateway_decode_message_poll_vote(const JsonIndexedDocument& document, JsonValue data,
                                                           u32 maximum_depth, bool add,
                                                           GatewayMessagePollVoteEvent* output) noexcept {
-    if (!output || data.kind != JsonValueKind::object || !data.source.data || !data.source.bytes ||
-        data.source.bytes > 4096 || !structural_scratch.data || !structural_scratch.count ||
-        !maximum_depth ||
-        byte_ranges_conflict(data.source.data, data.source.bytes, structural_scratch.data,
-                static_cast<u64>(structural_scratch.count) * sizeof(u32)) ||
-        byte_ranges_conflict(output, sizeof(*output), data.source.data, data.source.bytes) ||
-        byte_ranges_conflict(output, sizeof(*output), structural_scratch.data,
-                static_cast<u64>(structural_scratch.count) * sizeof(u32)))
+    if (data.kind != JsonValueKind::object || data.source.bytes > 4096)
         return decode_failure(GatewayEventDecodeError::invalid_input);
-    const auto scan = json_scan_structurals_avx1(data.source, structural_scratch);
-    if (!scan.ok())
-        return {scan.error_offset, GatewayEventDecodeError::scan_failed, scan.error};
     Vote context{};
     context.value.add = add;
-    const auto read = json_visit_value_object(data, {structural_scratch.data, scan.count},
-                                             maximum_depth, vote_member, &context);
+    const auto read = json_visit_indexed_object(document, data, maximum_depth, vote_member, &context);
     if (!read.ok())
         return read_failure(context.error, read, GatewayEventDecodeError::invalid_data);
     if ((context.fields & 23) != 23)
@@ -530,19 +489,12 @@ GatewayEventDecodeResult gateway_decode_message_poll_vote(JsonValue data, Slice<
     return decode_failure(GatewayEventDecodeError::none);
 }
 GatewayReactionBatchVisitResult gateway_visit_message_poll_vote_add_many(
-    JsonValue data, Slice<u32> structural_scratch, u32 maximum_depth, void* context,
+    const JsonIndexedDocument& document, JsonValue data, u32 maximum_depth, void* context,
     bool (*visit)(void*, const GatewayMessagePollVoteEvent&) noexcept) noexcept {
-    if (!visit || data.kind != JsonValueKind::object || !data.source.data || !data.source.bytes ||
-        !maximum_depth || !structural_scratch.data || !structural_scratch.count ||
-        structural_scratch.count > ~u32{0} / sizeof(u32) ||
-        byte_ranges_conflict(data.source.data, data.source.bytes, structural_scratch.data,
-                static_cast<u64>(structural_scratch.count) * sizeof(u32)))
+    if (data.kind != JsonValueKind::object)
         return {decode_failure(GatewayEventDecodeError::invalid_input), 0, false};
-    const auto scan = json_scan_structurals_avx1(data.source, structural_scratch);
-    if (!scan.ok())
-        return {decode_failure(GatewayEventDecodeError::scan_failed, scan.error_offset, scan.error), 0, false};
     VoteBatchVisit batch{};
-    batch.document = {data.source, {structural_scratch.data, scan.count}};
+    batch.document = document;
     batch.depth = maximum_depth;
     VoteBatchRoot root{};
     if (!vote_batch_read(batch, json_visit_indexed_object(batch.document, data, maximum_depth, vote_batch_root, &root),

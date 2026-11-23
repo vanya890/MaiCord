@@ -295,7 +295,6 @@ inline bool ensure_owner() noexcept {
     owner = commit_pages<PollOwner>();
     if (!owner)
         return false;
-    poll_controller_initialize(&owner->controller);
     if (!ui_widget_manager_initialize(&owner->widgets, {owner->widget_storage, 1},
                                       {owner->layout_storage, 1})) {
         pages_release(owner);
@@ -392,8 +391,6 @@ bool source_same(const ApplicationPollSource& a, const ApplicationPollSource& b)
 }
 bool project_state(const ApplicationPollSource& source, const MessagePollRecord& p,
                    Slice<UiPollAnswer> answers, UiPollState* out) noexcept {
-    if (!out || !answers.data || answers.count < p.answer_count || p.answer_count > kUiPollMaximumAnswers)
-        return false;
     auto& store = g_app.account_ui->message_poll_store;
     const bool selected = owner && !owner->release_pending && owner->controller.source_active &&
                           source_same(owner->source, source);
@@ -435,21 +432,23 @@ bool project_state(const ApplicationPollSource& source, const MessagePollRecord&
     state.multiselect = p.allow_multiselect;
     state.results_known = p.results_known;
     state.results = selected ? owner->results : p.is_finalized || (s.mine_known && s.mine_mask);
-    state.status = selected ? owner->status : Utf8View{};
+    // A closed poll shows its results only: no vote, Retry, status or error.
+    const bool closed = poll_controller_closed(s, now);
+    state.status = selected && !closed ? owner->status : Utf8View{};
     state.supported = p.layout_type == 1;
     state.can_view_results = state.supported;
     const bool working = selected && (owner->controller.pending_ready || owner->controller.flight.active ||
                                       owner->controller.desired_active);
     state.loading = working;
-    state.error = selected && owner->controller.last_error != PollControllerError::none;
+    state.error = selected && !closed && owner->controller.last_error != PollControllerError::none;
     const bool barrier = selected && (owner->controller.vote_barrier != PollControllerError::none ||
                                       needs_reconcile(source.source.message_id));
-    state.can_vote = s.can_vote && !s.finalized && s.mine_known && !s.mine_mask && !working && !barrier;
-    state.can_remove_vote =
-        s.can_vote && !s.finalized && s.mine_known && s.mine_mask && !working && !barrier;
+    const bool votable = s.can_vote && !closed && s.mine_known && !working && !barrier;
+    state.can_vote = votable && !s.mine_mask;
+    state.can_remove_vote = votable && s.mine_mask;
     // The official client has no retry control: a failed vote reports and the poll stays
-    // votable. Only unknown results or an uncertain write offer a reload.
-    state.can_retry = state.supported && connected() && !working && (!p.results_known || barrier);
+    // votable. Only unknown results or an uncertain write offer a reload, and never once closed.
+    state.can_retry = state.supported && connected() && !working && !closed && (!p.results_known || barrier);
     state.total_votes_known = p.results_known;
     // The official client applies the vote optimistically before its PUT: the
     // pending vote already shows its counts, own marks and the results view.
@@ -1004,7 +1003,7 @@ bool application_poll_pending(u64 now) noexcept {
     return poll_controller_prepare(owner->controller, now, clock_unix_milliseconds(), &command);
 }
 bool application_poll_submit(u64 id, u64 now) noexcept {
-    if (!id || !application_poll_synchronize() || !application_poll_active() || !connected())
+    if (!application_poll_synchronize() || !application_poll_active() || !connected())
         return false;
     auto& value = *owner;
     PollControllerCommand command{};
@@ -1069,10 +1068,9 @@ static __declspec(noinline) bool decode_voter_page(PollOwner& value, Utf8View bo
     if (!page_storage(bank))
         return false;
     auto& page = *value.pages[bank];
-    u32 object_scratch[256];
     const auto decoded = decode_poll_voters(
         body, {g_app.account_ui->message_history_page_structurals, kMessageHistoryPageStructuralCount},
-        {object_scratch, 256}, 64, {page.users, page_limit}, {page.text, page_text_bytes});
+        64, {page.users, page_limit}, {page.text, page_text_bytes});
     if (!decoded.ok())
         return false;
     *users = {page.users, decoded.users.user_count};
@@ -1111,8 +1109,7 @@ static __declspec(noinline) bool apply_poll_message(PollOwner& value, Utf8View b
     return valid;
 }
 bool application_poll_response(const RestClientResponse& response, Utf8View body) noexcept {
-    if (!owner || !owner->controller.flight.active || !response.request_id ||
-        owner->controller.flight.ticket.request_id != response.request_id)
+    if (!owner || !owner->controller.flight.active || owner->controller.flight.ticket.request_id != response.request_id)
         return false;
     auto& value = *owner;
     const auto flight = value.controller.flight;
@@ -1123,11 +1120,9 @@ bool application_poll_response(const RestClientResponse& response, Utf8View body
     ConstSlice<ReactionUser> users{};
     const u8 candidate_bank = value.bank ^ 1;
     if (fresh && flight.command.kind != PollControllerWorkKind::vote && successful) {
-        valid = body.data && body.bytes == response.body_bytes && body.bytes <= kPollMaximumResponseBytes;
-        if (valid && flight.command.kind == PollControllerWorkKind::voters)
-            valid = decode_voter_page(value, body, candidate_bank, &users);
-        else if (valid)
-            valid = apply_poll_message(value, body);
+        valid = flight.command.kind == PollControllerWorkKind::voters
+                    ? decode_voter_page(value, body, candidate_bank, &users)
+                    : apply_poll_message(value, body);
     }
     // The official client applies an accepted vote locally and waits for the
     // gateway echo instead of refetching the message; the store update is
@@ -1374,7 +1369,7 @@ bool application_poll_input(UiInputKind kind, u32 code, bool repeated) noexcept 
     return true;
 }
 bool application_poll_cursor(UiPoint point, UiCursor* cursor) noexcept {
-    if (!cursor || !front())
+    if (!front())
         return false;
     // The selected timeline card carries live pending/vote state.
     if (owner && owner->card.active && owner->card.surface == UiPollSourceSurface::timeline &&

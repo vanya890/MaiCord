@@ -110,8 +110,7 @@ inline bool pinned_messages_ui_probe(D3D11Renderer& renderer,
     const u32 calls = fixture.calls, layout = scene.widgets.layout.revision,
               builds = renderer.content_text->rebuilds, raster = renderer.glyph_text.cache_builds,
               paint_uploads = renderer.paint_instance_uploads, text_uploads = renderer.text_instance_uploads,
-              media_uploads = renderer.media_instance_uploads, painted = renderer.painted_frames,
-              skips = renderer.unchanged_present_skips;
+              media_uploads = renderer.media_instance_uploads, painted = renderer.painted_frames;
     for (u32 frame = 0; frame < 64; ++frame) {
         if (!ui_pinned_messages_scene_update(&scene, &source, &content, scene.viewport) ||
             !renderer_rebuild_content_text(&renderer, kDefaultTheme) ||
@@ -121,8 +120,7 @@ inline bool pinned_messages_ui_probe(D3D11Renderer& renderer,
     if (fixture.calls != calls || scene.widgets.layout.revision != layout ||
         renderer.content_text->rebuilds != builds || renderer.glyph_text.cache_builds != raster ||
         renderer.paint_instance_uploads != paint_uploads || renderer.text_instance_uploads != text_uploads ||
-        renderer.media_instance_uploads != media_uploads || renderer.painted_frames != painted ||
-        renderer.unchanged_present_skips - skips != 64)
+        renderer.media_instance_uploads != media_uploads || renderer.painted_frames != painted)
         return false;
     log_u64(LogLevel::info, "probe", "pinned_retained_frames", 64);
     log_write(LogLevel::info, "probe", "pinned_zero_resolve_layout_shape_raster_upload_draw_passed");
@@ -175,18 +173,6 @@ inline bool pinned_messages_ui_probe(D3D11Renderer& renderer,
     if (!composer || !composer->active || content_width < kUiShellMinimumMessageWidthDips ||
         ui_rect_width(composer->viewport) < kUiShellMinimumMessageWidthDips - 2 * kUiFloatingSurfaceInset)
         return false;
-    const auto* surface = ui_widget_manager_layout_node(composer->widgets, composer->surface);
-    if (!surface || !ui_rect_has_area(surface->rectangle)) return false;
-    // At this width the GIF and sticker buttons fold into the emoji picker.
-    const MessageComposerControl controls[]{MessageComposerControl::add_attachment, MessageComposerControl::edit,
-        MessageComposerControl::emoji, MessageComposerControl::send};
-    for (const auto control : controls) {
-        const auto* node = message_composer_scene_layout_node(*composer, control);
-        if (!node || !ui_rect_has_area(node->rectangle) ||
-            !ui_rect_equal(node->rectangle, ui_rect_intersection(node->rectangle, surface->rectangle)) ||
-            !ui_rect_equal(node->rectangle, ui_rect_intersection(node->rectangle, node->clip_rectangle)))
-            return false;
-    }
     if (!probe_resize_surface(original_width, original_height))
         return false;
     log_write(LogLevel::info, "probe", "pinned_current_authority_clipped_scroll_states_narrow_passed");

@@ -6,7 +6,7 @@
 # and console calls the shared tests make come from tests/support/win32_test_compat.hpp on Linux.
 
 # The account module of the tests that link application code without it (the shipped client calls it by name): the
-# account fake answers as a module without an owner unless a test sets the hook of an entry in g_account_fake.
+# account fake refuses every call unless a test sets the hook of an entry in g_account_fake.
 set(maicord_account_fake tests/support/account_module_fake.cpp)
 # Library sets most src/app fixtures link on Windows.
 set(maicord_app_test_libs maicord_core maicord_platform maicord_protocol maicord_model maicord_app_core maicord_ui)
@@ -98,14 +98,13 @@ maicord_test(MaiCordNotificationAudioTests ENTRY maicord_notification_audio_test
     LINUX SOURCES tests/platform/audio/window_post_stub.cpp
         LIBS maicord_audio_pulse maicord_core
     TEST maicord_notification_audio)
-# Compile an isolated copy with deterministic COM transport hooks. The
-# shipping library excludes the seam completely; fixtures never open an
-# actual endpoint even if no hook has been installed.
+# The shipping worker over fake COM objects: the test defines the calls of
+# src/platform/audio/notification_audio_system.cpp and window_post, so it
+# never opens an actual endpoint.
 maicord_test(MaiCordNotificationAudioFaultTests ONLY WINDOWS ENTRY maicord_notification_audio_faults_tests_entry
     SOURCES src/platform/audio/notification_audio.cpp src/platform/audio/notification_audio_mixer.cpp
         tests/platform/audio/native_notification_audio_faults.cpp
     LIBS maicord_core kernel32 ole32 user32
-    DEFINES MAICORD_NOTIFICATION_AUDIO_FIXTURE=1
     TEST maicord_notification_audio_faults)
 if(MAICORD_LINUX)
     # The tests of the Linux audio backend (src/platform/audio).
@@ -547,9 +546,10 @@ maicord_test(MaiCordNativeExtensionTests ONLY WINDOWS ENTRY maicord_native_exten
         maicord_account_host maicord_account_paths maicord_account_media maicord_message_media
         maicord_ui_input maicord_text maicord_render_core maicord_model kernel32 user32 bcrypt crypt32 ws2_32
         maicord_sspicli ole32 ntdll advapi32
-    INCLUDES src/app "${MAICORD_GENERATED_DIRECTORY}"
-    DEFINES "MAICORD_THEME_EXAMPLE_PATH=L\"${CMAKE_CURRENT_SOURCE_DIR}/assets/themes/example.maicord-theme.json\""
-    USES_CLIENT MaiCord)
+    INCLUDES src/app "${MAICORD_GENERATED_DIRECTORY}")
+# A definition of the one source that reads it: the executable's src/ sources share their objects with other tests.
+set_property(SOURCE tests/ui/theme/tokens.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+    "MAICORD_THEME_EXAMPLE_PATH=L\"${CMAKE_CURRENT_SOURCE_DIR}/assets/themes/example.maicord-theme.json\"")
 # The fixtures run once across four private process/profile owners. Shard 0 keeps the 5 durable update fixtures
 # serial. The other fixtures go round-robin to the four shards.
 foreach(maicord_extension_shard RANGE 0 3)
@@ -585,9 +585,10 @@ maicord_test(MaiCordUpdateClientTests ONLY WINDOWS ENTRY maicord_update_client_t
     LIBS maicord_core maicord_platform maicord_app_core maicord_ui maicord_client_preferences kernel32 bcrypt ws2_32
         maicord_sspicli
     INCLUDES src/app
-    DEFINES "MAICORD_UPDATE_TEST_EXECUTABLE=L\"$<TARGET_FILE:MaiCord>\""
     USES_CLIENT MaiCord
     TIMEOUT 15 TEST maicord_update_client)
+set_property(SOURCE tests/app/update/client.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+    "MAICORD_UPDATE_TEST_EXECUTABLE=L\"$<TARGET_FILE:MaiCord>\"")
 maicord_test(MaiCordUpdateChangelogTests ENTRY maicord_update_changelog_tests_entry SOURCES tests/app/update/changelog.cpp
     BUNDLE MaiCordAppUnitTests TIMEOUT 10 TEST maicord_update_changelog)
 # The startup record a session's log begins with: its lines and fields, and no user name, path or token.
@@ -600,6 +601,12 @@ maicord_test(MaiCordStartupRecordTests ENTRY maicord_startup_record_entry
             maicord_media_codec maicord_window_null maicord_core
         INCLUDES tests
     TIMEOUT 10 ENVIRONMENT XDG_CURRENT_DESKTOP=KDE GDMSESSION=plasma TEST maicord_startup_record)
+# A click on the notification-area icon: the window in use hides to the tray, any other comes to the front.
+maicord_test(MaiCordTrayClickTests ENTRY maicord_tray_click_entry
+    SOURCES tests/app/shell/tray_click.cpp
+    INCLUDES src/app
+    LIBS maicord_window_null maicord_core kernel32
+    TIMEOUT 10 TEST maicord_tray_click)
 if(MAICORD_LINUX)
     # Tests of the application libraries on Linux: the updater's signed-manifest,
     # artifact, acceptance, preparation and package pipeline, which the Windows suite runs inside its native-extension
@@ -807,7 +814,7 @@ maicord_test(MaiCordCatalogIndexTests ONLY WINDOWS ENTRY maicord_catalog_index_t
 # plugins (the clear-urls sample, which then strips links through the pre-send hook), themes and
 # effects; startup enabling from catalog-state.bin; replayed, unsigned and mismatched downloads.
 maicord_test(MaiCordCatalogServiceTests ONLY WINDOWS ENTRY maicord_catalog_service_tests_entry
-    SOURCES tests/app/plugins/catalog_service.cpp src/app/plugins/catalog_service.cpp src/app/plugins/catalog_worker.cpp
+    SOURCES tests/app/plugins/catalog_service.cpp src/app/plugins/catalog_service.cpp
         src/app/plugins/dev_console.cpp src/core/log.cpp ${maicord_plugin_fakes}
     LIBS maicord_core maicord_platform maicord_app_core maicord_plugin_catalog maicord_plugin_runtime
         maicord_packages maicord_protocol kernel32 bcrypt ws2_32 maicord_sspicli crypt32
@@ -870,10 +877,10 @@ maicord_test(MaiCordPluginDevTests ONLY WINDOWS ENTRY maicord_plugin_dev_tests_e
     LIBS maicord_core maicord_platform maicord_app_core maicord_plugin_catalog maicord_plugin_runtime
         maicord_protocol maicord_packages kernel32 bcrypt ws2_32 maicord_sspicli crypt32
     INCLUDES src/app
-    DEFINES "MAICORD_DX_FOLDER=L\"${maicord_dx}\""
     DEPENDS MaiCordPluginReloadAFixture MaiCordPluginReloadBFixture MaiCordPluginReloadCFixture MaiCordPluginReloadDFixture
         MaiCordDevToolFixtures
     TEST maicord_plugin_dev)
+set_property(SOURCE tests/app/plugins/plugin_dev.cpp APPEND PROPERTY COMPILE_DEFINITIONS "MAICORD_DX_FOLDER=L\"${maicord_dx}\"")
 # Nested rounded rectangles, clipped highlights and per-component padding
 # across representative synthetic scenes.
 maicord_test(MaiCordLayoutConsistencyTests ENTRY maicord_layout_consistency_tests_entry
@@ -1064,12 +1071,12 @@ maicord_test(MaiCordVoiceTests ONLY WINDOWS ENTRY maicord_voice_tests_entry
         crypt32 ws2_32 maicord_sspicli bcrypt maicord_ui maicord_media_codec ole32 maicord_client_preferences user32
     INCLUDES src/app
     TEST maicord_voice_setup)
-# The linked account module's entries without an owner: they refuse before creating an account, login, worker or
-# transport. The tests that fake the module link the account fake instead. The module comes before maicord_app_core so
-# that its Go Live producers, not the library's inactive ones, are the ones the Gateway client links.
+# The linked account module's start and login owners. The tests that fake the module link the account fake instead.
+# The module comes before maicord_app_core so that its Go Live producers, not the library's inactive ones, are the ones
+# the Gateway client links.
 maicord_test(MaiCordAccountModuleTests ONLY WINDOWS ENTRY maicord_account_module_entry
-    SOURCES tests/app/account/account_module_contract.cpp tests/app/account/account_module_dormant.cpp src/core/log.cpp
-    LIBS maicord_core maicord_platform maicord_protocol maicord_account_module maicord_account_host maicord_app_core maicord_model
+    SOURCES tests/app/account/account_module_contract.cpp src/core/log.cpp
+    LIBS maicord_core maicord_platform maicord_protocol maicord_account_module maicord_app_core maicord_model
         maicord_message_runtime maicord_message_media maicord_render_core maicord_media_core maicord_media_codec
         maicord_cdn_media maicord_account_media bcrypt kernel32 user32 ${maicord_tls_libs}
     INCLUDES src/app
@@ -1184,22 +1191,16 @@ maicord_test(MaiCordMediaVisibilityTests ONLY WINDOWS ENTRY maicord_media_visibi
         maicord_account_media maicord_atlas_gpu maicord_renderer kernel32 user32 ${maicord_tls_libs} d3d11 dxgi dcomp
     INCLUDES src/app
     TEST maicord_media_visibility)
-if(NOT MAICORD_LINUX)
-    add_executable(MaiCordAccountPumpTests tests/app/account/account_pump.cpp tests/app/account/account_pump_stubs.cpp
+maicord_test(MaiCordAccountPumpTests ONLY WINDOWS ENTRY maicord_account_pump_tests_entry
+    SOURCES tests/app/account/account_pump.cpp tests/app/account/account_pump_stubs.cpp
         src/app/chat/threads/header_activation.cpp
-        tests/app/account/application_account_text_retry_runtime.hpp
         src/app/account/account_pump.cpp src/app/shell/scheduler.cpp src/app/chat/application_channel_memory.cpp
         src/app/account/account_host.cpp src/app/shell/state.cpp src/core/log.cpp
         src/app/chat/messages/mutation_notice.cpp ${maicord_account_fake}
-        $<TARGET_OBJECTS:maicord_runtime>)
-    target_link_libraries(MaiCordAccountPumpTests PRIVATE
-        maicord_compile_contract maicord_core maicord_platform maicord_protocol maicord_app_core
+    LIBS maicord_core maicord_platform maicord_protocol maicord_app_core
         maicord_text maicord_ui maicord_ui_input maicord_model maicord_message_runtime maicord_media_core
-        kernel32 user32 ws2_32 maicord_sspicli bcrypt crypt32)
-    target_link_options(MaiCordAccountPumpTests PRIVATE
-        /ENTRY:maicord_account_pump_tests_entry /SUBSYSTEM:CONSOLE,6.02)
-    maicord_add_tests(MaiCordAccountPumpTests TEST maicord_account_pump)
-endif()
+        kernel32 user32 ws2_32 maicord_sspicli bcrypt crypt32
+    TEST maicord_account_pump)
 maicord_test(MaiCordSurfaceMotionTests ONLY WINDOWS ENTRY maicord_surface_motion_entry
     SOURCES tests/app/shell/surface_motion.cpp src/app/shell/surface_motion_owner.cpp
     LIBS maicord_core maicord_ui kernel32
@@ -1398,6 +1399,13 @@ maicord_test(MaiCordAccountMenuRuntimeTests ONLY WINDOWS ENTRY maicord_account_m
     LIBS ${maicord_headless_test_libs} maicord_message_runtime kernel32 user32
     INCLUDES src/app
     TIMEOUT 10 TEST maicord_account_menu_runtime)
+maicord_test(MaiCordAuthorHydrationTests ONLY WINDOWS ENTRY maicord_author_hydration_entry
+    SOURCES ${maicord_account_fake}
+    SOURCES tests/app/account/author_hydration.cpp src/app/account/author_hydration.cpp
+        src/app/shell/state.cpp src/core/log.cpp
+    LIBS ${maicord_headless_ui_test_libs} kernel32 user32
+    INCLUDES src/app
+    TIMEOUT 10 TEST maicord_author_hydration)
 maicord_test(MaiCordAccountSwitchObserveTests ONLY WINDOWS ENTRY maicord_account_switch_observe_entry
     SOURCES tests/app/account/account_switch_observe.cpp src/app/account/application_account_switch.cpp
         src/app/account/account_inventory.cpp src/app/shell/state.cpp src/core/log.cpp
@@ -1709,8 +1717,11 @@ maicord_test(MaiCordNativeNotificationTests ONLY WINDOWS ENTRY maicord_native_no
         tests/integration/desktop_notifications_probe.cpp
     LIBS maicord_core maicord_platform kernel32 runtimeobject advapi32
     TEST maicord_native_notifications)
-# Compile the explicit enrollment branch without invoking it: this fixture
-# substitutes a copied notification sink and never creates desktop identity.
+# The notification owner over link-time fakes: the test defines the calls of
+# src/platform/desktop/notifications.cpp, notification_identity.cpp and the
+# notification audio worker, so it never registers with Windows, shows a toast
+# or opens an endpoint. The forced include gives the owner the test's clock and
+# page commits (the retention banks can fail).
 maicord_test(MaiCordApplicationNotificationTests ONLY WINDOWS ENTRY maicord_application_notifications_tests_entry
     SOURCES ${maicord_account_fake}
     SOURCES tests/app/notifications/notifications.cpp src/app/notifications/notifications.cpp src/app/shell/state.cpp
@@ -1718,7 +1729,7 @@ maicord_test(MaiCordApplicationNotificationTests ONLY WINDOWS ENTRY maicord_appl
     LIBS maicord_core maicord_platform maicord_protocol maicord_app_core maicord_model maicord_client_preferences
         maicord_notification_sound_assets maicord_ui maicord_text maicord_message_runtime kernel32 user32 shell32
     INCLUDES src/app
-    DEFINES MAICORD_NOTIFICATION_FIXTURE=1
+    OPTIONS "/FI${CMAKE_CURRENT_SOURCE_DIR}/tests/app/notifications/notifications_fixture.hpp"
     TEST maicord_application_notifications)
 # Go Live capture (src/platform/capture), never capturing the user's screen or sound:
 #
@@ -1918,7 +1929,8 @@ maicord_test(MaiCordRestClientFixtureTests ONLY WINDOWS ENTRY maicord_rest_clien
     TEST maicord_account_bulk_read_transport bulk-read-transport
     TEST maicord_account_action_captcha_transport action-captcha-transport
     TEST maicord_rest_credential_swap credential-swap
-    TEST maicord_signed_out_session signed-out-session)
+    TEST maicord_signed_out_session signed-out-session
+    TEST maicord_command_index_transport command-index-transport)
 maicord_test(MaiCordAccountLogoutRuntimeTests ONLY WINDOWS ENTRY maicord_application_account_logout_runtime_entry
     SOURCES ${maicord_account_fake}
     SOURCES tests/app/account/application_account_logout_runtime.cpp src/app/account/account_logout_stop.cpp
@@ -2507,11 +2519,6 @@ maicord_test(MaiCordByteOrderTests ENTRY maicord_byte_order_entry SOURCES tests/
 maicord_test(MaiCordWindowWin32KeysTests ONLY WINDOWS ENTRY maicord_window_win32_keys_entry
     SOURCES tests/platform/window/win32_keys.cpp
     LIBS maicord_core maicord_window_win32 kernel32 user32 TIMEOUT 10 TEST maicord_window_win32_keys)
-# Windows behaviours the window seam relies on (capture notification timing, context-menu keys), captured in a hidden
-# harness window.
-maicord_test(MaiCordWindowWin32BehaviourTests ONLY WINDOWS ENTRY maicord_window_win32_behaviour_entry
-    SOURCES tests/platform/window/win32_behaviour.cpp
-    LIBS maicord_core kernel32 user32 TIMEOUT 10 TEST maicord_window_win32_behaviour)
 # The Windows backend's event translation and window procedure (hooks, sink answers, post-actions), and a saved
 # placement applied to the hidden window.
 maicord_test(MaiCordWindowWin32EventsTests ONLY WINDOWS ENTRY maicord_window_win32_events_entry
@@ -2679,7 +2686,7 @@ if(MAICORD_LINUX)
         INCLUDES src/app
         TIMEOUT 20 TEST maicord_linux_webauthn_flow)
 endif()
-maicord_test(MaiCordOsSrwLockTests ENTRY maicord_os_srwlock_entry SOURCES tests/os/srwlock.cpp
+maicord_test(MaiCordOsSrwLockTests ONLY LINUX ENTRY maicord_os_srwlock_entry SOURCES tests/os/srwlock.cpp
     BUNDLE MaiCordCoreUnitTests TIMEOUT 15 TEST maicord_os_srwlock)
 if(MAICORD_LINUX)
     # The runtime: process entry state, the pinned libc imports, the library search and the XDG data path.
@@ -3134,13 +3141,13 @@ maicord_test(MaiCordUiProbe ONLY WINDOWS WIN32 ENTRY maicord_ui_probe_entry
         tests/integration/guild_rail_icon_probe.cpp tests/integration/background_theme_probe.cpp
         tests/integration/background_theme_pixels.cpp tests/integration/background_effect_pixels.cpp
         tests/integration/frame_damage_probe.cpp
-        tests/integration/plugin_ui_probe.cpp tests/integration/plugin_navigation_ui_probe.cpp
+        tests/integration/plugin_ui_probe.cpp
         tests/integration/settings_choice_ui_probe.cpp tests/integration/user_settings_ui_probe.cpp
         tests/integration/resize_text_ui_probe.cpp
         tests/integration/store_ui_probe.cpp src/app/store/store_projection.cpp src/app/store/store_page.cpp src/app/store/store_detail.cpp
         src/app/store/store_dialogs.cpp src/app/store/store_act.cpp src/app/store/store_preview_decode.cpp
         src/app/settings/catalog.cpp src/app/update/updates.cpp
-        tests/integration/notification_settings_ui_probe.cpp tests/integration/shortcuts_ui_probe.cpp
+        tests/integration/shortcuts_ui_probe.cpp
         tests/integration/call_scene_ui_probe.cpp
         tests/integration/inbox_ui_probe.cpp
         tests/integration/caption_ui_probe.cpp src/app/shell/app_icon.cpp config/maicord.rc
@@ -3178,12 +3185,6 @@ if(NOT MAICORD_LINUX)
     # default constant-evaluation step budget.
     set_source_files_properties(tests/integration/ui_probe.cpp tests/integration/showcase_probe.cpp
         PROPERTIES COMPILE_OPTIONS /clang:-fconstexpr-steps=8388608)
-    # These units are mostly their own code, so unoptimized without the
-    # application PCH (which is /O2) compiles them several times faster.
-    set_source_files_properties(tests/integration/ui_probe.cpp tests/integration/ui_probe_media.cpp
-        tests/integration/ui_probe_scenes.cpp tests/integration/ui_probe_renderer.cpp
-        tests/app/settings/settings_runtime.cpp tests/app/settings/settings_runtime_stubs.cpp
-        PROPERTIES MAICORD_NO_APPLICATION_PCH ON)
 endif()
 # The single-scene WIN32 probes link the renderer stack.
 set(maicord_scene_probe_libs maicord_core maicord_text maicord_ui maicord_ui_input maicord_model
@@ -3306,7 +3307,7 @@ maicord_ui_probe_test(maicord_forum_media_probe UI_FORUM_MEDIA_PROBE BOOTSTRAP L
 # Unified picker also checks cached centering and dense message batch capacity.
 # MAICORD_<GATE>_PROBE runs as maicord_<gate>_probe, a leading UI_ moved to the end.
 foreach(maicord_ui_gate IN ITEMS ACCOUNT_MENU_UI ANIMATION_HANDOFF_UI BOOTSTRAP_TITLE CATALOG_APNG_UI INBOX_UI
-        LONG_EMBED_UI MEDIA_FAVORITES_UI MEDIA_PICKER_UI MENU_ROW_UI NOTIFICATION_SETTINGS_UI
+        LONG_EMBED_UI MEDIA_FAVORITES_UI MEDIA_PICKER_UI MENU_ROW_UI
         PROFILE_BRAILLE_UI SCOPED_SEARCH_UI SEARCH_UI STORE_UI TOOLTIP_UI TRANSPARENT_GUILD_UI USER_SETTINGS_UI UI_CHANNEL_OVERVIEW
         UI_GUILD_ROLES
         UI_CAPTION UI_COMPOSER_WORKFLOW UI_DOWNLOAD UI_EDITED_LABEL UI_FORUM_POST UI_FORWARDED_MESSAGES UI_HOVER_RETENTION

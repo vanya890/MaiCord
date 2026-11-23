@@ -154,25 +154,21 @@ u32 embed_stream_get(CdnHost cdn, Utf8View url, u64 first, u32 bytes, Slice<u8> 
     const bool whole_preview = (embed_audio_preview_limit(cdn) || embed_playlist_host(cdn)) && !bytes && !first;
     if (embed_playlist_host(cdn) && !whole_preview) return 0;
     if (!embed_stream_location(cdn, url, &location) || (!bytes && !whole_preview) || bytes > kMediaMaximumProgressiveVideoBytes ||
-        first > kMediaMaximumProgressiveVideoBytes - u64{bytes} || !output.data) return 0;
-    u8 staged[kCdnMaximumRequestHeadBytes];
-    ProtocolWriter w{{staged, sizeof(staged)}, 0};
+        first > kMediaMaximumProgressiveVideoBytes - u64{bytes}) return 0;
+    ProtocolWriter w{output, 0};
     const bool ok = protocol_write(&w, "GET ", location.target, " HTTP/1.1\r\nHost: ", location.host, "\r\nUser-Agent: ",
             cdn == CdnHost::google_video ? kYoutubeNativeUserAgent : utf8_literal("Mozilla/5.0")) &&
         (cdn != CdnHost::tiktok_video || protocol_write(&w, "\r\nReferer: https://www.tiktok.com/")) &&
         (cdn != CdnHost::pornhub_video || protocol_write(&w, "\r\nReferer: https://www.pornhub.com/")) &&
         protocol_write(&w, "\r\nAccept: */*\r\nAccept-Encoding: identity") &&
         (whole_preview || protocol_write(&w, "\r\nRange: bytes=", first, '-', first + bytes - 1)) &&
-        protocol_write(&w, "\r\nConnection: keep-alive\r\n\r\n") && w.used <= output.count;
-    if (ok) copy_bytes(output.data, staged, w.used);
-    secure_clear_bytes(staged, sizeof(staged));
+        protocol_write(&w, "\r\nConnection: keep-alive\r\n\r\n");
     return ok ? w.used : 0;
 }
 EmbedPlayerError youtube_player_streams(Utf8View json, Utf8View id, u16 maximum_height,
     Slice<u32> scratch, EmbedStreams* output, EmbedOffer* offer, bool sound_only) noexcept {
     using E = EmbedPlayerError;
-    if (!output || !video_id(id) || !maximum_height || maximum_height > 2048 ||
-        !json.data || !json.bytes || json.bytes > 2u * 1024u * 1024u) return E::invalid_input;
+    if (!json.data || !json.bytes || json.bytes > 2u * 1024u * 1024u) return E::invalid_input;
     if (offer) offer->count = 0;
     Selection s{{}, {}, {}, {}, maximum_height, 0, offer};
     if (const auto indexed = index_json(json, scratch, &s.doc); indexed != E::none) return indexed;
@@ -272,7 +268,6 @@ bool amazon_music_redirect(Utf8View url,Utf8View id,EmbedStreamLocation* out) no
 }
 EmbedPlayerError amazon_music_preview_stream(Utf8View url,u64 now,EmbedStreams* out) noexcept {
     using E=EmbedPlayerError;
-    if(!out || !now) return E::invalid_input;
     if(!embed_stream_location(CdnHost::amazon_music_preview,url)) return E::malformed;
     const auto expires=stream_expiry(url, "Expires=");
     if(expires<=now) return E::unavailable;
@@ -286,7 +281,7 @@ u64 twitter_post_id(const Utf8View& id) noexcept { return numeric_id(id); }
 #pragma clang fp contract(off)
 u32 twitter_video_target(Utf8View id,Slice<u8> output) noexcept {
     const u64 post=twitter_post_id(id);
-    if(!post || !output.data) return 0;
+    if(!post) return 0;
     // Public embed request proof: base36(Number(id)/1e15*pi), without dots or
     // zero digits. Binary64 rounding is part of that wire format. Only positive
     // u64 IDs are needed: no general formatter, runtime or allocations.
@@ -307,7 +302,7 @@ u32 twitter_video_target(Utf8View id,Slice<u8> output) noexcept {
             break;
         }
     }
-    u8 target[128];ProtocolWriter w{{target,sizeof(target)},0};
+    ProtocolWriter w{output,0};
     protocol_write(&w,"/tweet-result?id=",id,"&lang=en&token=");
     const auto append=[&](u8 digit) noexcept {
         const u8 byte=static_cast<u8>(digit<10?'0'+digit:'a'+digit-10);
@@ -317,16 +312,13 @@ u32 twitter_video_target(Utf8View id,Slice<u8> output) noexcept {
     while(whole) {integer[n++]=static_cast<u8>(whole%36);whole/=36;}
     while(n) append(integer[--n]);
     for(u32 i=0;i<count;++i) append(digits[i]);
-    if(w.used>output.count) return 0;
-    copy_bytes(output.data,target,w.used);
     return w.used;
 }
 #pragma float_control(pop)
 EmbedPlayerError twitter_video_streams(Utf8View json,Utf8View id,u16 height,u8 media_index,
     Slice<u32> scratch,EmbedStreams* output) noexcept {
     using E=EmbedPlayerError;
-    if(!output || !twitter_post_id(id) || !height || height>2048 || media_index>4 ||
-        !json.data || !json.bytes || json.bytes>kTwitterMetadataMaximumBytes) return E::invalid_input;
+    if(!json.data || !json.bytes || json.bytes>kTwitterMetadataMaximumBytes) return E::invalid_input;
     JsonIndexedDocument doc;
     if (const auto indexed = index_json(json, scratch, &doc); indexed != E::none) return indexed;
     FieldSet<"__typename", "id_str", "mediaDetails"> root;
@@ -425,8 +417,7 @@ bool vimeo_location(Utf8View url, bool playlist, EmbedStreamLocation* out) noexc
 }
 EmbedPlayerError vimeo_video_manifest(Utf8View html, Utf8View id, Slice<u32> scratch, EmbedStream* output, Utf8View privacy_hash) noexcept {
     using E = EmbedPlayerError;
-    if (!output || !steam_id(id) || !html.data || !html.bytes || html.bytes > 128 * 1024 ||
-        (privacy_hash.bytes && !vimeo_privacy_hash(privacy_hash))) return E::invalid_input;
+    if (!html.data || !html.bytes || html.bytes > 128 * 1024) return E::invalid_input;
     Utf8View json{};
     const auto extracted = embedded_json(html, utf8_literal("window.playerConfig"), &json);
     if (extracted != E::none) return extracted;
@@ -462,7 +453,7 @@ EmbedPlayerError vimeo_video_manifest(Utf8View html, Utf8View id, Slice<u32> scr
 }
 EmbedPlayerError pornhub_embed_metadata(Utf8View html, Utf8View id, Slice<u32> scratch, EmbedStream* output) noexcept {
     using E = EmbedPlayerError;
-    if (!output || !pornhub_video_id(id) || !html.data || !html.bytes || html.bytes > kPornhubMetadataMaximumBytes) return E::invalid_input;
+    if (!html.data || !html.bytes || html.bytes > kPornhubMetadataMaximumBytes) return E::invalid_input;
     Utf8View json{};
     const auto extracted = embedded_json(html, utf8_literal("flashvars"), &json);
     if (extracted != E::none) return extracted;
@@ -503,7 +494,7 @@ EmbedPlayerError pornhub_embed_metadata(Utf8View html, Utf8View id, Slice<u32> s
 }
 EmbedPlayerError pornhub_video_streams(Utf8View json, u16 height, u64 now, Slice<u32> scratch, EmbedStreams* output) noexcept {
     using E = EmbedPlayerError;
-    if (!output || !json.data || !json.bytes || json.bytes > kPornhubMetadataMaximumBytes || !height || height > 2048 || !now) return E::invalid_input;
+    if (!json.data || !json.bytes || json.bytes > kPornhubMetadataMaximumBytes) return E::invalid_input;
     JsonIndexedDocument doc;
     if (const auto indexed = index_json(json, scratch, &doc); indexed != E::none) return indexed;
     struct Selection { JsonIndexedDocument doc; EmbedStreams streams{}; u64 now; u16 height; } selected{doc, {}, now, height};
@@ -539,7 +530,7 @@ bool imgur_video_id(const Utf8View& id) noexcept {
     return (id.bytes == 5 || id.bytes == 7) && id_chars(id);
 }
 EmbedPlayerError imgur_video_streams(Utf8View id,EmbedStreams* output) noexcept {
-    if(!output || !imgur_video_id(id)) return EmbedPlayerError::invalid_input;
+    if(!imgur_video_id(id)) return EmbedPlayerError::invalid_input;
     constexpr auto prefix=utf8_literal("https://i.imgur.com/");
     EmbedStreams value{};
     copy_bytes(value.video.url,prefix.data,prefix.bytes);
@@ -558,8 +549,7 @@ u32 streamable_video_target(Utf8View id, Slice<u8> output) noexcept {
 EmbedPlayerError streamable_video_streams(Utf8View json, Utf8View id, u16 height, u64 now,
     Slice<u32> scratch, EmbedStreams* output) noexcept {
     using E = EmbedPlayerError;
-    if (!output || !streamable_video_id(id) || !height || height > 2048 || !now ||
-        !json.data || !json.bytes || json.bytes > kStreamableMetadataMaximumBytes) return E::invalid_input;
+    if (!json.data || !json.bytes || json.bytes > kStreamableMetadataMaximumBytes) return E::invalid_input;
     JsonIndexedDocument doc;
     if (const auto indexed = index_json(json, scratch, &doc); indexed != E::none) return indexed;
     FieldSet<"status", "url", "files"> root;

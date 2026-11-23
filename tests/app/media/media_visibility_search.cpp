@@ -99,7 +99,7 @@ void run_forward_identity_test(AccountUiRuntime& ui, ApplicationMediaPump& pump)
         const ChatStateStore* saved_state = g_app.renderer.chat_state;
         NavigationView navigation = saved_navigation ? *saved_navigation : NavigationView{};
         TypingStore typing{};
-        const UiPrivateRowSource rows{&ui.chat_state, nullptr, nullptr, &typing};
+        const UiPrivateRowSource rows{&ui.chat_state, &ui.user_store, nullptr, &typing};
         navigation.private_rows = &rows;
         g_app.renderer.navigation_view = &navigation;
         g_app.renderer.chat_state = &ui.chat_state;
@@ -231,7 +231,7 @@ void run_search_media_test(VisibilityFixture& fixture, AccountUiRuntime& ui,
     source.resolve = +[](void*, u32 i, UiSearchRow* row) noexcept {
         if (i || !row)
             return false;
-        *row = {88, 880, utf8_literal("Original author"), utf8_literal("#accepted"), {}, {}, true, true};
+        *row = {88, 880, utf8_literal("Original author"), utf8_literal("#accepted"), {}, {}, true};
         return true;
     };
     UiSearchContent content{};
@@ -581,14 +581,13 @@ void run_visibility_test() noexcept {
     g_app.renderer.media_atlas = g_app.renderer.preview_media_atlas = &fixture.atlas;
     g_app.clock = clock_initialize();
     g_app.process_start = clock_now();
+    animation_timeline_initialize(&g_app.animations.timeline, {fixture.animations, 4}, {fixture.animation_buckets, 8});
     bool valid = seed_scene(fixture, *ui) &&
                  media_atlas_initialize(&fixture.atlas, 256, 256, 0, {fixture.atlas_entries, 8},
                                         {fixture.atlas_buckets, 16}, {fixture.allocations, 8},
                                         {fixture.atlas_rows, 4}) &&
                  message_media_controller_initialize(&g_app.message_media, {fixture.visible_rows, 3},
-                                                     {fixture.marks, 16}) &&
-                 animation_timeline_initialize(&g_app.animations.timeline, {fixture.animations, 4},
-                                               {fixture.animation_buckets, 8});
+                                                     {fixture.marks, 16});
     const auto visible_key = attachment_key(fixture, *ui, 1);
     const auto hidden_key = attachment_key(fixture, *ui, 2);
     const u64 published_at = clock_microseconds(g_app.clock, g_app.process_start, clock_now());

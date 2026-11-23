@@ -563,7 +563,8 @@ bool probe_ui_surface_motion() noexcept {
         RendererLayerOpacity opacity;
         ~Restore() noexcept {
             renderer.media_picker_scene = old_gallery;
-            renderer_bind_popup_scene(&renderer, old_popup);
+            if (old_popup)
+                renderer_bind_popup_scene(&renderer, old_popup);
             renderer_bind_settings_scene(&renderer, old_settings);
             renderer_bind_focus_owner(&renderer, old_focus);
             renderer.layer_opacity = opacity;
@@ -694,8 +695,8 @@ bool probe_ui_surface_motion() noexcept {
                                        utf8_literal("Original offline native page and choice popup."),
                                        {&control, 1},
                                        1};
-    if (!ui_page_registry_initialize(&registry, {&page, 1}) ||
-        !ui_page_registry_register(&registry, {{1, 7}, utf8_literal("Native choices"), &page_content})
+    ui_page_registry_initialize(&registry, {&page, 1});
+    if (!ui_page_registry_register(&registry, {{1, 7}, utf8_literal("Native choices"), &page_content})
              .ok() ||
         !ui_settings_scene_update(&settings, &registry, viewport))
         return false;
@@ -984,7 +985,6 @@ bool probe_media_underlay_and_quick_reactions() noexcept {
     const u64 prefix_hash =
         bytes_hash(1469598103934665603ull, g_probe.text.quads, prefix_quads * sizeof(GlyphQuad));
     const u32 measurements = text_measure_calls(&g_probe.text_measure_cache);
-    const u32 preparations = g_probe.message_scene.preparation_passes;
     const u32 layouts = g_probe.message_scene.layout_passes;
     const auto row_rectangle = message_scene_layout_node(g_probe.message_scene, row.widget)->rectangle;
     if (!message_context_menu_build(&model, *record, false, false, false).ok() ||
@@ -1003,7 +1003,6 @@ bool probe_media_underlay_and_quick_reactions() noexcept {
                bytes_hash(1469598103934665603ull, g_probe.text.quads, prefix_quads * sizeof(GlyphQuad)) ==
                    prefix_hash &&
                text_measure_calls(&g_probe.text_measure_cache) == measurements &&
-               g_probe.message_scene.preparation_passes == preparations &&
                g_probe.message_scene.layout_passes == layouts &&
                ui_rect_equal(message_scene_layout_node(g_probe.message_scene, row.widget)->rectangle,
                              row_rectangle);
@@ -1938,8 +1937,8 @@ bool probe_friends_scene() noexcept {
                               true};
     UiSettingsPageContent settings_content{
         utf8_literal("Friends covered by Settings"), {}, {&control, 1}, 1};
-    if (!ui_page_registry_initialize(&registry, {pages, 1}) ||
-        !ui_page_registry_register(&registry, {{1, 1}, utf8_literal("Appearance"), &settings_content})
+    ui_page_registry_initialize(&registry, {pages, 1});
+    if (!ui_page_registry_register(&registry, {{1, 1}, utf8_literal("Appearance"), &settings_content})
              .ok() ||
         !ui_settings_scene_update(&settings, &registry, viewport))
         return false;
@@ -2060,7 +2059,8 @@ bool probe_friends_scene() noexcept {
             PopupScene& menu;
             const PopupScene* previous;
             ~RestoreMenu() noexcept {
-                renderer_bind_popup_scene(&g_probe.renderer, previous);
+                if (previous)
+                    renderer_bind_popup_scene(&g_probe.renderer, previous);
                 popup_scene_release(&menu);
             }
         } restore_menu{menu, previous_menu};
@@ -2460,7 +2460,8 @@ bool probe_friends_requests_scene() noexcept {
             PopupScene& scene;
             const PopupScene* previous;
             ~RestoreMenu() noexcept {
-                renderer_bind_popup_scene(&g_probe.renderer, previous);
+                if (previous)
+                    renderer_bind_popup_scene(&g_probe.renderer, previous);
                 popup_scene_release(&scene);
             }
         } menu_restore{menu, g_probe.renderer.popup_scene};
@@ -2696,8 +2697,8 @@ bool probe_account_settings_pages() noexcept {
     const UiPageKey account_key{1, 1}, device_key{1, 2}, content_key{1, 3}, chat_key{1, 4};
     const float scale = 96.0f / g_probe.renderer.dpi;
     const UiRect viewport{0, 0, g_probe.renderer.width * scale, g_probe.renderer.height * scale};
-    bool valid = ui_page_registry_initialize(&registry, {pages, 4}) &&
-                 ui_page_registry_register(&registry, {account_key, utf8_literal("My account"), &account_page}).ok() &&
+    ui_page_registry_initialize(&registry, {pages, 4});
+    bool valid = ui_page_registry_register(&registry, {account_key, utf8_literal("My account"), &account_page}).ok() &&
                  ui_page_registry_register(&registry, {device_key, utf8_literal("Devices"), &device_page}).ok() &&
                  ui_page_registry_register(&registry, {content_key, utf8_literal("Content & social"), &content_page})
                      .ok() &&
@@ -2792,8 +2793,8 @@ bool probe_settings_backdrop() noexcept {
         return {0, 0, g_probe.renderer.width * scale, g_probe.renderer.height * scale};
     };
     ui_settings_scene_set_presentation(&scene, UiSettingsPresentation::modal);
-    if (!ui_page_registry_initialize(&registry, {pages, 1}) ||
-        !ui_page_registry_register(&registry, {{1, 1}, utf8_literal("Backdrop"), &content}).ok() ||
+    ui_page_registry_initialize(&registry, {pages, 1});
+    if (!ui_page_registry_register(&registry, {{1, 1}, utf8_literal("Backdrop"), &content}).ok() ||
         !ui_settings_scene_update(&scene, &registry, viewport()))
         return false;
     // The scrim area above the dialog and beside it, where the shell shows.
@@ -2980,8 +2981,8 @@ bool probe_settings_entrance(UiSettingsPresentation presentation, u32 stage) noe
     const float dips = 96.0f / renderer.dpi;
     const UiRect viewport{0, 0, renderer.width * dips, renderer.height * dips};
     ui_settings_scene_set_presentation(&scene, presentation);
-    if (!ui_page_registry_initialize(&registry, {pages, 1}) ||
-        !ui_page_registry_register(&registry, {{1, 1}, utf8_literal("Entrance"), &content}).ok() ||
+    ui_page_registry_initialize(&registry, {pages, 1});
+    if (!ui_page_registry_register(&registry, {{1, 1}, utf8_literal("Entrance"), &content}).ok() ||
         !ui_settings_scene_update(&scene, &registry, viewport))
         return false;
     const bool dialog = presentation != UiSettingsPresentation::layer;
@@ -3257,8 +3258,8 @@ bool probe_settings_scene() noexcept {
         }
         return probe_text_pixels({rectangles, 4});
     };
-    if (!ui_page_registry_initialize(&registry, {pages, 3}) ||
-        !ui_page_registry_register(&registry, {appearance_key, utf8_literal("Appearance"), &appearance})
+    ui_page_registry_initialize(&registry, {pages, 3});
+    if (!ui_page_registry_register(&registry, {appearance_key, utf8_literal("Appearance"), &appearance})
              .ok() ||
         !ui_page_registry_register(&registry,
                                    {accessibility_key, utf8_literal("Accessibility"), &accessibility})
@@ -3861,7 +3862,7 @@ bool probe_glyph_atlas_gutters() noexcept {
     for (u32 pass = 0; valid && pass < 3; ++pass) {
         const u32 extent = pass == 2 ? 4 : 8;
         const u16 padding = pass == 0 ? 0 : 1;
-        valid = glyph_raster_bounds(outline, static_cast<float>(extent), 1, &bounds);
+        valid = glyph_raster_bounds(outline, static_cast<float>(extent), &bounds);
         allocation.width = bounds.width;
         allocation.height = bounds.height;
         GlyphRasterBatch batch(&gpu, context);
@@ -4193,7 +4194,6 @@ bool probe_plugin_surfaces() noexcept {
             renderer_refresh_interaction_text(&g_probe.renderer, kDefaultTheme) &&
             probe_present(&g_probe.renderer, kDefaultTheme) && probe_capture_frame(L"plugin-surfaces-hover-bar.bmp");
     message_action_bar_close(&g_probe.message_action_bar);
-    renderer_bind_message_action_bar(&g_probe.renderer, nullptr);
     // Hide: the card's space goes with it.
     g_card = false;
     g_ui_plugin_render_revision = saved_revision + 3;
@@ -5519,6 +5519,7 @@ bool probe_profile_card() noexcept {
             member_list_scene_initialize(&members_scene, {member_rows, 2}, {member_widgets, 10},
                                          {member_nodes, 10});
     members_scene.measure = &g_probe.text_measure_cache;
+    members_scene.media_cache = test_member_media_cache();
     valid = valid &&
             member_list_scene_update(&members_scene, &projection, &member_store, &g_probe.users,
                                      &g_probe.chat_state, member_pane ? member_pane->rectangle : UiRect{}, 0)
@@ -5812,6 +5813,7 @@ bool probe_profile_activity_card() noexcept {
     valid = valid && member_list_scene_initialize(&members_scene, {member_rows, 3}, {member_widgets, 16},
                                                   {member_nodes, 16});
     members_scene.measure = &g_probe.text_measure_cache;
+    members_scene.media_cache = test_member_media_cache();
     valid = valid && member_list_scene_update(&members_scene, &projection, &member_store, &g_probe.users,
                                               &g_probe.chat_state, member_pane ? member_pane->rectangle : UiRect{}, 0)
                          .ok();
@@ -5866,9 +5868,12 @@ bool probe_rich_composer() noexcept {
     bool wrapped = false;
     for (u32 i = 0; valid && i < 256 && !wrapped; ++i) {
         valid = message_composer_insert_scalar(&model, 'i') == MessageComposerResult::changed && refresh();
-        const u32 line_count = text_edit_layout_line_count(g_probe.renderer.composer_layout);
-        valid = valid && line_count;
-        wrapped = line_count > 1;
+        // Wrapped: the end of the text sits on a lower line than its start.
+        const auto& edit = g_probe.renderer.composer_layout;
+        TextEditMetric first{}, last{};
+        valid = valid && text_edit_layout_position_geometry(edit, 0, &first) &&
+                text_edit_layout_position_geometry(edit, edit.utf16_units, &last);
+        wrapped = last.top > first.top;
         valid = valid && (wrapped ? preferred > 48 + strip : preferred == 48 + strip);
     }
     valid = valid && wrapped;
@@ -5885,12 +5890,8 @@ bool probe_rich_composer() noexcept {
     valid = valid && layout.geometry;
     const float bottom = layout.scroll_y;
     g_probe.failure_stage = 142;
-    const auto native_measures =
-        native_text_candidate_counts(g_probe.renderer.glyph_text.system).paragraphs_measured;
     valid = valid && bottom > 0 && text_edit_layout_scroll(&layout, -bottom) && layout.scroll_y == 0 &&
             refresh() && layout.scroll_y == 0 && layout.geometry;
-    valid = valid && native_text_candidate_counts(g_probe.renderer.glyph_text.system).paragraphs_measured ==
-                         native_measures;
     valid = valid && renderer_rebuild_content_text(&g_probe.renderer, kDefaultTheme) &&
             probe_present(&g_probe.renderer, kDefaultTheme);
     bool blue_mention = false;
@@ -6647,7 +6648,7 @@ bool probe_media_page() noexcept {
         copy_bytes(lines[i], origins[i].data, bytes);
         copy_bytes(lines[i] + bytes, " \xC2\xB7 ", 4);
         bytes += 4;
-        bytes += ui_image_viewer_quality_text(pick, lines[i] + bytes, kUiImageViewerQualityBytes);
+        bytes += ui_image_viewer_quality_text(pick, lines[i] + bytes);
         with_pick[i] = {lines[i], bytes};
     }
     if (with_pick[0].bytes <= origins[0].bytes + 4 || !capture_player(1000, false, L"media-player-video-1000.bmp"))
@@ -6685,7 +6686,7 @@ bool probe_media_page() noexcept {
     // seek and volume of the player, and a source line whose pick has no video part. Captured for review.
     const MediaPlaybackQuality sound{0, 129610, 0, 0, 0, 2, MediaQualityProvider::youtube_music};
     u32 sound_bytes = origins[0].bytes + 4;
-    sound_bytes += ui_image_viewer_quality_text(sound, lines[0] + sound_bytes, kUiImageViewerQualityBytes);
+    sound_bytes += ui_image_viewer_quality_text(sound, lines[0] + sound_bytes);
     source_line = {lines[0], sound_bytes};
     sound_only = true;
     constexpr auto sound_text = utf8_literal("YouTube Music \xC2\xB7 AAC 130 kbps");

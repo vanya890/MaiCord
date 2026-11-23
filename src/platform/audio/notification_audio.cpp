@@ -3,16 +3,10 @@
 #include "maicord/core/scratch_pages.hpp"
 #include "maicord/core/win32_process.hpp"
 #include "maicord/sys/wasapi.hpp"
+#include "notification_audio_system.hpp"
 #include "wasapi_endpoint_watch.hpp"
-#if defined(MAICORD_NOTIFICATION_AUDIO_FIXTURE)
-#include "maicord/platform/audio/wasapi/notification_audio_fixture.hpp"
-#endif
 
 namespace maicord {
-#if defined(MAICORD_NOTIFICATION_AUDIO_FIXTURE)
-namespace { NotificationAudioFixtureHooks fixture_hooks{}; }
-void notification_audio_fixture_hooks(const NotificationAudioFixtureHooks* hooks) noexcept {fixture_hooks=hooks?*hooks:NotificationAudioFixtureHooks{};}
-#endif
 namespace {
 using audio_detail::add;
 using audio_detail::fail;
@@ -25,7 +19,7 @@ struct Runtime {
     NotificationAudioRequest requests[kNotificationAudioQueueCapacity]{};
     NotificationAudioMixer mixer{};
     NotificationAudioStatus status{},last_notified{};
-    u32 head{},count{},reserved{},callback_handles{};
+    u32 head{},count{},reserved{};
     bool stopping{},wake_pending{};
     // Set under the lock with each failed request and at the worker's end; the status read clears it in its hold.
     volatile LONG attention{};
@@ -38,11 +32,7 @@ struct Engine {
 void notify_locked(Runtime& r) noexcept {
     if(bytes_equal(&r.status,&r.last_notified,sizeof(r.status)))return;
     if(!r.wake_pending&&r.config.wake.window){
-#if defined(MAICORD_NOTIFICATION_AUDIO_FIXTURE)
-        r.wake_pending=fixture_hooks.post_wake&&fixture_hooks.post_wake(fixture_hooks.context,r.config.wake);
-#else
         r.wake_pending=window_post(r.config.wake,0,0);
-#endif
         if(!r.wake_pending)r.status.wake_error=thread_last_error();
     }
     r.last_notified=r.status;
@@ -64,14 +54,8 @@ void close_stream(Runtime& r,Engine& e) noexcept {
         if(notification_audio_record_stream_failure(&r.status,closed_epoch,static_cast<u32>(h)))notify_locked(r);
         ReleaseSRWLockExclusive(&r.lock);}
 }
-__forceinline void close_callback(Runtime& r,Engine& e) noexcept {
-    pinned_endpoint_close(e.enumerator,&e.callback,&r.lock,&r.callback_handles);
-}
 void close_engine(Runtime& r,Engine& e) noexcept {
-    close_callback(r,e);close_stream(r,e);com_release(e.enumerator);
-}
-inline HRESULT refresh_callback(Runtime& r,Engine& e,LPWSTR* id) noexcept {
-    return pinned_endpoint_refresh(e.enumerator,&e.callback,r.command,&r.lock,&r.callback_handles,id);
+    pinned_endpoint_close(e.enumerator,&e.callback);close_stream(r,e);com_release(e.enumerator);
 }
 // The default-role notification is advisory. Revalidate the actual render
 // endpoint on the worker before disturbing an otherwise unchanged stream.
@@ -80,18 +64,14 @@ HRESULT open_engine(Runtime& r,Engine& e,u32 rate) noexcept {
     HRESULT h=S_OK;
     if(!e.enumerator){
         AcquireSRWLockExclusive(&r.lock);add(r.status.device_open_attempts);ReleaseSRWLockExclusive(&r.lock);
-#if defined(MAICORD_NOTIFICATION_AUDIO_FIXTURE)
-        h=fixture_hooks.create?fixture_hooks.create(fixture_hooks.context,&e.enumerator):E_UNEXPECTED;
-#else
-        h=CoCreateInstance(__uuidof(MMDeviceEnumerator),nullptr,CLSCTX_INPROC_SERVER,__uuidof(IMMDeviceEnumerator),reinterpret_cast<void**>(&e.enumerator));
-#endif
+        h=notification_audio_system::create_enumerator(&e.enumerator);
         if(FAILED(h)){close_engine(r,e);return h;}
     }
     IMMDevice* device=nullptr;LPWSTR id=nullptr;
     AcquireSRWLockExclusive(&r.lock);add(r.status.stream_open_attempts);ReleaseSRWLockExclusive(&r.lock);
     h=e.enumerator->GetDefaultAudioEndpoint(eRender,eConsole,&device);
     if(SUCCEEDED(h))h=device->GetId(&id);
-    if(SUCCEEDED(h))h=refresh_callback(r,e,&id);
+    if(SUCCEEDED(h))h=pinned_endpoint_refresh(e.enumerator,&e.callback,r.command,&id);
     CoTaskMemFree(id);
     if(SUCCEEDED(h))h=device->Activate(__uuidof(IAudioClient),CLSCTX_INPROC_SERVER,nullptr,reinterpret_cast<void**>(&e.client));
     const WAVEFORMATEX format{WAVE_FORMAT_PCM,2,rate,rate*4,4,16,0};
@@ -156,28 +136,22 @@ HRESULT render_audio(Runtime& r,Engine& e,u32 rate) noexcept {
     const u32 frames=minimum(e.frames-padding,notification_audio_mixer_needed_rate(r.mixer,rate));
     if(!frames)return S_OK;
     BYTE* target=nullptr;h=e.render->GetBuffer(frames,&target);if(FAILED(h))return h;
-    const u64 epoch=r.mixer.epoch;bool nonzero=false,canceled=false;HRESULT mix_error=S_OK;u32 offset=0;
+    const u64 epoch=r.mixer.epoch;bool nonzero=false,canceled=false;u32 offset=0;
     while(offset<frames){
         if(!current(r,epoch)){canceled=true;break;}
         const u32 n=minimum(kNotificationAudioMixChunkFrames,frames-offset);
-        const auto mixed=notification_audio_mixer_render_rate(&r.mixer,{reinterpret_cast<i16*>(target)+offset*2,n*2},rate);
-        if(mixed.error!=NotificationAudioError::none||mixed.frames!=n){canceled=true;mix_error=E_UNEXPECTED;break;}
-        offset+=n;nonzero=nonzero||mixed.nonzero;
+        nonzero=notification_audio_mixer_render_rate(&r.mixer,{reinterpret_cast<i16*>(target)+offset*2,n*2},rate)||nonzero;
+        offset+=n;
     }
     if(!current(r,epoch))canceled=true;
     h=e.render->ReleaseBuffer(frames,(canceled||!nonzero)?AUDCLNT_BUFFERFLAGS_SILENT:0);
-    if(SUCCEEDED(h)&&FAILED(mix_error))return mix_error;
     if(SUCCEEDED(h)&&!canceled&&!e.started){h=e.client->Start();if(SUCCEEDED(h))e.started=true;}
     return h;
 }
 DWORD WINAPI worker_main(void* pointer) noexcept {
     auto& r=*static_cast<Runtime*>(pointer);Engine engines[2]{};
     static constexpr u32 rates[]{kNotificationAudioRate,kNotificationAudioAlternateRate};
-#if defined(MAICORD_NOTIFICATION_AUDIO_FIXTURE)
-    const HRESULT apartment=fixture_hooks.initialize?fixture_hooks.initialize(fixture_hooks.context):E_UNEXPECTED;
-#else
-    const HRESULT apartment=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
-#endif
+    const HRESULT apartment=notification_audio_system::enter_apartment();
     if(FAILED(apartment))failed_audio(r,engines,NotificationAudioError::device,apartment);
     else {
         for(;;){
@@ -215,19 +189,12 @@ DWORD WINAPI worker_main(void* pointer) noexcept {
             publish(r);
             HANDLE handles[]{r.stop,r.command,r.render};
             const u32 handle_count=(engines[0].client&&engines[0].started)||(engines[1].client&&engines[1].started)?3u:2u;
-#if defined(MAICORD_NOTIFICATION_AUDIO_FIXTURE)
-            if(fixture_hooks.before_wait)fixture_hooks.before_wait(fixture_hooks.context,handle_count);
-#endif
-            const DWORD waited=WaitForMultipleObjects(handle_count,handles,FALSE,INFINITE);
+            const DWORD waited=notification_audio_system::wait(handle_count,handles);
             if(waited==WAIT_OBJECT_0)break;
             if(waited==WAIT_FAILED){failed_audio(r,engines,NotificationAudioError::wait,HRESULT_FROM_WIN32(thread_last_error()));break;}
         }
         for(auto& e:engines)close_engine(r,e);
-#if defined(MAICORD_NOTIFICATION_AUDIO_FIXTURE)
-        if(fixture_hooks.uninitialize)fixture_hooks.uninitialize(fixture_hooks.context);
-#else
-        CoUninitialize();
-#endif
+        notification_audio_system::leave_apartment();
     }
     AcquireSRWLockExclusive(&r.lock);add(r.status.canceled,r.reserved);r.reserved=r.count=r.head=0;
     clear_bytes(r.requests,sizeof(r.requests));notification_audio_mixer_reset(&r.mixer,r.status.desired_epoch);
@@ -254,18 +221,18 @@ inline NotificationAudioResult launch(NotificationAudio& owner) noexcept {
 }
 }
 NotificationAudioResult notification_audio_initialize(NotificationAudio* owner,const NotificationAudioConfig& config) noexcept {
-    if(!owner||owner->initialized||owner->runtime||!config.initial_epoch||
+    if(owner->initialized||owner->runtime||!config.initial_epoch||
         config.wake.cause>wake_tray||(!config.wake.window&&config.wake.cause))return fail(NotificationAudioError::invalid_input);
     *owner={config,nullptr,config.initial_epoch,true,config.enabled};return {};
 }
 bool notification_audio_can_accept(const NotificationAudio* owner,u32 needed) noexcept {
-    if(!owner||!owner->initialized||!owner->enabled||!needed||needed>kNotificationAudioQueueCapacity)return false;
+    if(!owner->initialized||!owner->enabled||!needed||needed>kNotificationAudioQueueCapacity)return false;
     auto* r=static_cast<Runtime*>(owner->runtime);if(!r)return true;
     AcquireSRWLockShared(&r->lock);const bool available=!r->stopping&&!r->status.worker_exited&&r->status.enabled&&
         needed<=kNotificationAudioQueueCapacity-r->count&&needed<=kNotificationAudioVoiceCapacity-r->reserved;ReleaseSRWLockShared(&r->lock);return available;
 }
 NotificationAudioResult notification_audio_submit(NotificationAudio* owner,const NotificationAudioRequest& request) noexcept {
-    if(!owner||!owner->initialized||!notification_audio_gain_valid(request.gain)||
+    if(!owner->initialized||!notification_audio_gain_valid(request.gain)||
         (request.clip.samples.count?!notification_audio_clip_valid(request.clip):!owner->config.resolve||!request.clip_id))return fail(NotificationAudioError::invalid_input);
     if(request.epoch!=owner->epoch)return fail(NotificationAudioError::stale_epoch);
     if(!owner->enabled)return fail(NotificationAudioError::stopped);
@@ -282,7 +249,7 @@ NotificationAudioResult notification_audio_submit(NotificationAudio* owner,const
     ReleaseSRWLockExclusive(&r.lock);return result;
 }
 NotificationAudioResult notification_audio_reset(NotificationAudio* owner,u64 epoch,bool enabled) noexcept {
-    if(!owner||!owner->initialized||!epoch)return fail(NotificationAudioError::invalid_input);
+    if(!owner->initialized||!epoch)return fail(NotificationAudioError::invalid_input);
     if(epoch<=owner->epoch)return fail(NotificationAudioError::stale_epoch);
     auto* r=static_cast<Runtime*>(owner->runtime);
     if(r){AcquireSRWLockExclusive(&r->lock);
@@ -295,19 +262,18 @@ NotificationAudioResult notification_audio_reset(NotificationAudio* owner,u64 ep
     owner->epoch=epoch;owner->enabled=enabled;return {};
 }
 NotificationAudioStatus notification_audio_status(const NotificationAudio* owner) noexcept {
-    if(!owner||!owner->initialized)return {};
+    if(!owner->initialized)return {};
     auto* r=static_cast<Runtime*>(owner->runtime);
     if(!r){NotificationAudioStatus status{};status.desired_epoch=status.observed_epoch=owner->epoch;status.enabled=owner->enabled;return status;}
     AcquireSRWLockExclusive(&r->lock);auto status=r->status;status.queued=r->count;status.outstanding=r->reserved;
     status.worker_started=true;status.stopping=r->stopping;r->wake_pending=false;r->attention=0;r->last_notified=r->status;ReleaseSRWLockExclusive(&r->lock);return status;
 }
 bool notification_audio_status_pending(const NotificationAudio* owner) noexcept {
-    const auto* r=owner&&owner->initialized?static_cast<const Runtime*>(owner->runtime):nullptr;
+    const auto* r=owner->initialized?static_cast<const Runtime*>(owner->runtime):nullptr;
     // Plain reads: the worker sets both words under the lock, and only this UI thread writes `stopping`.
     return r&&(ReadAcquire(&r->attention)||*static_cast<const volatile bool*>(&r->wake_pending)||r->stopping);
 }
 NotificationAudioResult notification_audio_release(NotificationAudio* owner,u32 timeout) noexcept {
-    if(!owner)return fail(NotificationAudioError::invalid_input);
     auto* r=static_cast<Runtime*>(owner->runtime);if(!r){reset_value(owner);return {};}
     AcquireSRWLockExclusive(&r->lock);r->stopping=true;r->status.enabled=false;owner->enabled=false;
     const bool signaled=SetEvent(r->stop)!=0;const u32 signal_error=signaled?0:thread_last_error();ReleaseSRWLockExclusive(&r->lock);
@@ -317,14 +283,4 @@ NotificationAudioResult notification_audio_release(NotificationAudio* owner,u32 
         wait==WAIT_TIMEOUT?WAIT_TIMEOUT:thread_last_error());
     free_runtime(r);reset_value(owner);return {};
 }
-u32 notification_audio_owned_handles(const NotificationAudio* owner) noexcept {
-    auto* r=owner?static_cast<Runtime*>(owner->runtime):nullptr;if(!r)return 0;
-    AcquireSRWLockShared(&r->lock);const u32 n=u32(r->thread!=nullptr)+u32(r->command!=nullptr)+u32(r->stop!=nullptr)+u32(r->render!=nullptr)+r->callback_handles;
-    ReleaseSRWLockShared(&r->lock);return n;
-}
-#if defined(MAICORD_NOTIFICATION_AUDIO_FIXTURE)
-HANDLE notification_audio_fixture_callback_event(IMMNotificationClient* callback) noexcept {
-    return callback?static_cast<PinnedEndpointNotify*>(callback)->event:nullptr;
-}
-#endif
 } // namespace maicord

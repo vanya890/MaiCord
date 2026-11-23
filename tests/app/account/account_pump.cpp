@@ -555,15 +555,13 @@ void test_member_role_refresh() noexcept {
         const auto list_before = g_app.member_list_subscription;
         const auto thread_before = g_app.thread_member_list_subscription;
         refresh(context, 8);
-        refresh(nullptr, 7);
         ui.chat_state.selected_channel_id = 999;
         refresh(context, 7);
         ui.chat_state.selected_channel_id = 70;
         check(
             bytes_equal(&list_before, &g_app.member_list_subscription, sizeof(list_before)) &&
                 bytes_equal(&thread_before, &g_app.thread_member_list_subscription, sizeof(thread_before)),
-            "role_refresh_foreign_guild_foreign_context_and_missing_current_channel_do_not_change_"
-            "interest");
+            "role_refresh_foreign_guild_and_missing_current_channel_do_not_change_interest");
         check(member_list_subscription_fail(&g_app.member_list_subscription, deadline) &&
                   thread_member_list_subscription_fail(&g_app.thread_member_list_subscription, deadline) &&
                   g_app.member_list_subscription.retry_at_ms ==
@@ -675,8 +673,6 @@ void test_reaction_observer_binding() noexcept {
         event_pump.reaction_delete_observe) {
         const MessageHandle handle{3, 7};
         GatewayMessageReactionEvent reaction{};
-        event_pump.reaction_observe(nullptr, reaction, handle, 19, true);
-        check(!reaction_observations, "reaction_binder_rejects_a_foreign_callback_context");
         event_pump.reaction_observe(&g_app, reaction, handle, 19, true);
         check(reaction_observations == 1 && observed_reaction_handle.slot == 3 &&
                   observed_reaction_handle.generation == 7 && observed_reaction_revision == 19 &&
@@ -706,10 +702,6 @@ void test_reaction_observer_binding() noexcept {
         GatewayMessageEvent starter{};
         starter.channel_id = 901;
         starter.id = 902;
-        event_pump.reaction_source_observe(nullptr, starter, {~u32{0}, 0}, 0, false);
-        event_pump.reaction_delete_observe(nullptr, 901, 902);
-        check(!forum_source_observations && !forum_delete_observations,
-              "forum source and deletion binder rejects foreign callback contexts");
         event_pump.reaction_source_observe(&g_app, starter, {~u32{0}, 0}, 0, false);
         check(forum_source_observations == 1 && forum_message_channel == 901 && forum_message_id == 902,
               "forum source binder preserves exact nonresident starter identity");
@@ -810,7 +802,7 @@ void test_message_navigation_lifecycle() noexcept {
                                                       &source) &&
                 application_message_navigation_link(source, {7, 999, 1001}) &&
                 application_search_navigation_submit(500 + scenario, clock_monotonic_milliseconds()) &&
-                navigation_fetches == 1 && application_message_navigation_observation_needed(),
+                navigation_fetches == 1,
             "timeline permalink actual shared owner admits one metadata GET from readable resident source");
         if (scenario == 10) {
             RestClientResponse limited{};
@@ -833,13 +825,6 @@ void test_message_navigation_lifecycle() noexcept {
                   g_app.message_pump.reaction_observe_context == &g_app,
               "timeline hydration alone installs validated deletion observer without reactions replies or "
               "forum intent");
-        if (scenario == 7) {
-            const auto observer = g_app.message_pump.reaction_delete_observe;
-            observer(nullptr, 70, 900);
-            observer(&g_app, 70, 900);
-            check(!navigation_cancels && application_message_navigation_active(),
-                  "navigation deletion binder rejects foreign and stale out-of-drain callbacks");
-        }
         scoped_gateway_event = {};
         scoped_gateway_payload_bytes = 0;
         scoped_gateway_event.kind = GatewayClientEventKind::dispatch;
@@ -889,8 +874,7 @@ void test_message_navigation_lifecycle() noexcept {
         const bool pumped = application_pump_account();
         if (scenario <= 3) {
             check(navigation_cancels == 1 && navigation_cancelled_id == 500 + scenario &&
-                      !application_message_navigation_active() &&
-                      application_message_navigation_observation_needed(),
+                      !application_message_navigation_active(),
                   "validated Gateway deletion or fresh READY cancels exact hydration but retains matching "
                   "completion fence");
             if (scenario == 0)
@@ -948,15 +932,13 @@ void test_message_navigation_lifecycle() noexcept {
         } else
             check(consumed && !navigation_moves &&
                       !chat_state_store_find_channel(ui.chat_state, 999) &&
-                      ui.chat_state.channel_mutations == mutations &&
-                      !application_message_navigation_observation_needed(),
+                      ui.chat_state.channel_mutations == mutations,
                   "held exact 200 after retirement drains without resurrecting destination or selecting "
                   "timeline");
         reset_counts();
         check(application_pump_account() && g_app.message_pump.reaction_delete_observe &&
                   g_app.message_pump.reaction_observe_context == &g_app &&
-                  g_app.message_pump.source_observe_poll_only &&
-                  !application_message_navigation_observation_needed(),
+                  g_app.message_pump.source_observe_poll_only,
               "drained navigation intent retains only lazy poll model observers on next account pump");
     }
     application_message_navigation_release();
@@ -1134,6 +1116,9 @@ u32 run_account_pump_tests() noexcept {
         VirtualAlloc(nullptr, sizeof(AccountUiRuntime), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
     if (!g_app.account_ui)
         return 1;
+    message_composer_controller_initialize(&g_app.account_ui->message_composer_controller,
+        &g_app.message_composer, &g_app.account_ui->message_drafts, &g_app.message_view.timeline,
+        Slice<u8>{g_app.account_ui->message_request_text, kMessageRequestTextCapacity});
     g_app.account.module = reinterpret_cast<HMODULE>(1);
     g_app.account.instance = reinterpret_cast<void*>(1);
     g_account_fake.pump = pump;

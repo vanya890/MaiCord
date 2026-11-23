@@ -623,16 +623,14 @@ static_assert(__builtin_offsetof(Vp8TokenContext, u) == 4 && __builtin_offsetof(
               __builtin_offsetof(Vp8TokenContext, y2) == 8);
 
 // Tokens of one macroblock (RFC 6386 section 13): dequantized residuals in
-// raster order, the Y2 inverse WHT folded into the luma DC positions.
+// raster order, the Y2 inverse WHT folded into the luma DC positions. The mode
+// comes from parse_macroblock_mode: its segment is two tree bits, 0 to 3.
 MAICORD_HASWELL
 Vp8CoefficientParseResult decode_macroblock_tokens(WindowReader* token_reader, const Vp8ControlHeader& header,
                                                    const Vp8ProbabilityWorkspace& probabilities,
                                                    const Vp8MacroblockMode& mode, Vp8TokenContext* top_context,
                                                    Vp8TokenContext* left_context,
                                                    Vp8MacroblockCoefficients* coefficients) noexcept {
-    if (mode.segment_id >= 4) {
-        return {Vp8CoefficientError::invalid_input};
-    }
     Vp8MacroblockCoefficients& output = *coefficients;
     reset_value<Vp8MacroblockCoefficients>(&output);
     Vp8TokenContext& top = *top_context;
@@ -704,16 +702,10 @@ Vp8CoefficientParseResult decode_macroblock_tokens(WindowReader* token_reader, c
 
 } // namespace
 
+// The partitions of a parsed keyframe: bytes point into its payload.
 bool vp8_bool_reader_initialize(Vp8BoolReader* reader, ConstSlice<u8> bytes) noexcept {
-    if (!reader) {
-        return false;
-    }
     reset_value<Vp8BoolReader>(reader);
     reader->bytes = bytes;
-    if (!bytes.data) {
-        reader->error = Vp8BoolError::invalid_input;
-        return false;
-    }
     if (bytes.count < 2) {
         reader->error = Vp8BoolError::truncated;
         return false;
@@ -729,12 +721,9 @@ u32 vp8_bool_read(Vp8BoolReader* reader, u8 probability) noexcept {
     return bool_read(reader, probability);
 }
 
+// The frame comes from a successful vp8_parse_keyframe: its first partition holds at least one byte.
 Vp8ControlParseResult vp8_parse_keyframe_control(const Vp8Keyframe& frame, Vp8ControlHeader* header,
                                                  Vp8ProbabilityWorkspace* probabilities) noexcept {
-    if (!header || !probabilities || !frame.first_partition.data || frame.first_partition.count < 2 ||
-        !frame.remaining_data.data) {
-        return {Vp8ControlError::invalid_input};
-    }
     reset_value<Vp8ControlHeader>(header);
     copy_bytes(probabilities->coefficient, kDefaultCoefficientProbability, sizeof(kDefaultCoefficientProbability));
     header->segmentation.absolute_delta = 1;
@@ -747,15 +736,15 @@ Vp8ControlParseResult vp8_parse_keyframe_control(const Vp8Keyframe& frame, Vp8Co
         return {Vp8ControlError::boolean_stream};
     }
 
-    header->color_space = static_cast<u8>(vp8_bool_read(&reader, 128));
-    header->clamping_type = static_cast<u8>(vp8_bool_read(&reader, 128));
+    // The colour space and the clamping type (RFC 6386 section 9.2): the reconstruction always clamps.
+    vp8_bool_read(&reader, 128);
+    vp8_bool_read(&reader, 128);
 
     Vp8SegmentationHeader& segment = header->segmentation;
     segment.enabled = static_cast<u8>(vp8_bool_read(&reader, 128));
     if (segment.enabled) {
         segment.update_map = static_cast<u8>(vp8_bool_read(&reader, 128));
-        segment.update_data = static_cast<u8>(vp8_bool_read(&reader, 128));
-        if (segment.update_data) {
+        if (vp8_bool_read(&reader, 128) != 0) {
             segment.absolute_delta = static_cast<u8>(vp8_bool_read(&reader, 128));
             for (u32 index = 0; index < 4; ++index) {
                 segment.quantizer[index] = read_optional_signed_literal(&reader, 7);
@@ -779,8 +768,7 @@ Vp8ControlParseResult vp8_parse_keyframe_control(const Vp8Keyframe& frame, Vp8Co
     filter.sharpness = static_cast<u8>(vp8_bool_read_literal(&reader, 3));
     filter.use_delta = static_cast<u8>(vp8_bool_read(&reader, 128));
     if (filter.use_delta) {
-        filter.update_delta = static_cast<u8>(vp8_bool_read(&reader, 128));
-        if (filter.update_delta) {
+        if (vp8_bool_read(&reader, 128) != 0) {
             for (u32 index = 0; index < 4; ++index) {
                 if (vp8_bool_read(&reader, 128) != 0) {
                     filter.reference_delta[index] = read_signed_literal(&reader, 6);
@@ -833,7 +821,8 @@ Vp8ControlParseResult vp8_parse_keyframe_control(const Vp8Keyframe& frame, Vp8Co
     quantization.uv_dc_delta = read_optional_signed_literal(&reader, 4);
     quantization.uv_ac_delta = read_optional_signed_literal(&reader, 4);
 
-    header->refresh_entropy_probabilities = static_cast<u8>(vp8_bool_read(&reader, 128));
+    // refresh_entropy_probs: a still image has no later frame to keep them for.
+    vp8_bool_read(&reader, 128);
 
     u32 exception_cursor = 0;
     for (u32 index = 0; index < kVp8CoefficientProbabilityCount; ++index) {
@@ -846,7 +835,6 @@ Vp8ControlParseResult vp8_parse_keyframe_control(const Vp8Keyframe& frame, Vp8Co
         }
         if (bool_read(&reader, update_probability) != 0) {
             probabilities->coefficient[index] = static_cast<u8>(vp8_bool_read_literal(&reader, 8));
-            ++header->coefficient_probability_updates;
         }
     }
 
@@ -861,14 +849,8 @@ Vp8ControlParseResult vp8_parse_keyframe_control(const Vp8Keyframe& frame, Vp8Co
     return Vp8ControlParseResult{Vp8ControlError::none};
 }
 
+// Every caller reads a fixed field of at most eight bits.
 u32 vp8_bool_read_literal(Vp8BoolReader* reader, u32 bit_count) noexcept {
-    if (!reader->ok()) {
-        return 0;
-    }
-    if (bit_count > 32) {
-        reader->error = Vp8BoolError::literal_width;
-        return 0;
-    }
     u32 value = 0;
     while (bit_count != 0 && reader->ok()) {
         value = value << 1 | vp8_bool_read(reader, 128);
@@ -877,7 +859,8 @@ u32 vp8_bool_read_literal(Vp8BoolReader* reader, u32 bit_count) noexcept {
     return value;
 }
 
-// The GPU path's whole frame: the row parser over every row, into the frame workspaces. Once per frame, around
+// The GPU path's whole frame: the row parser over every row, into the frame workspaces. The frame comes from
+// vp8_parse_keyframe, whose dimension bound keeps its macroblocks within the workspaces. Once per frame, around
 // the macroblock rows: compiled for size.
 __attribute__((minsize))
 Vp8CoefficientParseResult vp8_decode_keyframe_macroblocks(const Vp8Keyframe& frame, const Vp8ControlHeader& header,
@@ -886,15 +869,10 @@ Vp8CoefficientParseResult vp8_decode_keyframe_macroblocks(const Vp8Keyframe& fra
                                                           Vp8CoefficientWorkspace* coefficients) noexcept {
     const u32 columns = (static_cast<u32>(frame.width) + 15u) / 16u;
     const u32 rows = (static_cast<u32>(frame.height) + 15u) / 16u;
-    if (!modes || !coefficients || columns > kVp8MacroblockDimensionMaximum || rows > kVp8MacroblockDimensionMaximum)
-        return {Vp8CoefficientError::dimensions};
     Vp8TokenContext top_context[kVp8MacroblockDimensionMaximum];
     Vp8SubblockMode above_modes[kVp8MacroblockDimensionMaximum * 4u];
     Vp8RowParser parser;
-    if (const auto started = vp8_row_parser_initialize(&parser, frame, header, {top_context, columns},
-                                                       {above_modes, columns * 4u});
-        !started.ok())
-        return started;
+    vp8_row_parser_initialize(&parser, frame, header, {top_context, columns}, {above_modes, columns * 4u});
     modes->columns = coefficients->columns = static_cast<u16>(columns);
     modes->rows = coefficients->rows = static_cast<u16>(rows);
     modes->macroblock_count = coefficients->macroblock_count = 0;
@@ -911,9 +889,6 @@ Vp8CoefficientParseResult vp8_decode_keyframe_macroblocks(const Vp8Keyframe& fra
 namespace {
 Vp8ParseResult parse_keyframe(ConstSlice<u8> payload, Vp8Keyframe* frame, u32 maximum_bytes,
                               u32 maximum_dimension, u64 maximum_pixels) noexcept {
-    if (!frame || (!payload.data && payload.count != 0)) {
-        return failure(Vp8Error::invalid_input);
-    }
     reset_value<Vp8Keyframe>(frame);
     if (payload.count > maximum_bytes) {
         return failure(Vp8Error::encoded_limit);
@@ -952,13 +927,8 @@ Vp8ParseResult parse_keyframe(ConstSlice<u8> payload, Vp8Keyframe* frame, u32 ma
     frame->first_partition = ConstSlice<u8>{payload.data + 10, first_partition_bytes};
     frame->remaining_data = ConstSlice<u8>{payload.data + static_cast<u32>(first_partition_end),
                                            payload.count - static_cast<u32>(first_partition_end)};
-    frame->payload_bytes = payload.count;
-    frame->first_partition_bytes = first_partition_bytes;
     frame->width = static_cast<u16>(width);
     frame->height = static_cast<u16>(height);
-    frame->version = version;
-    frame->horizontal_scale = static_cast<u8>(width_and_scale >> 14);
-    frame->vertical_scale = static_cast<u8>(height_and_scale >> 14);
     return Vp8ParseResult{Vp8Error::none};
 }
 } // namespace
@@ -973,26 +943,19 @@ Vp8ParseResult vp8_parse_keyframe_bounded(ConstSlice<u8> payload, u32 maximum_by
                           u64{kVp8DimensionMaximum} * kVp8DimensionMaximum);
 }
 
-// Once per frame, before the macroblock rows: compiled for size.
+// Once per frame, before the macroblock rows: compiled for size. The frame and header come from successful
+// vp8_parse_keyframe and vp8_parse_keyframe_control calls (every token partition holds at least two bytes), and
+// the contexts hold one entry per macroblock column.
 __attribute__((minsize))
-Vp8CoefficientParseResult vp8_row_parser_initialize(Vp8RowParser* parser, const Vp8Keyframe& frame,
-                                                    const Vp8ControlHeader& header,
-                                                    Slice<Vp8TokenContext> top_context,
-                                                    Slice<Vp8SubblockMode> above_modes) noexcept {
+void vp8_row_parser_initialize(Vp8RowParser* parser, const Vp8Keyframe& frame, const Vp8ControlHeader& header,
+                               Slice<Vp8TokenContext> top_context, Slice<Vp8SubblockMode> above_modes) noexcept {
     const u32 partitions = header.token_partition_count;
     const u32 columns = (static_cast<u32>(frame.width) + 15u) / 16u;
     const u32 rows = (static_cast<u32>(frame.height) + 15u) / 16u;
-    if (!parser || !frame.width || !frame.height || partitions == 0 || partitions > 8 ||
-        (partitions & (partitions - 1u)) != 0 || !top_context.data || top_context.count < columns ||
-        !above_modes.data || above_modes.count < columns * 4u || !header.macroblock_reader.ok() ||
-        header.macroblock_reader.bytes.data != frame.first_partition.data ||
-        header.macroblock_reader.bytes.count != frame.first_partition.count)
-        return {Vp8CoefficientError::invalid_input};
     reset_value<Vp8RowParser>(parser);
     parser->modes = header.macroblock_reader;
     for (u32 index = 0; index < partitions; ++index)
-        if (!vp8_bool_reader_initialize(&parser->tokens[index], header.token_partitions[index].bytes))
-            return {Vp8CoefficientError::token_initialize};
+        vp8_bool_reader_initialize(&parser->tokens[index], header.token_partitions[index].bytes);
     parser->top_context = top_context.data;
     parser->above_modes = above_modes.data;
     for (u32 column = 0; column < columns; ++column)
@@ -1002,16 +965,13 @@ Vp8CoefficientParseResult vp8_row_parser_initialize(Vp8RowParser* parser, const 
     parser->columns = columns;
     parser->rows = rows;
     parser->partitions = partitions;
-    return Vp8CoefficientParseResult{Vp8CoefficientError::none};
 }
 
+// Called once per row, with one record per macroblock column.
 Vp8CoefficientParseResult vp8_row_parser_next(Vp8RowParser* parser, const Vp8ControlHeader& header,
                                               const Vp8ProbabilityWorkspace& probabilities,
                                               Slice<Vp8MacroblockMode> modes,
                                               Slice<Vp8MacroblockCoefficients> coefficients) noexcept {
-    if (!parser || !parser->columns || parser->row >= parser->rows || !modes.data ||
-        modes.count < parser->columns || !coefficients.data || coefficients.count < parser->columns)
-        return {Vp8CoefficientError::invalid_input};
     // All macroblock headers live in the first partition, in raster order; this row's tokens come from
     // partition row % count. above_modes becomes this row's bottom subblock modes.
     WindowReader mode_reader = to_window(parser->modes);

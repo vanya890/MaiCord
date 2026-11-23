@@ -25,8 +25,7 @@ bool focus_message_composer_control(MessageComposerControl control) noexcept {
 
 bool application_composer_fill_command(Utf8View name) noexcept {
     char text[1 + 3 * 32 * 4 + 2 + 1];
-    if (!g_app.account_ui || !g_app.message_composer_scene.active || !name.data || !name.bytes ||
-        name.bytes + 2 > sizeof(text))
+    if (!g_app.account_ui || !g_app.message_composer_scene.active || !name.bytes)
         return true;
     MessageComposer& composer = g_app.message_composer;
     const u64 channel_id = g_app.account_ui->active_channel_id;
@@ -50,9 +49,7 @@ bool begin_message_reply(u64 message_id) noexcept {
     if (!g_app.account_ui || message_id == 0) {
         return false;
     }
-    const MessageStoreResult found = message_store_find(g_app.message_view.store, message_id);
-    const MessageRecord* record =
-        found.ok() ? message_store_resolve(g_app.message_view.store, found.handle) : nullptr;
+    const MessageRecord* record = message_store_find_record(g_app.message_view.store, message_id);
     if (!record || record->delivery != MessageDeliveryState::authoritative ||
         record->content_availability != MessageContentAvailability::available ||
         (record->type != 0 && record->type != 19 && record->type != 20 && record->type != 23) ||

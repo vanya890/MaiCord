@@ -8,6 +8,7 @@
 #include "maicord/ui/chat/messages/text_coordinator.hpp"
 #include "maicord/media/core/presentation_policy.hpp"
 #include "../support/counted_text_measure.hpp"
+#include "../support/test_user_bank.hpp"
 
 namespace maicord {
 namespace rich_search_probe_detail {
@@ -44,7 +45,7 @@ struct Fixture {
     MessageRecord records[kRows]{}; u32 order[kRows]{},heights[kRows]{}; MessageHandle result_order[kRows]{};
     u64 fenwick[kRows]{}; u8 message_bytes[16384]{},rich_bytes[32768]{}; u16 rich_order[kRows]{};
     MessageRichStore rich{}; StableStorage rich_storage{}; UiVariableList list{}; MessageTimeline timeline{};
-    UserStore users{}; UserRecord user_records[2]{}; u32 user_order[2]{}; u8 user_names[1024]{};
+    UserStore users{}; TestUserBank<2, 1024> user_bank;
     MessageSearchGroup groups[kRows]{}; MessageSearchMessage summaries[kRows]{};
     MessageSearchPage page{}; DecodeScratch decode{};
     MessageTextPresentation presentation{}; MessageTextCommand commands[192]{};
@@ -65,7 +66,7 @@ inline bool resolve(void* context,u32 index,UiSearchRow* row) noexcept {
     *row = {message->channel_id,message->id,
         author ? user_store_name(f.users,*author) : utf8_literal("Unknown author"),
         utf8_literal("#general"),message_store_content(f.published,handle),utf8_literal("10/05 12:30"),
-        true,true,0,message->author_id,author ? user_store_avatar_hash(*author) : Utf8View{}};
+        true,message->author_id,author ? user_store_avatar_hash(*author) : Utf8View{}};
     return true;
 }
 inline bool accept(void* context,u32 index,const MessageSearchMessage& result) noexcept {
@@ -93,7 +94,7 @@ inline bool accept(void* context,u32 index,const MessageSearchMessage& result) n
 inline bool initialize(Fixture& f) noexcept {
     if (!message_store_initialize(&f.store,{f.records,kRows},{f.order,kRows},{f.message_bytes,sizeof(f.message_bytes)}) ||
         !message_rich_store_initialize_owned_sparse(&f.rich,&f.rich_storage,kRows,{f.rich_order,kRows},{f.rich_bytes,sizeof(f.rich_bytes)}) ||
-        !user_store_initialize(&f.users,{f.user_records,2},{f.user_order,2},{f.user_names,sizeof(f.user_names)}) ||
+        !f.user_bank.init(&f.users) ||
         !message_text_presentation_initialize(&f.presentation,{f.commands,192},{f.text_bytes,sizeof(f.text_bytes)},
             {f.styles,256},{f.semantics,128},{f.measurements,16},{f.reveals,16},{f.markdown_scratch,16384})) return false;
     constexpr auto body = utf8_literal(R"({"total_results":29,"messages":[
@@ -312,7 +313,8 @@ inline bool rich_search_ui_probe(D3D11Renderer& renderer,UiTextMeasureCache& mea
         ~Restore() noexcept {
             r.search_scene = scene; r.search_message_text = text; r.search_message_measure_cache = cache;
             r.search_message_users = users; r.focus_owner = focus; r.media_picker_scene = picker;
-            renderer_bind_popup_scene(&r,popup); r.retained_presentation.valid = false;
+            if (popup) renderer_bind_popup_scene(&r,popup);
+            r.retained_presentation.valid = false;
             content_text_retention_invalidate(&r.content_text_retention);
             message_hit_test_cache_invalidate(&r.message_hit_test);
         }
@@ -323,7 +325,7 @@ inline bool rich_search_ui_probe(D3D11Renderer& renderer,UiTextMeasureCache& mea
         return ok;
     };
     if (!require(initialize(f),1)) return false;
-    renderer.media_picker_scene = nullptr; renderer_bind_popup_scene(&renderer,nullptr); renderer.focus_owner = nullptr;
+    renderer.media_picker_scene = nullptr; renderer.focus_owner = nullptr;
     Theme theme = kDefaultTheme;
     const auto project = [&]() noexcept {
         const auto* title = ui_scene_node(*renderer.ui_scene, UiSemantic::title_bar);
@@ -375,17 +377,16 @@ inline bool rich_search_ui_probe(D3D11Renderer& renderer,UiTextMeasureCache& mea
         const auto* scene = ui_search_scene_message_scene(f.scene);
         if (!scene) return false;
         const u32 calls = f.calls,layout = f.scene.widgets.layout.revision,native_layout = scene->layout_passes,
-            prepare = scene->preparation_passes,resolve_count = scene->rebuilds,shape = text_measure_calls(&measure),
+            resolve_count = scene->rebuilds,shape = text_measure_calls(&measure),
             builds = renderer.content_text->rebuilds,raster = renderer.glyph_text.cache_builds,
             paint_upload = renderer.paint_instance_uploads,text_upload = renderer.text_instance_uploads,
-            media_upload = renderer.media_instance_uploads,draws = renderer.painted_frames,skips = renderer.unchanged_present_skips;
+            media_upload = renderer.media_instance_uploads,draws = renderer.painted_frames;
         for (u32 i = 0; i < 64; ++i) if (!project() || !probe_present(&renderer,theme)) return false;
         return f.calls == calls && f.scene.widgets.layout.revision == layout && scene->layout_passes == native_layout &&
-            scene->preparation_passes == prepare && scene->rebuilds == resolve_count && text_measure_calls(&measure) == shape &&
+            scene->rebuilds == resolve_count && text_measure_calls(&measure) == shape &&
             renderer.content_text->rebuilds == builds && renderer.glyph_text.cache_builds == raster &&
             renderer.paint_instance_uploads == paint_upload && renderer.text_instance_uploads == text_upload &&
-            renderer.media_instance_uploads == media_upload && renderer.painted_frames == draws &&
-            renderer.unchanged_present_skips - skips == 64;
+            renderer.media_instance_uploads == media_upload && renderer.painted_frames == draws;
     };
     renderer_set_dpi(&renderer,96);
     if (!require(probe_resize_surface(1000,800) && show(L"rich-search-mixed-masked.bmp"),2)) return false;

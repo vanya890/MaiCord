@@ -11,6 +11,7 @@
 // MAICORD_UI_PROBE_CAPTURE_DIR as showcase-*.bmp, at 1440x900 DIP and 1x/2x.
 #include "probe_capture.hpp"
 #include "probe_present.hpp"
+#include "../support/ui_scene_fixtures.hpp"
 #include "settings/catalog.hpp"
 #include "shell/content_page.hpp"
 #include "../../src/app/shell/app_icon.hpp"
@@ -51,6 +52,7 @@
 #include "maicord/ui/guild/context_policy.hpp"
 #include "maicord/ui/text/timestamp_format.hpp"
 #include "maicord/ui/theme/style_projection.hpp"
+#include "../support/test_user_bank.hpp"
 
 namespace maicord {
 namespace {
@@ -225,9 +227,7 @@ struct Fixture {
     PermissionOverwriteRecord overwrites[16];
     u8 names[8192];
     UserStore users;
-    UserRecord user_records[kUsers];
-    u32 user_order[kUsers];
-    u8 user_names[4096];
+    TestUserBank<kUsers, 4096> user_bank;
     char avatar_hashes[kUsers][33];
     char icon_hashes[kGuilds][33];
     GuildMemberStore members;
@@ -525,8 +525,7 @@ void build_folders(Fixture& f) noexcept {
 
 bool build_people(Fixture& f, D3D11Renderer& r) noexcept {
     bool ok =
-        user_store_initialize(&f.users, {f.user_records, kUsers}, {f.user_order, kUsers},
-                              {f.user_names, sizeof(f.user_names)}) &&
+        f.user_bank.init(&f.users) &&
         guild_member_store_initialize(&f.members, {f.member_records, kMembers}, {f.member_order, kMembers});
     for (u32 i = 0; ok && i < kPeopleCount; ++i) {
         const Person& p = kPeople[i];
@@ -1231,7 +1230,9 @@ u32 project_panel(u32 panel, UiSettingsControl* out, UiSettingsControlPresentati
 }
 bool open_settings(Fixture& f, D3D11Renderer& r, SettingsPanel shown = SettingsPanel::appearance) noexcept {
     static bool registered;
-    bool ok = registered || ui_page_registry_initialize(&f.registry, {f.pages, kSettingsPanelCount});
+    if (!registered)
+        ui_page_registry_initialize(&f.registry, {f.pages, kSettingsPanelCount});
+    bool ok = true;
     for (u32 panel = 0; ok && panel < kSettingsPanelCount; ++panel) {
         const auto& source = settings_catalog_panel(static_cast<SettingsPanel>(panel));
         // As settings_projection's ensure(): the store pages are wide hosts without a summary or rows of their own.
@@ -1251,8 +1252,8 @@ bool open_settings(Fixture& f, D3D11Renderer& r, SettingsPanel shown = SettingsP
     }
     if (!registered) {
         ok = ok && ui_settings_scene_set_presentation(&f.settings, UiSettingsPresentation::modal) &&
-             ui_settings_scene_bind_navigation(&f.settings, settings_catalog_navigation(true), 1) &&
-             ui_settings_scene_bind_palette(&f.settings, {&f, palette, 1});
+             ui_settings_scene_bind_navigation(&f.settings, settings_catalog_navigation(true), 1);
+        ui_settings_scene_bind_palette(&f.settings, {&f, palette, 1});
         if (!check(ok, "settings_registry_failed"))
             return false;
         registered = true;
@@ -1598,12 +1599,11 @@ bool open_commands(Fixture& f, D3D11Renderer& r, Utf8View title = {},
     return check(renderer_bind_popup_scene(&r, &f.popup), "picker_bind_failed");
 }
 // The popup alone; the draft stays.
-void close_popup(Fixture& f, D3D11Renderer& r) noexcept {
-    renderer_bind_popup_scene(&r, nullptr);
+void close_popup(Fixture& f) noexcept {
     popup_scene_close(&f.popup);
 }
-void close_commands(Fixture& f, D3D11Renderer& r) noexcept {
-    close_popup(f, r);
+void close_commands(Fixture& f) noexcept {
+    close_popup(f);
     message_composer_clear(&f.composer);
     f.command = {};
     g_gif_phase = g_gif_selected = 0;
@@ -1754,7 +1754,7 @@ void hero_loop(Fixture& f, D3D11Renderer& r, bool silk, float phase) noexcept {
             insert("query:");
             gif_command(f, true, 0);
             popup = Popup::none;
-            close_popup(f, r);
+            close_popup(f);
             break;
         case 60:
         case 62:
@@ -1781,7 +1781,7 @@ void hero_loop(Fixture& f, D3D11Renderer& r, bool silk, float phase) noexcept {
         case 87:
             composing = false;
             f.composer.focused = false;
-            close_commands(f, r);
+            close_commands(f);
             send_gif(f);
             query_bytes = 0;
             break;
@@ -1811,7 +1811,7 @@ void hero_loop(Fixture& f, D3D11Renderer& r, bool silk, float phase) noexcept {
             composing = false;
             popup = Popup::none;
             f.composer.focused = false;
-            close_commands(f, r);
+            close_commands(f);
             answer_release(f, release, false);
             break;
         case kAnswer:
@@ -2265,6 +2265,7 @@ bool setup(Fixture& f, D3D11Renderer& r, MessageTextPresentation& presentation) 
          popup_scene_initialize_owned(&f.popup, 32, {f.popup_widgets, 70}, {f.popup_nodes, 70});
     if (!check(ok, "scene_initialize_failed"))
         return false;
+    f.member_scene.media_cache = test_member_media_cache();
     message_composer_reset(&f.composer, g_channel, false);
     f.search_content.edit = {{}, 0, 0, true, false, false};
     f.search_content.heading = f.search_content.placeholder =
@@ -2411,7 +2412,7 @@ bool showcase_ui_probe(D3D11Renderer& r, MessageTextPresentation& presentation) 
             message_composer_insert_utf8(&f.composer, utf8_literal("/"));
             if (project(f, r) && open_commands(f, r))
                 shot(f, r, two ? L"showcase-commands@2x.bmp" : L"showcase-commands@1x.bmp");
-            close_commands(f, r);
+            close_commands(f);
         }
         if (two)
             continue;

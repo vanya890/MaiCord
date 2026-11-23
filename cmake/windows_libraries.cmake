@@ -21,7 +21,7 @@ set(maicord_sys_headers
     include/maicord/sys/gdi.hpp include/maicord/sys/winsock.hpp include/maicord/sys/crypto.hpp
     include/maicord/sys/sspi.hpp include/maicord/sys/shell.hpp include/maicord/sys/winrt.hpp
     include/maicord/sys/dxgi.hpp include/maicord/sys/d3d11.hpp include/maicord/sys/dcomp.hpp
-    include/maicord/sys/dxva.hpp include/maicord/sys/d2d1.hpp include/maicord/sys/dwrite.hpp
+    include/maicord/sys/dxva.hpp include/maicord/sys/d2d1.hpp
     include/maicord/sys/wasapi.hpp include/maicord/sys/media_foundation.hpp include/maicord/sys/tsf.hpp
     include/maicord/sys/uia.hpp include/maicord/sys/speech.hpp include/maicord/sys/spellcheck.hpp
     include/maicord/sys/webauthn.hpp include/maicord/sys/process_info.hpp include/maicord/sys/desktop_capture.hpp
@@ -97,7 +97,7 @@ endif()
 
 maicord_library(maicord_platform
     src/platform/desktop/staged_file.cpp src/platform/desktop/browser_sign_in_launcher.cpp src/platform/decode/aac_decoder.cpp
-    src/platform/audio/media_audio.cpp src/platform/audio/media_audio_ring.cpp src/platform/crypto/aead.cpp
+    src/platform/audio/media_audio.cpp src/platform/audio/media_audio_ring.cpp
     src/platform/crypto/aes_gcm.cpp
     src/platform/crypto/hkdf_sha256.cpp src/platform/crypto/p256.cpp src/platform/crypto/xchacha20_poly1305.cpp
     src/platform/net/network.cpp src/platform/net/datagram.cpp src/platform/net/file.cpp src/platform/net/socket.cpp
@@ -118,7 +118,7 @@ maicord_library(maicord_platform
         maicord_combase maicord_kernelbase)
 
 maicord_library(maicord_notification_audio src/platform/audio/notification_audio.cpp
-    src/platform/audio/notification_audio_mixer.cpp
+    src/platform/audio/notification_audio_mixer.cpp src/platform/audio/notification_audio_system.cpp
     LIBS maicord_core maicord_window_post kernel32 ole32 user32)
 maicord_library(maicord_notification_sound_assets src/app/notifications/sound_assets.cpp
     LIBS maicord_notification_pcm maicord_notification_audio kernel32)

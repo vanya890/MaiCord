@@ -178,13 +178,11 @@ u32 collect_roles(u64 guild_id, u64 user_id, u64* ids, bool* held, u32 capacity)
     const auto member_roles = guild_member_store_role_ids(g_app.account_ui->guild_member_store, *member);
     // Rank every editable role before cutting to the menu size; the store holds them by id.
     const RoleRecord* found[kGuildRoleMaximum];
+    const auto roles = chat_state_store_guild_roles(state, guild_id);
     u32 count = 0;
-    for (u32 i = 0; i < state.role_count && count < kGuildRoleMaximum; ++i) {
-        const auto& role = state.roles[i];
-        if (role.guild_id != guild_id || role.id == guild_id || role.managed || !role_editable(policy, role))
-            continue;
-        found[count++] = &role;
-    }
+    for (u32 i = 0; i < roles.count && count < kGuildRoleMaximum; ++i)
+        if (role_editable(policy, roles[i]))
+            found[count++] = &roles[i];
     heap_sort_shared(found, count,
               [](const RoleRecord* left, const RoleRecord* right) noexcept { return role_before(*left, *right); });
     count = minimum(count, minimum<u32>(capacity, kUserContextRoleItems));
@@ -768,14 +766,12 @@ bool application_user_actions_speak(Utf8View text) noexcept {
 }
 
 Utf8View application_user_note(u64 user_id, bool* loading) noexcept {
-    if (loading)
-        *loading = false;
+    *loading = false;
     auto* store = available() && user_id && user_id != self_id() ? notes() : nullptr;
     if (!store || !user_note_request(store, user_id))
         return {};
     const auto* entry = user_note_find(*store, user_id);
-    if (loading)
-        *loading = entry && (entry->state == UserNoteState::empty || entry->state == UserNoteState::loading);
+    *loading = entry && (entry->state == UserNoteState::empty || entry->state == UserNoteState::loading);
     if (entry && entry->load_pending)
         wake();
     return user_note_text(*store, user_id);
@@ -954,9 +950,8 @@ bool application_user_actions_owns_response(u64 request_id) noexcept {
     return g_state && request_id && g_state->request_id == request_id;
 }
 
+// The one caller (application_channel_overview_response) checks application_user_actions_owns_response first.
 bool application_user_actions_response(const RestClientResponse& response, Utf8View body) noexcept {
-    if (!application_user_actions_owns_response(response.request_id))
-        return true;
     auto& s = *g_state;
     const Work work = s.work;
     const u64 user = s.request_user;

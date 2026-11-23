@@ -17,7 +17,6 @@
 #include "maicord/ui/account/login_text_presentation.hpp"
 #include "../account/login/ui.hpp"
 #include "maicord/ui/voice/audio_controls.hpp"
-#include "maicord/ui/voice/video_scene.hpp"
 
 namespace maicord::app_detail {
 namespace {
@@ -191,8 +190,7 @@ void describe_channel(void*, const UiWidgetManager&, UiWidgetHandle handle, cons
         const u64 now_s = clock_unix_milliseconds() / 1'000;
         char duration[kUiVoiceDurationBytes];
         if (const u32 bytes = info && info->start_s
-                                  ? ui_voice_duration_text(now_s > info->start_s ? now_s - info->start_s : 0, duration,
-                                                           sizeof(duration))
+                                  ? ui_voice_duration_text(now_s > info->start_s ? now_s - info->start_s : 0, duration)
                                   : 0)
             g_name.add(", call duration ").add(Utf8View{duration, bytes});
     }
@@ -364,9 +362,10 @@ void describe_popup(void*, const UiWidgetManager&, UiWidgetHandle handle, const 
         info->name = popup_name(scene.kind);
         return;
     }
-    for (u32 index = 0; index < scene.rows.count; ++index) {
+    // Open writes rows[i] with source index i for each of its item_count rows; later rows are stale.
+    for (u32 index = 0; index < scene.item_count; ++index) {
         const auto& row = scene.rows[index];
-        if (!ui_widget_handle_equal(row.widget, handle) || row.source_index >= scene.item_count)
+        if (!ui_widget_handle_equal(row.widget, handle))
             continue;
         const auto& item = scene.items[row.source_index];
         info->leaf = true;
@@ -997,8 +996,7 @@ void prefix_grouped_authors(UiAccessTree* tree) noexcept {
         const u32 node = ui_access_widget_node(*tree, {&scene.widgets, row.widget});
         if (node == kUiAccessNone)
             continue;
-        const auto found = message_store_find(*scene.timeline->store, row.message_id);
-        const auto* record = found.ok() ? message_store_resolve(*scene.timeline->store, found.handle) : nullptr;
+        const auto* record = message_store_find_record(*scene.timeline->store, row.message_id);
         const auto* user = record ? user_store_find(users, record->author_id) : nullptr;
         if (!user)
             continue;
@@ -1018,7 +1016,7 @@ void build_login(UiAccessTree* tree) noexcept {
     application_login_view_state(&view);
     UiTextCommand commands[kMaximumLoginTextCommands];
     UiTextCommandStream stream;
-    if (login_view_valid(view) && ui_text_command_stream_initialize(&stream, {commands, kMaximumLoginTextCommands}) &&
+    if (ui_text_command_stream_initialize(&stream, {commands, kMaximumLoginTextCommands}) &&
         login_text_presentation_build(scene, view, application_theme(), &stream))
         for (u32 index = 0; index < stream.count; ++index)
             ui_access_attribute_text(tree, stream.storage[index].owner, stream.storage[index].text,

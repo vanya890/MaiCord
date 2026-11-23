@@ -177,7 +177,7 @@ bool visit_embed_component_member(void* opaque, JsonString name, JsonValue value
     case 0:
         node.type = json_value_to_u64(value, &number) && number < 256 ? static_cast<u32>(number) : 0;
         break;
-    case 1: node.content_seen = value.kind == JsonValueKind::string && json_value_as_string(value, &node.content); break;
+    case 1: node.content_seen = json_value_as_string(value, &node.content); break;
     case 2:
         node.components_seen = value.kind == JsonValueKind::array;
         node.components = value;
@@ -258,7 +258,7 @@ bool embed_component_description(const EmbedComponentWalk& walk, const RichText&
     for (u32 i = 0; i < walk.text_count; ++i) {
         if (i) {
             const u32 breaks = walk.paragraph_before[i] ? 2u : 1u;
-            if (!output.data || *used + breaks > output.count ||
+            if (*used + breaks > output.count ||
                 *used - begin + breaks > kRichEmbedDescriptionMaximumBytes) {
                 *text.truncations |= gateway_message_rich_truncated_text;
                 break;
@@ -270,7 +270,7 @@ bool embed_component_description(const EmbedComponentWalk& walk, const RichText&
         if (!bounded_string(walk.texts[i], kRichEmbedDescriptionMaximumBytes - (*used - begin), text, &piece))
             return false;
     }
-    if (*used > begin && output.data)
+    if (*used > begin)
         *description = {output.data + begin, *used - begin};
     return true;
 }
@@ -912,10 +912,12 @@ GatewayEventDecodeResult decode_components(JsonValue array, const JsonIndexedDoc
             // attachment:// names resolve against the message's files.
             if (destination.url.bytes != 0 && !rich_url_valid(destination.url, true))
                 return decode_failure(GatewayEventDecodeError::invalid_data, indirect_url.source_offset);
-            // Media items reuse accent_color for their size: width << 16 | height.
+            // Media items reuse accent_color for their size: width << 16 | height. It is no colour then.
             if ((destination.type == gateway_component_thumbnail || destination.type == gateway_component_gallery_item) &&
-                url.width && url.height)
+                url.width && url.height) {
                 destination.accent_color = url.width << 16 | url.height;
+                destination.has_accent_color = false;
+            }
         }
         if ((parsed.seen & component_seen_children) != 0 &&
             !queue_component_children(parsed.children, scratch, maximum_depth, capacity, destination_index, 0,

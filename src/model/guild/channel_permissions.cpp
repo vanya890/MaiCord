@@ -51,13 +51,13 @@ void self_permission_scope(const ChatStateStore& store, const GuildRecord& guild
     // drops the owner's exemption.
     const bool viewing = chat_state_store_viewing_as(store, guild.id);
     u32 count = 0;
-    const RoleRun run = guild_role_run(store, guild.id);
-    for (u32 index = run.first; index < run.end && count < kGuildRoleMaximum; ++index) {
-        const RoleRecord& role = store.roles[index];
-        if (role.guild_id == guild.id && role.id != guild.id && (viewing ? role.viewing : role.self_assigned))
+    scope->guild = chat_state_store_permission_guild(store, guild.id);
+    const auto roles = scope->guild.roles;
+    for (u32 index = 0; index < roles.count && count < kGuildRoleMaximum; ++index) {
+        const RoleRecord& role = roles[index];
+        if (role.id != guild.id && (viewing ? role.viewing : role.self_assigned))
             scope->role_ids[count++] = role.id;
     }
-    scope->guild = chat_state_store_permission_guild(store, guild.id);
     if (viewing)
         scope->guild.owner_id = 0;
     scope->member = {store.self_user_id, {scope->role_ids, count}, 0,
@@ -137,29 +137,21 @@ void recount_guild_activity(ChatStateStore* store, GuildRecord* guild) noexcept 
 
 } // namespace
 
-bool chat_state_store_bind_permissions_reserved(ChatStateStore* store, Slice<RoleRecord> roles,
-                                                   Slice<PermissionOverwriteRecord> overwrites,
-                                                   PermissionReserve reserve,
-                                                   void* context) noexcept {
-    if (!store || !store->guilds || !store->channels || !roles.data || roles.count == 0 ||
-        roles.count > 65'535 || !overwrites.data || overwrites.count == 0 || overwrites.count > 65'535 ||
-        !reserve || store->roles || store->overwrites || store->role_count || store->overwrite_count ||
-        store->permission_reserve || store->permission_reserve_context || store->role_backed_count ||
-        store->overwrite_backed_count)
-        return false;
+// The one caller (account_permission_storage_initialize) binds a fresh store once, to its two reserved banks of
+// 65,535 rows each with its reserve callback.
+void chat_state_store_bind_permissions_reserved(ChatStateStore* store, Slice<RoleRecord> roles,
+                                                Slice<PermissionOverwriteRecord> overwrites,
+                                                PermissionReserve reserve, void* context) noexcept {
     store->roles = roles.data;
     store->overwrites = overwrites.data;
     store->role_capacity = roles.count;
     store->overwrite_capacity = overwrites.count;
     store->permission_reserve = reserve;
     store->permission_reserve_context = context;
-    return true;
 }
 
 bool chat_state_store_prepare_permissions(ChatStateStore* store, u32 required_roles,
                                              u32 required_overwrites) noexcept {
-    if (!store)
-        return false;
     // Without installed permission backing, only an empty store is valid.
     if (!store->roles && !store->overwrites)
         return !store->permission_reserve && !store->permission_reserve_context && !store->role_count &&
@@ -575,7 +567,7 @@ bool chat_state_store_can_replace_channel_overwrites(const ChatStateStore& store
 }
 
 void chat_state_store_remove_guild_roles(ChatStateStore* store, u64 guild_id) noexcept {
-    if (!store || guild_id == 0) {
+    if (guild_id == 0) {
         return;
     }
     // A replacement role table cannot retain authority for assignments that
@@ -599,7 +591,7 @@ void chat_state_store_remove_guild_roles(ChatStateStore* store, u64 guild_id) no
 }
 
 bool chat_state_store_remove_role(ChatStateStore* store, u64 guild_id, u64 role_id) noexcept {
-    if (!store || guild_id == 0 || role_id == 0) {
+    if (guild_id == 0 || role_id == 0) {
         return false;
     }
     if (!store->roles) {
@@ -620,7 +612,7 @@ bool chat_state_store_remove_role(ChatStateStore* store, u64 guild_id, u64 role_
 
 bool chat_state_store_set_self_roles(ChatStateStore* store, u64 guild_id, u64 owner_id,
                                         u64 self_user_id, ConstSlice<u64> role_ids) noexcept {
-    if (!store || guild_id == 0 || owner_id == 0 || self_user_id == 0 ||
+    if (guild_id == 0 || owner_id == 0 || self_user_id == 0 ||
         role_ids.count > kGuildRoleMaximum || (!role_ids.data && role_ids.count != 0) ||
         (store->self_user_id != 0 && store->self_user_id != self_user_id)) {
         return false;
@@ -687,7 +679,7 @@ void chat_state_store_clear_channel_overwrites(ChatStateStore* store, u64 channe
 
 bool chat_state_store_append_channel_overwrite(ChatStateStore* store, u64 channel_id,
                                                   const PermissionOverwriteInput& input) noexcept {
-    if (!store || channel_id == 0 || input.id == 0 || input.type > 1) {
+    if (channel_id == 0 || input.id == 0 || input.type > 1) {
         return false;
     }
     ChannelRecord* channel = mutable_channel(store, channel_id);
@@ -699,7 +691,6 @@ bool chat_state_store_append_channel_overwrite(ChatStateStore* store, u64 channe
     if (!channel || channel->overwrite_count == 0xFFFFu ||
         store->overwrite_count >= store->overwrite_capacity ||
         !chat_state_store_prepare_permissions(store, store->role_count, store->overwrite_count + 1)) {
-        ++store->rejected;
         return false;
     }
     u32 insert = store->overwrite_count;
@@ -733,24 +724,22 @@ bool chat_state_store_viewing_as(const ChatStateStore& store, u64 guild_id) noex
 u32 chat_state_store_view_roles(const ChatStateStore& store, u64 guild_id, Slice<u64> output) noexcept {
     if (!chat_state_store_viewing_as(store, guild_id))
         return 0;
+    const auto roles = chat_state_store_guild_roles(store, guild_id);
     u32 count = 0;
-    for (u32 index = 0; index < store.role_count && count < output.count; ++index) {
-        const RoleRecord& role = store.roles[index];
-        if (role.guild_id == guild_id && role.id != guild_id && role.viewing)
-            output[count++] = role.id;
-    }
+    for (u32 index = 0; index < roles.count && count < output.count; ++index)
+        if (roles[index].id != guild_id && roles[index].viewing)
+            output[count++] = roles[index].id;
     return count;
 }
 
 namespace {
 bool set_view(ChatStateStore* store, u64 guild_id, ConstSlice<u64> role_ids, bool active) noexcept {
-    if (!store || !guild_id || !store->roles || !chat_state_store_find_guild(*store, guild_id) ||
+    if (!guild_id || !store->roles || !chat_state_store_find_guild(*store, guild_id) ||
         !chat_state_store_find_role(*store, guild_id, guild_id))
         return false;
-    for (u32 index = 0; index < store->role_count; ++index) {
+    const RoleRun run = guild_role_run(*store, guild_id);
+    for (u32 index = run.first; index < run.end; ++index) {
         RoleRecord& role = store->roles[index];
-        if (role.guild_id != guild_id)
-            continue;
         bool viewed = active && role.id == guild_id;
         for (u32 i = 0; active && !viewed && i < role_ids.count; ++i)
             viewed = role_ids[i] == role.id;
@@ -766,7 +755,7 @@ bool chat_state_store_view_as_roles(ChatStateStore* store, u64 guild_id, ConstSl
 }
 
 bool chat_state_store_end_view_as(ChatStateStore* store, u64 guild_id) noexcept {
-    if (!store || !chat_state_store_viewing_as(*store, guild_id))
+    if (!chat_state_store_viewing_as(*store, guild_id))
         return false;
     return set_view(store, guild_id, {}, false);
 }

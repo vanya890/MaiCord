@@ -198,10 +198,13 @@ void test_cdn_response_storage(void (*check)(bool, const char*) noexcept) noexce
 
     constexpr char truncated_head[] = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n";
     constexpr u8 partial_body[]{0x11, 0x22, 0x33, 0x44};
-    bool truncated_response_retryable = valid && http_response_decoder_initialize(
-        &runtime->response, {runtime->response_input, kResponseInputBytes},
-        {runtime->response_head, kCdnMaximumResponseHeaderBytes},
-        {runtime->response_body, 1024}, kCdnMaximumResponseHeaderBytes, kCdnMaximumResponseFields);
+    bool truncated_response_retryable = valid;
+    if (truncated_response_retryable) {
+        http_response_decoder_initialize(
+            &runtime->response, {runtime->response_input, kResponseInputBytes},
+            {runtime->response_head, kCdnMaximumResponseHeaderBytes},
+            {runtime->response_body, 1024}, kCdnMaximumResponseHeaderBytes, kCdnMaximumResponseFields);
+    }
     runtime->response_callback_failed = false;
     if (truncated_response_retryable) {
         const auto head_action = response_plaintext(
@@ -226,7 +229,7 @@ void test_cdn_response_storage(void (*check)(bool, const char*) noexcept) noexce
     u64 retained = 0;
     for (u32 round = 0; valid && round < 2; ++round) {
         u32 body_bytes = body_sizes[round];
-        valid = http_response_decoder_initialize(
+        http_response_decoder_initialize(
             &runtime->response, {runtime->response_input, kResponseInputBytes},
             {runtime->response_head, kCdnMaximumResponseHeaderBytes},
             {runtime->response_body,
@@ -234,11 +237,11 @@ void test_cdn_response_storage(void (*check)(bool, const char*) noexcept) noexce
                      cdn_encoded_body_limit(round ? CdnImageType::mp4
                                                           : CdnImageType::png))},
             kCdnMaximumResponseHeaderBytes, kCdnMaximumResponseFields);
-        valid = valid && response_plaintext(runtime,
-                                            round ? actual_video_head
-                                                  : ConstSlice<u8>{reinterpret_cast<const u8*>(small_head),
-                                                                   sizeof(small_head) - 1},
-                                            false) == TlsStreamReadAction::continue_read;
+        valid = response_plaintext(runtime,
+                                   round ? actual_video_head
+                                         : ConstSlice<u8>{reinterpret_cast<const u8*>(small_head),
+                                                          sizeof(small_head) - 1},
+                                   false) == TlsStreamReadAction::continue_read;
         for (u32 offset = 0; valid && offset < body_bytes; offset += sizeof(chunk)) {
             const u32 part = minimum(static_cast<u32>(sizeof(chunk)), body_bytes - offset);
             const auto action = response_plaintext(runtime, {chunk, part}, false);
@@ -269,12 +272,11 @@ void test_cdn_response_storage(void (*check)(bool, const char*) noexcept) noexce
     }
     check(valid, "cdn_response_owner_releases_large_body_and_recommits_next_response_exactly");
     runtime->transport_ready = true;
-    runtime->connection_request_count = 1;
     runtime->transport_idle_since_ms = 500;
     retire_idle_transport(runtime, 500 + kTlsStreamIdleReuseMs - 1);
-    const bool kept = runtime->transport_ready && runtime->connection_request_count == 1;
+    const bool kept = runtime->transport_ready;
     retire_idle_transport(runtime, 500 + kTlsStreamIdleReuseMs);
-    check(kept && !runtime->transport_ready && !runtime->connection_request_count,
+    check(kept && !runtime->transport_ready,
           "cdn_idle_connection_is_retired_before_the_edge_closes_it");
     if (client.response_event)
         CloseHandle(client.response_event);
