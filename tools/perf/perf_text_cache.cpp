@@ -129,12 +129,15 @@ void report_text_cache_microbench() noexcept {
         const ShapedTextGeneration& generation = cache->generations[index];
         generations_valid = generations_valid && generation.entry_count <= kShapedTextCacheEntries &&
                             generation.glyph_count <= kShapedTextCacheGlyphs &&
+                            generation.run_count <= kShapedTextCacheRuns &&
+                            generation.decoration_count <= kShapedTextCacheDecorations &&
+                            generation.hit_count <= kShapedTextCacheHits &&
                             generation.key_byte_count <= kShapedTextCacheKeyBytes;
         entries += generation.entry_count;
         glyphs += generation.glyph_count;
         key_bytes += generation.key_byte_count;
     }
-    const bool ok = hits == kHitIterations && misses == kMissIterations &&
+    const bool ok = cache->current < 2 && hits == kHitIterations && misses == kMissIterations &&
                     inserted == kInsertIterations && generations_valid;
 
     out.s("microbench name=shaped_text_cache");
@@ -145,7 +148,7 @@ void report_text_cache_microbench() noexcept {
     out.kv("miss_ops", kMissIterations);
     out.kvf("miss_ns_op", nanoseconds_per_operation(miss_end - miss_begin, kMissIterations));
     out.kv("insert_ops", inserted);
-    out.kvf("find_insert_ns_op", nanoseconds_per_operation(insert_end - insert_begin, kInsertIterations));
+    out.kvf("find_insert_ns_op", nanoseconds_per_operation(insert_end - insert_begin, inserted));
     out.kv("live_entries", entries);
     out.kv("live_glyphs", glyphs);
     out.kv("live_key_bytes", key_bytes);
