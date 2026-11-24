@@ -28,6 +28,14 @@ void test_history_scrollback(void (*check)(bool, const char*) noexcept) noexcept
               app_detail::message_autoscroll_surface_blocked(false, false, false, false, true) &&
               !app_detail::message_autoscroll_surface_blocked(false, false, false, false, false),
           "middle-click autoscroll yields to Friends, inbox and other covering surfaces");
+    const auto saved_autoscroll = app_detail::g_app.message_autoscroll;
+    app_detail::g_app.message_autoscroll = {};
+    app_detail::g_app.message_autoscroll.active = true;
+    app_detail::g_app.message_autoscroll.pointer_y = 24.0f;
+    check(app_detail::message_autoscroll_pointer(80.0f, 96.0f) &&
+              app_detail::g_app.message_autoscroll.pointer_y == 96.0f,
+          "an active middle-click autoscroll claims pointer motion and updates its anchor displacement");
+    app_detail::g_app.message_autoscroll = saved_autoscroll;
     MessageRecord records[6]{}; u32 order[6]{}, heights[6]{}; u64 sums[6]{}; u8 text[512]{};
     MessageStore store{}; UiVariableList list{}; MessageTimeline timeline{};
     const u32 row = ui_extent_units(300.0f);
