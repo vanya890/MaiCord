@@ -236,7 +236,8 @@ bool application_startup_shell_apply() noexcept {
         return false;
     }
     const StartupShell& shell = *owner->shell;
-    startup_shell_apply(shell, {&ui.chat_state, &ui.user_store, &ui.guild_member_store});
+    startup_shell_apply(shell, {&ui.chat_state, &ui.user_store, &ui.guild_member_store},
+                        g_app.preferences.open_friends_on_startup);
     if (!application_guild_folders_restore({shell.folders, shell.folder_bytes},
                                            {shell.expanded_folders, shell.expanded_count}))
         log_write(LogLevel::warning, "shell", "startup_shell_folders_rejected");
