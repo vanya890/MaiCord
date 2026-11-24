@@ -91,6 +91,10 @@ struct Slot {
     bool discard;
     u8 method, pattern_count, header_count;
     u8 pattern_bytes[kPatterns];
+    u8 pattern_indices[kPatterns];
+    // Per-slot pattern bits are revoked atomically while the worker may be checking redirects.
+    volatile Atomic32 revoked_patterns;
+    volatile Atomic32 cancel_requested;
     u32 generation;
     u64 owner_id, tag, gesture_until_ms;
     u32 max_response, body_bytes;
@@ -206,8 +210,10 @@ mc_status copy_headers(Slot& slot, const mc_http_request& request) noexcept {
 
 bool slot_allows(const Slot& slot, Utf8View host) noexcept {
     if (plugin_network_host_denied(host)) return false;
+    const Atomic32 revoked = read_acquire(&slot.revoked_patterns);
     for (u32 i = 0; i < slot.pattern_count; ++i)
-        if (plugin_network_pattern_matches({slot.patterns[i], slot.pattern_bytes[i]}, host)) return true;
+        if (!(revoked & (1u << i)) &&
+            plugin_network_pattern_matches({slot.patterns[i], slot.pattern_bytes[i]}, host)) return true;
     return false;
 }
 
@@ -280,6 +286,11 @@ void run(Slot& slot, UpdateHttpsTransport* https) noexcept {
         const UpdateHttpRequest request{at.host, host, {at.target, at.target_bytes}, slot.max_response, sink, &slot};
         UpdateHttpResponse response{};
         const UpdateTransportError sent = plugin_http_network_exchange(https, request, options, &response);
+        // A host can be revoked while the transport is in flight. Do not deliver its result or follow a
+        // redirect using the stale approval snapshot.
+        if (read_acquire(&slot.cancel_requested) ||
+            !slot_allows(slot, {at.origin, at.origin_bytes}))
+            return finish(slot, MC_HTTP_E_DENIED, 0);
         UpdateLog line("plugins", "plugin_http");
         line.hex("owner", slot.owner_id).host("host", host).field("status", response.status)
             .field("bytes", response.body_bytes);
@@ -446,7 +457,8 @@ mc_status plugin_http_submit(PluginBinding* binding, const mc_http_request& requ
             if (!(binding->approved_hosts & (1u << i))) continue;
             const mc_str& pattern = descriptor.network[i];
             copy_bytes(slot->patterns[slot->pattern_count], pattern.data, pattern.bytes);
-            slot->pattern_bytes[slot->pattern_count++] = static_cast<u8>(pattern.bytes);
+            slot->pattern_bytes[slot->pattern_count] = static_cast<u8>(pattern.bytes);
+            slot->pattern_indices[slot->pattern_count++] = static_cast<u8>(i);
         }
     }
     AcquireSRWLockExclusive(http->lock.native());
@@ -528,6 +540,47 @@ void plugin_http_cancel(PluginRuntime* runtime, const PluginBinding* binding, bo
             slot.state = State::done;
             write_release(&http->done, 1);
             woke = true;
+        }
+    }
+    ReleaseSRWLockExclusive(http->lock.native());
+    if (woke) event_set(http->notify);
+}
+
+void plugin_http_revoke_host(PluginRuntime* runtime, const PluginBinding* binding, u32 pattern_index) noexcept {
+    if (!runtime || !binding || pattern_index >= binding->image.descriptor->network_count) return;
+    PluginHttp* http = runtime->http;
+    if (!http) return;
+    const mc_str& revoked = binding->image.descriptor->network[pattern_index];
+    const Utf8View pattern{revoked.data, revoked.bytes};
+    bool woke = false;
+    AcquireSRWLockExclusive(http->lock.native());
+    for (u32 i = 0; i < kSlots; ++i) {
+        Slot& slot = http->slots[i];
+        if (slot.state == State::free || slot.owner_id != binding->owner_id ||
+            slot.generation != binding->generation)
+            continue;
+
+        // Remove this approval from the request's redirect policy without mutating the pattern
+        // snapshot that the worker may be reading concurrently.
+        for (u32 p = 0; p < slot.pattern_count; ++p) {
+            if (slot.pattern_indices[p] == pattern_index)
+                write_release(&slot.revoked_patterns, read_acquire(&slot.revoked_patterns) | (1u << p));
+        }
+
+        const bool original_host_revoked =
+            plugin_network_pattern_matches(pattern, {slot.location.origin, slot.location.origin_bytes});
+        if (!original_host_revoked) continue;
+        if (slot.state == State::queued) {
+            slot.error = MC_HTTP_E_DENIED;
+            slot.state = State::done;
+            write_release(&http->done, 1);
+            woke = true;
+        } else if (slot.state == State::running) {
+            // Suppress completion and interrupt the active HTTPS exchange. The worker also checks the
+            // atomic cancellation flag after the exchange, so a late response cannot follow a redirect.
+            slot.discard = true;
+            write_release(&slot.cancel_requested, 1);
+            if (http->active) plugin_http_network_cancel(http->active);
         }
     }
     ReleaseSRWLockExclusive(http->lock.native());
