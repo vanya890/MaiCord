@@ -83,7 +83,7 @@ static_assert(!kDefaults.chat_font_size && !kDefaults.desaturation && kDefaults.
               !kDefaults.streamer_auto &&
               kDefaults.streamer_hide_personal && kDefaults.streamer_hide_invites && kDefaults.streamer_disable_sounds &&
               kDefaults.streamer_disable_notifications && !kDefaults.streamer_hide_window && !kDefaults.speak_messages &&
-              !kDefaults.tabs_enabled && !kDefaults.test_mode_application);
+              !kDefaults.tabs_enabled && kDefaults.open_friends_on_startup && !kDefaults.test_mode_application);
 } // namespace
 
 bool client_preferences_valid(const ClientPreferences& preferences) noexcept {
