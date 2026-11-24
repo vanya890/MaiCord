@@ -34,6 +34,19 @@ The fork README additionally documents stereo microphone input, processed microp
 | Profile decoration visibility control | Profile data and rendering include decoration fields. The upstream parity issue #34 describes a missing decoration display/toggle, but the precise expected behavior is ambiguous. | P2 | Compare the profile popout and editor against Discord; distinguish missing rendering from a missing user preference before changing code. |
 | Plugin API coverage | Upstream documents missing plugin APIs for on-demand Discord fetches and the voice panel. | P2 | Review the public SDK and permission model; design narrowly scoped, user-approved APIs rather than exposing credentials or unrestricted REST access. |
 
+### Camera transmission: implementation direction
+
+Discord's current desktop video-call documentation describes camera selection and test preview, enabling/disabling video in DMs and server voice channels, and simultaneous camera video plus screen sharing ([official Video Calls guide](https://support.discord.com/hc/en-us/articles/360041721052-Video-Calls)). The first parity milestone should cover camera selection, local preview, camera on/off, DM/server calls and concurrent Go Live. Video backgrounds can follow as a separate milestone.
+
+The existing fork already has reusable parts of the outbound video stack: voice video codec negotiation in `include/maicord/protocol/voice/video_signaling.hpp`, Go Live capture/encode/send code in `src/app/voice/go_live*.cpp`, RTP packetization and feedback in `src/app/voice/go_live_send.cpp`, and the DAVE-protected voice media path. Do not build a second codec/RTP stack until the existing path is proven unsuitable.
+
+The capture abstraction is the missing seam:
+
+- **Windows:** evaluate Media Foundation device enumeration and Source Reader capture. Microsoft documents `MFEnumDeviceSources` / `IMFActivate` and `IMFSourceReader` for camera capture ([capture overview](https://learn.microsoft.com/en-us/windows/win32/medfound/audio-video-capture-in-media-foundation), [Source Reader](https://learn.microsoft.com/en-us/windows/win32/medfound/processing-media-data-with-the-source-reader)). Keep frames in GPU textures where possible to avoid a CPU readback before the existing encoder.
+- **Linux:** reuse the existing PipeWire loading/ABI infrastructure, but add camera-node discovery and a video `pw_stream` capture path. PipeWire documents `PW_DIRECTION_INPUT` streams for consuming/capturing from a source and video stream examples ([Streams](https://docs.pipewire.org/page_streams.html), [stream API](https://pipewire.pages.freedesktop.org/pipewire/group__pw__stream.html)). Confirm portal/privacy requirements and device permissions before finalizing the UX.
+
+The capture abstraction should expose camera devices and frames independently of screen/window capture. Avoid forcing camera devices into `CaptureSourceKind`, whose current semantics and picker are specifically for Go Live screen/window selection.
+
 ## Existing feature that should not be duplicated
 
 ### System audio processing
