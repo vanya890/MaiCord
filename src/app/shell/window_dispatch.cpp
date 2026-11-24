@@ -258,6 +258,11 @@ bool chain(const WindowEvent& event, WindowEventResult* answer) noexcept {
             type == EventType::wheel)
             application_read_state_activity();
         update_keyboard_focus_visible(content);
+        // An active timeline gesture owns pointer motion before navigation, video and widget routers
+        // can consume it; otherwise the anchor never receives the new pointer position.
+        if (type == EventType::pointer_move &&
+            message_autoscroll_pointer(client_dip_x(content), client_dip_y(content)))
+            return true;
         // Typing, focus loss or another button ends a multi-click sequence.
         if (type == EventType::key_down || (type == EventType::character && !system_key) || input_focus_lost(event) ||
             input_press(event, PointerButton::right) || input_press(event, PointerButton::middle))
@@ -483,8 +488,6 @@ bool chain(const WindowEvent& event, WindowEventResult* answer) noexcept {
     case EventType::pointer_move: {
         // No handler of a pointer event changes the scale: the point in DIPs holds for the whole event.
         const UiPoint dip{client_dip_x(content), client_dip_y(content)};
-        if (message_autoscroll_pointer(dip.x, dip.y))
-            return true;
         if (application_profile_pointer(UiButtonPointerEvent::move, dip))
             return true;
         if (!g_app.renderer_ready)
