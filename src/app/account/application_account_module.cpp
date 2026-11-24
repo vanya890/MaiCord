@@ -771,6 +771,10 @@ void publish_started_account(const AccountPaths& paths, const AccountModuleStart
         if (!application_synchronize_login_view() || !synchronize_navigation_view() ||
             !synchronize_selected_channel() || !synchronize_shell_layout() || !refresh_account_text(true))
             log_write(LogLevel::warning, "shell", "startup_shell_present_failed");
+        // Selecting Home in the model does not make the Friends surface visible.
+        // Open the actual page after the sign-in view has been dismissed.
+        if (g_app.preferences.open_friends_on_startup && !application_friends_show())
+            log_write(LogLevel::warning, "shell", "startup_friends_page_open_failed");
         application_trace_load_stage("startup_shell_released");
         MAICORD_PERF_MARK("startup_shell_released");
     }
