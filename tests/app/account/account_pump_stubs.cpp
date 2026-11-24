@@ -157,6 +157,7 @@ AccountModuleStatus WINAPI pump(void*, u64) noexcept {
 }
 void reset_counts() noexcept {
     refreshes = forced = history_calls = stops = login_returns = order = 0;
+    friends_show_calls = 0;
     scoped_read_syncs = scoped_read_menu_refreshes = 0;
     scoped_read_menu_ok = true;
     order_ok = navigation_ok = history_ok = true;
