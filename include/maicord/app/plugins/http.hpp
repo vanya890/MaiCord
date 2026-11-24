@@ -32,6 +32,8 @@ u32 plugin_http_deliver(PluginRuntime*) noexcept;
 // Requests of the binding that have not run yet fail with MC_HTTP_E_DENIED (a host was revoked) or are
 // dropped (disabled: drop = true); running ones finish and are discarded.
 void plugin_http_cancel(PluginRuntime*, const PluginBinding*, bool drop) noexcept;
+// Revokes one declared host pattern for queued and in-flight requests of a binding.
+void plugin_http_revoke_host(PluginRuntime*, const PluginBinding*, u32 pattern_index) noexcept;
 // Stops the worker and frees the broker (plugin_runtime_close).
 void plugin_http_close(PluginRuntime*) noexcept;
 
