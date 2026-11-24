@@ -108,9 +108,6 @@ E exchange(UpdateHttpsTransport* t, const UpdateHttpRequest& request, UpdateHttp
     if (!tls_stream_initialize(&t->stream, t->host,
                                {{t->encrypted, sizeof(t->encrypted)}, {t->token, sizeof(t->token)}, {t->record, sizeof(t->record)}}))
         return E::invalid_input;
-    if (options.address_filter &&
-        !tls_stream_set_address_filter(&t->stream, options.address_filter, options.address_filter_context))
-        return E::invalid_input;
     E error = drive(t, tls_stream_begin_connect(&t->stream, &t->loop), TlsStreamEventKind::ready, nullptr);
     if (error != E::none) return error;
     const ConstSlice<u8> spans[]{{head.bytes, n}, options.body};
