@@ -64,7 +64,8 @@ void test_client_preferences(void (*check)(bool, const char*) noexcept) noexcept
                          client_preferences_equal(value, decoded);
         }
     check(round_trip && defaults.open_friends_on_startup,
-          "preferences: themes, volumes, gradient profiles, title tabs and Friends-on-startup round trip; Friends is the default");
+          "preferences: themes, volumes, gradient profiles, title tabs and "
+          "Friends-on-startup round trip; Friends is the default");
     auto solid = defaults;
     solid.theme = ClientTheme::custom_gradient;
     solid.gradient = {{0x00e0ff, 0, 0, 0, 0}, 271, 1, 100, BackgroundEffect::comets, 20, 22, 30};
