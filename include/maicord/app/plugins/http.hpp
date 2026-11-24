@@ -29,8 +29,7 @@ mc_status plugin_http_submit(PluginBinding*, const mc_http_request&, u64 tag) no
 HANDLE plugin_http_notification(PluginRuntime*) noexcept;
 // Delivers every finished request to its plugin's completion hook. Returns how many were delivered.
 u32 plugin_http_deliver(PluginRuntime*) noexcept;
-// Requests of the binding that have not run yet fail with MC_HTTP_E_DENIED (a host was revoked) or are
-// dropped (disabled: drop = true); running ones finish and are discarded.
+// Binding requests are dropped when disabled (drop = true); host revocation uses the scoped operation below.
 void plugin_http_cancel(PluginRuntime*, const PluginBinding*, bool drop) noexcept;
 // Revokes one declared host pattern for queued and in-flight requests of a binding.
 void plugin_http_revoke_host(PluginRuntime*, const PluginBinding*, u32 pattern_index) noexcept;
