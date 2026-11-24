@@ -47,6 +47,11 @@ jobs:
           git remote add upstream https://github.com/maj113/MaiCord.git
           git fetch --no-tags upstream "$UPSTREAM_BRANCH"
 
+          if git merge-base --is-ancestor FETCH_HEAD HEAD; then
+            echo "::notice::Upstream maj113/MaiCord:$UPSTREAM_BRANCH is already included in master; no pull request is needed."
+            exit 0
+          fi
+
           if ! git merge --no-edit --no-ff -X ours FETCH_HEAD; then
             git status --short
             echo "::error::Upstream merge has unresolved conflicts. No branch was pushed."
