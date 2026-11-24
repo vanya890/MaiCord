@@ -85,6 +85,8 @@ struct Network {
     u32 contacted_count;
 };
 Network g_network;
+volatile Atomic32 g_hold_entered;
+volatile Atomic32 g_hold_release;
 
 bool header_is(const HttpsHeader& header, const char* name) noexcept {
     return ascii_equal_ignore_case(header.name, {name, length(name)});
@@ -102,6 +104,12 @@ UpdateTransportError exchange(void* context, const UpdateHttpRequest& request, c
     clear_bytes(network->target, sizeof(network->target));
     copy_bytes(network->target, request.target.data,
                request.target.count < sizeof(network->target) ? request.target.count : 0);
+    // Hold one worker exchange so the test can queue a second host and revoke the first deterministically.
+    if (utf8_equal(request.host_name, utf8_literal("api.example.com")) && request.target.count == 5 &&
+        bytes_equal(request.target.data, "/hold", 5)) {
+        write_release(&g_hold_entered, 1);
+        for (u32 spin = 0; spin < 3000 && !read_acquire(&g_hold_release); ++spin) Sleep(1);
+    }
     network->post = options.body.count != 0;
     network->body_bytes = options.body.count;
     copy_bytes(network->body, options.body.data, options.body.count < sizeof(network->body) ? options.body.count : 0);
@@ -512,6 +520,28 @@ void test_revocation(PluginRuntime* runtime, PluginBinding* binding) noexcept {
     check(state.submit_status == MC_OK && state.last_status == 200, "an approved host works again");
 }
 
+void test_scoped_revocation(PluginRuntime* runtime, PluginBinding* binding) noexcept {
+    const auto& state = *static_cast<const NetState*>(binding->ctx.state);
+    write_release(&g_hold_entered, 0);
+    write_release(&g_hold_release, 0);
+    const mc_http_request first{MC_HTTP_GET, 0, MC_S("https://api.example.com/hold"), nullptr, 0, 0, nullptr, 0, 0};
+    const mc_http_request second{MC_HTTP_GET, 0, MC_S("https://img.cdn.example.net/ok"), nullptr, 0, 0, nullptr, 0, 0};
+    const u32 completions = state.completions;
+    check(plugin_http_submit(binding, first, 201) == MC_OK, "the request to the soon-to-be-revoked host is queued");
+    bool entered = false;
+    for (u32 spin = 0; spin < 3000 && !read_acquire(&g_hold_entered); ++spin) Sleep(1);
+    entered = read_acquire(&g_hold_entered) != 0;
+    check(entered, "the first request is held in the worker before the second is queued");
+    check(plugin_http_submit(binding, second, 202) == MC_OK, "a request to another approved host remains queued");
+    check(plugin_binding_set_host(binding, 0, false), "revoking one host succeeds while both requests are pending");
+    write_release(&g_hold_release, 1);
+    const u32 delivered = pump(runtime, 1);
+    check(delivered == 1 && state.completions == completions + 1 && state.last_tag == 202 &&
+              state.last_error == MC_HTTP_OK && state.last_status == 200 && state.last_body_bytes == 4,
+          "revocation discards the matching in-flight request while the other approved host completes");
+    check(plugin_binding_set_host(binding, 0, true), "the host can be approved again after scoped cancellation");
+}
+
 void test_disable_discards(PluginRuntime* runtime) noexcept {
     PluginBinding* binding = enable(runtime);
     if (!binding) return;
@@ -837,6 +867,7 @@ void run() noexcept {
             test_queue_limits(&runtime, binding);
             test_gestures(&runtime, binding);
             test_revocation(&runtime, binding);
+            test_scoped_revocation(&runtime, binding);
             test_consent(binding);
             test_page(binding);
             check(plugin_runtime_disable(&runtime, binding), "the first plugin is disabled");
