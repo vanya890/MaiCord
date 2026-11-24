@@ -219,12 +219,24 @@ AccountMediaRequestResult execute_local_preview(AccountMediaWorkerLane* lane,
                                                 const AccountMediaWorkItem& work) noexcept {
     if (local_retired(lane))
         return request_result(AccountMediaRequestState::failed);
+    wchar_t path[kLocalDraftPreviewPathMaximum + 1]{};
+    const bool path_bytes_valid =
+        work.local_content.context
+            ? work.text_bytes == 0
+            : work.text_bytes != 0 && work.text_bytes % sizeof(wchar_t) == 0 &&
+                  work.text_bytes <= kLocalDraftPreviewPathMaximum * sizeof(wchar_t);
+    const u32 path_count = path_bytes_valid && !work.local_content.context
+                               ? static_cast<u32>(work.text_bytes / sizeof(wchar_t))
+                               : 0;
+    if (path_count)
+        copy_bytes(path, work.text, work.text_bytes);
+    const ConstSlice<wchar_t> local_path =
+        work.local_content.context || !path_bytes_valid ? ConstSlice<wchar_t>{}
+                                                        : ConstSlice<wchar_t>{path, path_count};
     const AccountMediaLocalPreviewRequest request{
         work.local_content,
         work.local_snapshot,
-        work.local_content.context ? ConstSlice<wchar_t>{}
-                                   : ConstSlice<wchar_t>{reinterpret_cast<const wchar_t*>(work.text),
-                                                         static_cast<u32>(work.text_bytes / sizeof(wchar_t))},
+        local_path,
         work.key,
         work.catalog_scope,
         work.catalog_generation,
@@ -234,10 +246,10 @@ AccountMediaRequestResult execute_local_preview(AccountMediaWorkerLane* lane,
     const bool video = media_asset_catalog_format(work.key) == MediaAttachmentFormat::mp4;
     LocalPreviewScope scope;
     scope.apartment = work.local_content.context && thread_com_enter();
-    bool valid = !work.local_content.context || scope.apartment;
+    bool valid = path_bytes_valid && (!work.local_content.context || scope.apartment);
     FileSnapshot found{};
     if (valid && !work.local_content.context) {
-        scope.file = file_open(reinterpret_cast<const wchar_t*>(work.text),
+        scope.file = file_open(path,
                                {FileAccess::read, FileCreate::existing, kFileShareRead,
                                 video ? kFileRandom : kFileSequential});
         valid = scope.file != INVALID_HANDLE_VALUE && file_snapshot_read(scope.file, &found) &&
