@@ -7,7 +7,7 @@ namespace {
 
 constexpr u32 kHitIterations = 100'000;
 constexpr u32 kMissIterations = 100'000;
-constexpr u32 kInsertIterations = 4'096;
+constexpr u32 kInsertIterations = 4'095;
 
 struct CacheFixture {
     TextGlyph glyphs[64];
@@ -82,7 +82,7 @@ void report_text_cache_microbench() noexcept {
     u64 hash = 0;
     ShapedText view{};
     CacheFixture fixture{};
-    fill(&fixture, 8, 1);
+    fill(&fixture, 16, 1);
     const bool setup = !shaped_text_cache_find(cache, base, &hash, &view) &&
                        shaped_text_cache_insert(cache, base, hash, &fixture.shaped);
     if (!setup) {
@@ -114,7 +114,7 @@ void report_text_cache_microbench() noexcept {
         request.text = {key, sizeof(key)};
         if (shaped_text_cache_find(cache, request, &hash, &view))
             continue;
-        fill(&fixture, 8, static_cast<float>(index + 2));
+        fill(&fixture, 16, static_cast<float>(index + 2));
         if (!shaped_text_cache_insert(cache, request, hash, &fixture.shaped))
             break;
         ++inserted;
@@ -136,7 +136,9 @@ void report_text_cache_microbench() noexcept {
         key_bytes += generation.key_byte_count;
     }
     const bool ok = cache->current < 2 && hits == kHitIterations && misses == kMissIterations &&
-                    inserted == kInsertIterations && generations_valid;
+                    inserted == kInsertIterations && generations_valid &&
+                    entries == 2 * kShapedTextCacheEntries &&
+                    glyphs == 2 * kShapedTextCacheGlyphs;
 
     out.s("microbench name=shaped_text_cache");
     out.kv("bytes", sizeof(ShapedTextCache));
