@@ -313,10 +313,11 @@ bool startup_shell_apply(const StartupShell& s, const StartupShellStores& stores
         if (user_appearance_upsert(&stores.users->appearance, status))
             saturating_increment(stores.users->revision);
     }
-    const bool placed = open_friends_on_startup
-                            ? chat_state_store_select_home(&state).ok()
-                            : (s.channel_id && chat_state_store_select_channel(&state, s.channel_id).ok()) ||
-                                  (s.guild_id && chat_state_store_select_pending_guild(&state, s.guild_id, s.channel_id).ok());
+    const bool placed =
+        open_friends_on_startup
+            ? chat_state_store_select_home(&state).ok()
+            : ((s.channel_id && chat_state_store_select_channel(&state, s.channel_id).ok()) ||
+               (s.guild_id && chat_state_store_select_pending_guild(&state, s.guild_id, s.channel_id).ok()));
     if (!placed) {
         state.restore_channel_id = restore_channel;
         state.restore_guild_id = restore_guild;
