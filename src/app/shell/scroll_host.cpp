@@ -278,6 +278,86 @@ bool write_surface(void*, u64 key, double offset, bool* changed) noexcept {
 }
 } // namespace
 
+bool message_autoscroll_toggle(float x, float y) noexcept {
+    if (g_app.message_autoscroll.active) {
+        message_autoscroll_stop();
+        return true;
+    }
+    UiScrollRange range{};
+    if (message_autoscroll_surface_blocked(application_inbox_active(), g_app.image_viewer.scene.active,
+                                            application_settings_active(), g_app.text_form) ||
+        !read_surface(nullptr, messages, &range) || !ui_rect_contains(range.viewport, x, y))
+        return false;
+    g_app.message_autoscroll = {};
+    g_app.message_autoscroll.anchor_y = y;
+    g_app.message_autoscroll.pointer_y = y;
+    g_app.message_autoscroll.last_tick_us = application_now_us();
+    g_app.message_autoscroll.channel_id = g_app.account_ui ? g_app.account_ui->active_channel_id : 0;
+    g_app.message_autoscroll.active = true;
+    application_request_frame();
+    return true;
+}
+
+bool message_autoscroll_pointer(float x, float y) noexcept {
+    auto& scroll = g_app.message_autoscroll;
+    if (!scroll.active)
+        return false;
+    if (scroll.pointer_y != y) {
+        scroll.pointer_y = y;
+        application_request_frame();
+    }
+    (void)x;
+    return true;
+}
+
+void message_autoscroll_stop() noexcept {
+    if (!g_app.message_autoscroll.active)
+        return;
+    g_app.message_autoscroll = {};
+    application_request_frame();
+}
+
+bool message_autoscroll_tick(u64 now_us, bool* changed) noexcept {
+    if (!changed)
+        return false;
+    *changed = false;
+    auto& scroll = g_app.message_autoscroll;
+    if (!scroll.active)
+        return true;
+    if (!g_app.account_ui || g_app.account_ui->active_channel_id != scroll.channel_id) {
+        message_autoscroll_stop();
+        return true;
+    }
+    UiScrollRange range{};
+    if (message_autoscroll_surface_blocked(application_inbox_active(), g_app.image_viewer.scene.active,
+                                            application_settings_active(), g_app.text_form) ||
+        !read_surface(nullptr, messages, &range)) {
+        message_autoscroll_stop();
+        return true;
+    }
+    if (now_us <= scroll.last_tick_us)
+        return true;
+    const u64 elapsed_us = minimum(now_us - scroll.last_tick_us, u64{50'000});
+    scroll.last_tick_us = now_us;
+    const double velocity = message_autoscroll_velocity(scroll.pointer_y - scroll.anchor_y);
+    if (velocity == 0.0)
+        return true;
+    const double exact_units = velocity * (static_cast<double>(elapsed_us) / 1'000'000.0) *
+                               range.units_per_dip + scroll.fractional_units;
+    const i64 delta_units = static_cast<i64>(exact_units);
+    scroll.fractional_units = exact_units - static_cast<double>(delta_units);
+    if (delta_units == 0)
+        return true;
+    const u64 before = g_app.message_view.timeline.scroll_units;
+    if (!scroll_message_view_by(delta_units, false))
+        return false;
+    *changed = before != g_app.message_view.timeline.scroll_units;
+    if (!*changed && ((delta_units > 0 && range.offset >= range.maximum) ||
+                      (delta_units < 0 && range.offset <= 0.0)))
+        scroll.fractional_units = 0.0;
+    return true;
+}
+
 void update_scrollbar_hover(float x, float y) noexcept {
     UiRect viewport{};
     static constexpr Surface order[] = {
@@ -543,8 +623,12 @@ bool animate_popup_scroll_from(float before) noexcept {
 bool tick_smooth_scrolls(u64 now_us) noexcept {
     const u64 message_scroll_before = g_app.message_view.timeline.scroll_units;
     bool changed = false;
-    if (!ui_scroll_host_tick(&g_app.scroll_host, now_us, &changed))
+    if (!message_autoscroll_tick(now_us, &changed))
         return false;
+    bool host_changed = false;
+    if (!ui_scroll_host_tick(&g_app.scroll_host, now_us, &host_changed))
+        return false;
+    changed = changed || host_changed;
     if (g_app.reaction_viewer.active) {
         const auto more = reaction_viewer_controller_request_more(&g_app.reaction_viewer_controller);
         if (more.ok() && more.changed) {

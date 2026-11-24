@@ -21,6 +21,23 @@ bool queue_profile_scroll(bool right, i32 delta) noexcept;
 bool handle_scroll_wheel(const WindowEvent& event) noexcept;
 bool handle_message_key(u32 key) noexcept;
 bool tick_smooth_scrolls(u64 now_us) noexcept;
+bool message_autoscroll_toggle(float x, float y) noexcept;
+bool message_autoscroll_pointer(float x, float y) noexcept;
+void message_autoscroll_stop() noexcept;
+bool message_autoscroll_tick(u64 now_us, bool* changed) noexcept;
+
+inline float message_autoscroll_velocity(float displacement_dips) noexcept {
+    const float distance = displacement_dips < 0.0f ? -displacement_dips : displacement_dips;
+    if (!(distance > 12.0f))
+        return 0.0f;
+    const float speed = minimum((distance - 12.0f) * 8.0f, 1000.0f);
+    return displacement_dips < 0.0f ? -speed : speed;
+}
+// The inbox popout floats above the message timeline, so autoscroll must yield to it.
+inline bool message_autoscroll_surface_blocked(bool inbox_active, bool image_viewer_active,
+                                               bool settings_active, bool text_form_active) noexcept {
+    return inbox_active || image_viewer_active || settings_active || text_form_active;
+}
 // A keyboard move or scroll-into-view already placed the rail or menu at its
 // target. With smooth scrolling on, replay that move from `before` with the
 // wheel curve (the frame loop ticks it); with it off, the jump stands.
