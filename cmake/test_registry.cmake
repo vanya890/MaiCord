@@ -3159,7 +3159,8 @@ maicord_test(MaiCordUiProbe ONLY WINDOWS WIN32 ENTRY maicord_ui_probe_entry
         tests/integration/login_browser_ui_probe.cpp tests/integration/member_paging_probe.cpp
         tests/integration/thread_members_probe.cpp tests/integration/read_state_probe.cpp
         tests/integration/text_form_probe.cpp tests/integration/application_text_form_probe.cpp
-        src/app/shell/button_input.cpp src/app/chat/composer/text_form.cpp
+        src/app/shell/button_input.cpp tests/integration/side_button_keybind_dispatch_fake.cpp
+        src/app/chat/composer/text_form.cpp
         src/app/chat/composer/text_input.cpp src/app/shell/state.cpp
         tests/integration/video_retention_probe.cpp tests/integration/video_scene_ui_probe.cpp
         tests/integration/audio_scene_ui_probe.cpp tests/integration/tooltip_ui_probe.cpp
