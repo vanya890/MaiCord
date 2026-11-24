@@ -1,5 +1,6 @@
 #include "perf_probe_internal.hpp"
 #include "../../src/render/text/shaped_text_cache.hpp"
+#include "maicord/text/fonts/session.hpp"
 
 namespace maicord::perf::perf_probe_detail {
 namespace {
