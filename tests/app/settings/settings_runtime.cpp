@@ -1939,6 +1939,13 @@ void test_settings_catalog() noexcept {
               !settings_store_write(&preferences, SettingBinding::theme_base, {false, 3}),
           "settings store: theme palettes map onto ClientTheme and reject out-of-range choices");
     preferences = client_preferences_defaults();
+    check(preferences.open_friends_on_startup &&
+              settings_store_read(preferences, SettingBinding::open_friends_on_startup, &value) && value.checked &&
+              settings_store_write(&preferences, SettingBinding::open_friends_on_startup, {false, 0}) &&
+              !preferences.open_friends_on_startup &&
+              settings_binding_backend(SettingBinding::open_friends_on_startup) == SettingBackend::local,
+          "settings store: Friends-on-startup is a persisted local preference");
+    preferences = client_preferences_defaults();
     check(settings_store_write(&preferences, SettingBinding::developer_mode, {true, 0}) && preferences.developer_mode &&
               settings_store_write(&preferences, SettingBinding::gradient_intensity, {false, 55}) &&
               preferences.gradient.intensity == 55 && preferences.theme == ClientTheme::custom_gradient &&
@@ -1992,9 +1999,16 @@ void test_settings_catalog() noexcept {
         }
     UiSettingsSearchHit hits[8]{};
     const u32 developer = ui_settings_schema_search(schema, utf8_literal("copy id"), {hits, 8});
+    UiSettingsSearchHit startup_hits[8]{};
+    const u32 friends_startup = ui_settings_schema_search(schema, utf8_literal("friends startup"), {startup_hits, 8});
+    bool startup_found = false;
+    for (u32 i = 0; i < friends_startup && i < 8; ++i)
+        startup_found = startup_found || settings_control_id(startup_hits[i].panel, startup_hits[i].node) ==
+                                           cid("system.open_friends_on_startup");
     check(pages && panel_pages == kSettingsPanelCount && developer >= 1 &&
-              settings_control_id(hits[0].panel, hits[0].node) == cid("advanced.developer_mode"),
-          "settings catalog: sidebar lists every panel once; search finds Developer mode by its purpose");
+              settings_control_id(hits[0].panel, hits[0].node) == cid("advanced.developer_mode") &&
+              startup_found,
+          "settings catalog: sidebar lists every panel once; search finds Developer mode and Friends-on-startup");
     UiSettingsNavEntry dotted_storage[kUiSettingsNavigationMaximum]{};
     const auto dotted = settings_catalog_navigation_dotted(navigation, dotted_storage);
     u32 dots = 0;
