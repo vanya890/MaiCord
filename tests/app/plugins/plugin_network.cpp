@@ -109,7 +109,7 @@ UpdateTransportError exchange(void* context, const UpdateHttpRequest& request, c
     const bool api_host = utf8_equal(request.host_name, utf8_literal("api.example.com"));
     const bool cdn_host = utf8_equal(request.host_name, utf8_literal("img.cdn.example.net"));
     const bool held_target = (request.target.count == 5 && bytes_equal(request.target.data, "/hold", 5)) ||
-                             (request.target.count == 15 && bytes_equal(request.target.data, "/hold-redirect", 15));
+                             (request.target.count == 14 && bytes_equal(request.target.data, "/hold-redirect", 14));
     if ((api_host || cdn_host) && held_target) {
         write_release(&g_hold_entered, 1);
         for (u32 spin = 0; spin < 3000 && !read_acquire(&g_hold_release); ++spin) Sleep(1);
