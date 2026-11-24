@@ -27,25 +27,38 @@ The fork README additionally documents stereo microphone input, processed microp
 
 | Area | Current finding | Priority | Evidence / next check |
 |---|---|---:|---|
-| Sending webcam video | No camera capture implementation was found in the current capture source tree. Go Live source selection handles screen/window sources; the upstream README explicitly lists camera sending as missing. | P0 | Implement camera device discovery, capture, format conversion, encoder input, voice signaling and DAVE-protected transmission. Validate device hot-plug and camera permission failures. |
-| Middle-click autoscroll | No autoscroll mode or pointer-velocity scroll controller was found in the chat scrolling path. Existing wheel and scrollbar scrolling are present. | P1 | Add a middle-button anchor mode to the message viewport, with direction/speed based on pointer distance from the anchor; cancel on click, Escape, focus loss or capture loss. |
+| Sending webcam video | Confirmed missing end-to-end: capture API exposes screens/windows only, and the main voice connection is explicitly documented as video-receive-only. Go Live sends a screen stream on a separate connection. | P0 | Architecture and acceptance criteria recorded in [Issue #31](https://github.com/vanya890/MaiCord/issues/31); pending coordinator approval before source changes. |
+| Middle-click autoscroll | Implemented on `feature/message-middle-autoscroll`; Windows Release, core tests and app tests passed in CI. | P1 | [PR #27](https://github.com/vanya890/MaiCord/pull/27) is open as Draft; not merged. |
 | Friends page on startup | Client preferences contain `start_minimized` but no obvious persisted startup-destination preference. Upstream parity issue #33 reports that the client restores the last DM instead of opening Friends. | P2 | Trace startup navigation restoration and add an explicit, backward-compatible preference if the behavior is still present. |
-| Mouse 4 / Mouse 5 keybinds | Platform pointer translation recognizes back/forward buttons, and key labels include Mouse 4/5. The keybind recorder path is keyboard-event oriented, so end-to-end binding is not established. | P1 | Trace pointer events into the shortcut recorder and add tests for capture, persistence, conflict detection and dispatch. |
+| Mouse 4 / Mouse 5 keybinds | Input translation, labels and recording already existed; custom-key validation and foreground dispatch were missing. Fix is implemented and awaiting the latest Windows CI run. | P1 | [PR #30](https://github.com/vanya890/MaiCord/pull/30) is open as Draft; not merged. |
 | Profile decoration visibility control | Profile data and rendering include decoration fields. The upstream parity issue #34 describes a missing decoration display/toggle, but the precise expected behavior is ambiguous. | P2 | Compare the profile popout and editor against Discord; distinguish missing rendering from a missing user preference before changing code. |
 | Plugin API coverage | Upstream documents missing plugin APIs for on-demand Discord fetches and the voice panel. | P2 | Review the public SDK and permission model; design narrowly scoped, user-approved APIs rather than exposing credentials or unrestricted REST access. |
 
 ### Camera transmission: implementation direction
 
-Discord's current desktop video-call documentation describes camera selection and test preview, enabling/disabling video in DMs and server voice channels, and simultaneous camera video plus screen sharing ([official Video Calls guide](https://support.discord.com/hc/en-us/articles/360041721052-Video-Calls)). The first parity milestone should cover camera selection, local preview, camera on/off, DM/server calls and concurrent Go Live. Video backgrounds can follow as a separate milestone.
+Discord's desktop client supports camera selection and preview, video on/off in DMs and server voice channels, and camera video alongside screen sharing ([official Video Calls guide](https://support.discord.com/hc/en-us/articles/360041721052-Video-Calls)).
 
-The existing fork already has reusable parts of the outbound video stack: voice video codec negotiation in `include/maicord/protocol/voice/video_signaling.hpp`, Go Live capture/encode/send code in `src/app/voice/go_live*.cpp`, RTP packetization and feedback in `src/app/voice/go_live_send.cpp`, and the DAVE-protected voice media path. Do not build a second codec/RTP stack until the existing path is proven unsuitable.
+The current fork has a clear separation between receive and send:
 
-The capture abstraction is the missing seam:
+- `src/app/voice/connection.cpp::prepare` documents the main voice connection as video-receive-only. Its Identify request asks for the camera/video stream type so it can receive remote cameras.
+- Go Live opens a separate stream connection with the screen stream type. Its capture producer in `src/app/gateway/go_live_devices.cpp` and `src/app/gateway/go_live_stream.cpp` is screen/window-only.
+- `include/maicord/platform/capture/screen_capture.hpp` and `src/platform/capture/README.md` define only screen/window capture.
+- The main `VoiceConnection` already has video codec negotiation, `voice_connection_video` (op 12), and `voice_connection_dave_encrypt_video` APIs.
+- `GoLiveSender` already implements RTP/RTCP packetization, pacing, retransmission and feedback for encoded video.
+- `GpuStreamEncoder` explicitly states that any producer of `CaptureFrame` pictures, including a camera, can feed the same encoder. A second codec stack is unnecessary.
 
-- **Windows:** evaluate Media Foundation device enumeration and Source Reader capture. Microsoft documents `MFEnumDeviceSources` / `IMFActivate` and `IMFSourceReader` for camera capture ([capture overview](https://learn.microsoft.com/en-us/windows/win32/medfound/audio-video-capture-in-media-foundation), [Source Reader](https://learn.microsoft.com/en-us/windows/win32/medfound/processing-media-data-with-the-source-reader)). Keep frames in GPU textures where possible to avoid a CPU readback before the existing encoder.
-- **Linux:** reuse the existing PipeWire loading/ABI infrastructure, but add camera-node discovery and a video `pw_stream` capture path. PipeWire documents `PW_DIRECTION_INPUT` streams for consuming/capturing from a source and video stream examples ([Streams](https://docs.pipewire.org/page_streams.html), [stream API](https://pipewire.pages.freedesktop.org/pipewire/group__pw__stream.html)). Confirm portal/privacy requirements and device permissions before finalizing the UX.
+**Critical DAVE constraint:** Go Live's sender documents that audio and video frames share one DAVE sender nonce counter. The main-call camera sender must serialize video and microphone-audio encryption on the same voice worker; separate parallel DAVE encryption is unsafe.
 
-The capture abstraction should expose camera devices and frames independently of screen/window capture. Avoid forcing camera devices into `CaptureSourceKind`, whose current semantics and picker are specifically for Go Live screen/window selection.
+Proposed Windows-first approach (tracked in [Issue #31](https://github.com/vanya890/MaiCord/issues/31)):
+
+1. Add a camera-specific capture interface separate from `CaptureSourceKind`, which remains the screen/window picker contract.
+2. Evaluate Media Foundation device enumeration (`MFEnumDeviceSources` / `IMFActivate`) and Source Reader capture. Follow the existing dynamic-load ABI pattern used by the Windows GPU encoder so the client keeps its no-static-Media-Foundation-import policy.
+3. Prefer a D3D-compatible frame path through the Source Reader's D3D device manager. If a device only provides CPU buffers, measure a single CPU-to-GPU upload; never add a GPU-to-CPU readback.
+4. Feed the existing `GpuStreamEncoder`, reuse `GoLiveSender`, and announce/send the camera stream on the main voice connection with the existing codec, RTP and DAVE APIs.
+5. Add camera device selection, local preview, a camera toggle and a local video tile. Keep camera state independent from microphone mute and allow camera plus Go Live simultaneously.
+6. Keep the capture seam portable for a later PipeWire camera-node backend. The current phase uses Windows builds/tests only.
+
+Official API references: [Media Foundation capture](https://learn.microsoft.com/en-us/windows/win32/medfound/audio-video-capture-in-media-foundation), [Source Reader](https://learn.microsoft.com/en-us/windows/win32/medfound/processing-media-data-with-the-source-reader), [D3D device manager for Source Reader](https://learn.microsoft.com/en-us/windows/win32/medfound/mf-source-reader-d3d-manager).
 
 ## Existing feature that should not be duplicated
 
