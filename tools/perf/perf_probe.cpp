@@ -1140,6 +1140,7 @@ void probe_finish(int exit_code) noexcept {
     o.kv("heap_calls", static_cast<u64>(g_alloc.heap_alloc_calls + g_alloc.heap_realloc_calls));
     o.kv("heap_kb", static_cast<u64>(g_alloc.heap_alloc_bytes) / 1024);
     o.kv("tracked_overflow", g_tracked_overflow);
+    report_text_cache_microbench();
     o.s("\nEND\n");
     write_stdout(o.text, o.used);
 }
