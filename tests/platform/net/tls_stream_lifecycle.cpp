@@ -58,7 +58,17 @@ bool local_connect_cancel() noexcept {
         }
     }
     ok = ok && transport.connection.state == NetworkConnectionState::connected &&
-         transport.connection.receive_pending && transport.outstanding_operations == 1;
+         transport.connection.receive_pending && transport.outstanding_operations == 1 &&
+         transport.handshake_step_recorded && transport.handshake_steps >= 2 &&
+         transport.handshake_state == TlsHandshakeState::need_receive &&
+         transport.handshake_error == TlsError::none && transport.handshake_native_status != 0 &&
+         transport.last_socket_recorded && transport.last_socket_operation == NetworkOperationKind::send &&
+         transport.last_socket_succeeded && transport.last_socket_transferred != 0 &&
+         transport.client_hello_generated && transport.client_hello_sent &&
+         transport.client_hello_bytes != 0 &&
+         transport.client_hello_bytes_sent == transport.client_hello_bytes &&
+         transport.handshake_bytes_sent >= transport.client_hello_bytes &&
+         transport.handshake_bytes_received == 0;
     tls_stream_close(&transport);
     const u64 deadline = GetTickCount64() + 5000;
     while (!tls_stream_drained(&transport)) {

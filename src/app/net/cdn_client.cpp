@@ -326,6 +326,17 @@ bool retryable_transport_error(CdnClientError error) noexcept;
 bool transport_retry_allowed(const CdnClient* client, const CdnClientRuntime* runtime) noexcept;
 u32 transport_retry_delay_ms(u32 attempt, u64 request_id) noexcept;
 
+u64 pending_socket_operation(const TlsStream& transport) noexcept {
+    const u32 pending = static_cast<u32>(transport.connection.connect_pending) +
+                        static_cast<u32>(transport.connection.send_pending) +
+                        static_cast<u32>(transport.connection.receive_pending);
+    if (pending > 1) return 4; // Multiple operations.
+    if (transport.connection.connect_pending) return 1;
+    if (transport.connection.send_pending) return 2;
+    if (transport.connection.receive_pending) return 3;
+    return 0;
+}
+
 void begin_drain(CdnClient* client, CdnClientRuntime* runtime, CdnClientError error,
                  CdnHttpError http_error, u32 native_error) noexcept {
     if (runtime->draining || runtime->stopping) {
@@ -345,9 +356,36 @@ void begin_drain(CdnClient* client, CdnClientRuntime* runtime, CdnClientError er
             .field("error", static_cast<u64>(error))
             .field("http_error", static_cast<u64>(http_error))
             .field("transport_state", static_cast<u64>(runtime->transport.state))
-            .field("tls_status", static_cast<u64>(static_cast<u32>(runtime->transport.tls_status)))
+            .field("socket_state", static_cast<u64>(runtime->transport.connection.state))
+            .field("socket_pending_operation", pending_socket_operation(runtime->transport))
+            .field("socket_last_operation_recorded", runtime->transport.last_socket_recorded ? 1u : 0u)
+            .field("socket_last_operation", static_cast<u64>(runtime->transport.last_socket_operation))
+            .field("socket_last_transferred", static_cast<u64>(runtime->transport.last_socket_transferred))
+            .field("socket_last_succeeded", runtime->transport.last_socket_succeeded ? 1u : 0u)
+            .field("socket_last_native_error",
+                   static_cast<u64>(static_cast<u32>(runtime->transport.last_socket_native_error)))
+            .field("socket_connect_pending", runtime->transport.connection.connect_pending ? 1u : 0u)
+            .field("socket_send_pending", runtime->transport.connection.send_pending ? 1u : 0u)
+            .field("socket_receive_pending", runtime->transport.connection.receive_pending ? 1u : 0u)
             .field("resolver_started", runtime->transport.resolver_started ? 1u : 0u)
+            .field("resolver_pending", runtime->transport.resolver.pending ? 1u : 0u)
             .field("resolver_address_count", static_cast<u64>(runtime->transport.resolver.address_count))
+            .field("tls_status", static_cast<u64>(static_cast<u32>(runtime->transport.tls_status)))
+            .field("tls_handshake_recorded", runtime->transport.handshake_step_recorded ? 1u : 0u)
+            .field("tls_handshake_state", static_cast<u64>(runtime->transport.handshake_state))
+            .field("tls_handshake_error", static_cast<u64>(runtime->transport.handshake_error))
+            .field("tls_handshake_native_status",
+                   static_cast<u64>(static_cast<u32>(runtime->transport.handshake_native_status)))
+            .field("tls_handshake_steps", static_cast<u64>(runtime->transport.handshake_steps))
+            .field("tls_handshake_last_input_bytes", static_cast<u64>(runtime->transport.handshake_last_input_bytes))
+            .field("tls_handshake_last_consumed", static_cast<u64>(runtime->transport.handshake_last_consumed))
+            .field("tls_handshake_last_produced", static_cast<u64>(runtime->transport.handshake_last_produced))
+            .field("tls_handshake_bytes_sent", runtime->transport.handshake_bytes_sent)
+            .field("tls_handshake_bytes_received", runtime->transport.handshake_bytes_received)
+            .field("tls_client_hello_generated", runtime->transport.client_hello_generated ? 1u : 0u)
+            .field("tls_client_hello_sent", runtime->transport.client_hello_sent ? 1u : 0u)
+            .field("tls_client_hello_bytes", static_cast<u64>(runtime->transport.client_hello_bytes))
+            .field("tls_client_hello_bytes_sent", static_cast<u64>(runtime->transport.client_hello_bytes_sent))
             .field("request_bytes", static_cast<u64>(runtime->request_bytes))
             .field("committed_bytes", static_cast<u64>(runtime->committed_bytes))
             .field("response_body_bytes", static_cast<u64>(runtime->response.body_bytes))

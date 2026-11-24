@@ -163,6 +163,16 @@ bool request(Session* session, const char* text, bool pattern) noexcept {
     if (event.kind != TlsStreamEventKind::ready) {
         return false;
     }
+    check(g_session.stream.handshake_step_recorded && g_session.stream.handshake_steps >= 2 &&
+              g_session.stream.handshake_error == TlsError::none &&
+              g_session.stream.client_hello_generated && g_session.stream.client_hello_sent &&
+              g_session.stream.client_hello_bytes != 0 &&
+              g_session.stream.client_hello_bytes_sent == g_session.stream.client_hello_bytes &&
+              g_session.stream.handshake_bytes_sent >= g_session.stream.client_hello_bytes &&
+              g_session.stream.handshake_bytes_received != 0 &&
+              (g_session.stream.handshake_state == TlsHandshakeState::complete ||
+               g_session.stream.handshake_state == TlsHandshakeState::complete_and_send),
+          "TLS diagnostics account for the ClientHello and received handshake flight");
     const ConstSlice<u8> bytes{reinterpret_cast<const u8*>(text), c_string_length(text)};
     const ConstSlice<u8> spans[1]{bytes};
     event = settle(session, tls_stream_start_write(&session->stream, {spans, 1}));
