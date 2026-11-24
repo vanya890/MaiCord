@@ -31,20 +31,14 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Build identity
-        id: identity
-        shell: powershell
-        run: |
-          python -B tools/release/maicord_release.py identity --repository .
-          if ($LASTEXITCODE) { Write-Host '::warning::No build identity; building without the updater.'; exit 0 }
       - uses: ./.github/actions/setup-toolchain
       - name: Run warm and cold timing workload
         shell: powershell
         env:
-          MAICORD_UPDATE_VERSION: ${{ steps.identity.outputs.version }}
-          MAICORD_UPDATE_COMMIT: ${{ steps.identity.outputs.commit }}
-          MAICORD_PLUGIN_CATALOG_PUBLIC_KEY: ${{ vars.MAICORD_PLUGIN_CATALOG_PUBLIC_KEY }}
-          MAICORD_PLUGIN_CATALOG_NEXT_PUBLIC_KEY: ${{ vars.MAICORD_PLUGIN_CATALOG_NEXT_PUBLIC_KEY }}
+          MAICORD_UPDATE_VERSION: "0.8.3"
+          MAICORD_UPDATE_COMMIT: ${{ github.sha }}
+          MAICORD_UPDATE_REPOSITORY: ""
+          MAICORD_UPDATE_PUBLIC_KEY: ""
           MAICORD_REQUIRE_DEFLATE_CACHE: "1"
         run: |
           $ErrorActionPreference = 'Stop'
@@ -74,20 +68,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Build identity
-        id: identity
-        shell: powershell
-        run: |
-          python -B tools/release/maicord_release.py identity --repository .
-          if ($LASTEXITCODE) { Write-Host '::warning::No build identity; building without the updater.'; exit 0 }
       - uses: ./.github/actions/setup-toolchain
       - name: Sample hot functions by phase
         shell: powershell
         env:
-          MAICORD_UPDATE_VERSION: ${{ steps.identity.outputs.version }}
-          MAICORD_UPDATE_COMMIT: ${{ steps.identity.outputs.commit }}
-          MAICORD_PLUGIN_CATALOG_PUBLIC_KEY: ${{ vars.MAICORD_PLUGIN_CATALOG_PUBLIC_KEY }}
-          MAICORD_PLUGIN_CATALOG_NEXT_PUBLIC_KEY: ${{ vars.MAICORD_PLUGIN_CATALOG_NEXT_PUBLIC_KEY }}
+          MAICORD_UPDATE_VERSION: "0.8.3"
+          MAICORD_UPDATE_COMMIT: ${{ github.sha }}
+          MAICORD_UPDATE_REPOSITORY: ""
+          MAICORD_UPDATE_PUBLIC_KEY: ""
           MAICORD_REQUIRE_DEFLATE_CACHE: "1"
         run: |
           $ErrorActionPreference = 'Stop'
@@ -117,20 +105,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Build identity
-        id: identity
-        shell: powershell
-        run: |
-          python -B tools/release/maicord_release.py identity --repository .
-          if ($LASTEXITCODE) { Write-Host '::warning::No build identity; building without the updater.'; exit 0 }
       - uses: ./.github/actions/setup-toolchain
       - name: Attribute live allocations and private memory
         shell: powershell
         env:
-          MAICORD_UPDATE_VERSION: ${{ steps.identity.outputs.version }}
-          MAICORD_UPDATE_COMMIT: ${{ steps.identity.outputs.commit }}
-          MAICORD_PLUGIN_CATALOG_PUBLIC_KEY: ${{ vars.MAICORD_PLUGIN_CATALOG_PUBLIC_KEY }}
-          MAICORD_PLUGIN_CATALOG_NEXT_PUBLIC_KEY: ${{ vars.MAICORD_PLUGIN_CATALOG_NEXT_PUBLIC_KEY }}
+          MAICORD_UPDATE_VERSION: "0.8.3"
+          MAICORD_UPDATE_COMMIT: ${{ github.sha }}
+          MAICORD_UPDATE_REPOSITORY: ""
+          MAICORD_UPDATE_PUBLIC_KEY: ""
           MAICORD_REQUIRE_DEFLATE_CACHE: "1"
         run: |
           $ErrorActionPreference = 'Stop'
