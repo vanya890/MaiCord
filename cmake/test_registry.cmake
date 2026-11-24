@@ -15,6 +15,13 @@ set(maicord_app_ui_test_libs ${maicord_app_test_libs} maicord_ui_input maicord_m
 # before maicord_platform so its window service wins over the Windows backend.
 set(maicord_headless_test_libs maicord_core maicord_window_null maicord_platform maicord_protocol maicord_model maicord_app_core maicord_ui)
 set(maicord_headless_ui_test_libs ${maicord_headless_test_libs} maicord_ui_input maicord_message_runtime maicord_text)
+# The app-core test twin omits client-only shell sources. This fake satisfies the
+# side-button dispatch seam in every Windows test that links that twin.
+if(NOT MAICORD_LINUX)
+    maicord_library(maicord_test_custom_keybind_input_fake
+        tests/integration/side_button_keybind_dispatch_fake.cpp
+        LIBS maicord_core INCLUDES src/app)
+endif()
 if(MAICORD_LINUX)
     # The Linux application library (maicord_app_client) over the null window backend and the Linux services, with the
     # portable units of src/app/shell the fixtures link (the shell itself belongs to the window layer).
@@ -3159,7 +3166,8 @@ maicord_test(MaiCordUiProbe ONLY WINDOWS WIN32 ENTRY maicord_ui_probe_entry
         tests/integration/login_browser_ui_probe.cpp tests/integration/member_paging_probe.cpp
         tests/integration/thread_members_probe.cpp tests/integration/read_state_probe.cpp
         tests/integration/text_form_probe.cpp tests/integration/application_text_form_probe.cpp
-        src/app/shell/button_input.cpp src/app/chat/composer/text_form.cpp
+        src/app/shell/button_input.cpp
+        src/app/chat/composer/text_form.cpp
         src/app/chat/composer/text_input.cpp src/app/shell/state.cpp
         tests/integration/video_retention_probe.cpp tests/integration/video_scene_ui_probe.cpp
         tests/integration/audio_scene_ui_probe.cpp tests/integration/tooltip_ui_probe.cpp

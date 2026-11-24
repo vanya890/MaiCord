@@ -1,4 +1,6 @@
 #include "state.hpp"
+#include "shortcuts.hpp"
+#include "maicord/platform/window/key.hpp"
 #include "overlay_input.hpp"
 #include "../chat/composer/input.hpp"
 #include "../chat/composer/composer.hpp"
@@ -12,6 +14,16 @@
 
 namespace maicord::app_detail {
 bool application_button_pointer(const WindowEvent& input) noexcept {
+    if (input_press(input, PointerButton::back) || input_press(input, PointerButton::forward)) {
+        const bool settings_active = g_app.renderer.settings_scene && g_app.renderer.settings_scene->active;
+        const bool blocked = !g_app.renderer_ready || !g_app.account_ui || g_app.login.visible || settings_active ||
+                             g_app.popup_scene.active || g_app.reaction_viewer.active || g_app.text_form ||
+                             (g_app.renderer.profile_scene && g_app.renderer.profile_scene->active);
+        if (blocked || g_app.button_pointer_owner)
+            return settings_active;
+        const u32 code = input_press(input, PointerButton::back) ? key::xbutton1 : key::xbutton2;
+        return application_custom_keybind_input(UiInputKind::key_down, code, false);
+    }
     UiButtonPointerEvent event{};
     if (input_move(input))
         event = UiButtonPointerEvent::move;

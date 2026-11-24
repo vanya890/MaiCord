@@ -246,7 +246,8 @@ u64 checksum(const ConstSlice<u8>& record) noexcept {
     return hash64_bytes(hash, record.data + kCustomKeybindsHeaderBytes, record.count - kCustomKeybindsHeaderBytes);
 }
 inline bool standalone_key(u8 key) noexcept {
-    return (key >= key::f1 && key <= key::f24) || key == key::pause || key == key::scroll_lock;
+    return (key >= key::f1 && key <= key::f24) || key == key::pause || key == key::scroll_lock ||
+           key == key::xbutton1 || key == key::xbutton2;
 }
 // Chords every text field or Windows itself relies on; a global keybind there
 // would break typing or system commands.
@@ -453,8 +454,9 @@ CustomKeybindError custom_keybind_check(const CustomKeybinds& keybinds, CustomKe
     if (keybind.action == CustomKeybindAction::push_to_talk)
         return CustomKeybindError::invalid;
     const auto chord = keybind.chord;
+    const bool side_button = chord.key == key::xbutton1 || chord.key == key::xbutton2;
     if (!chord.key || chord.key == 0xff || (chord.modifiers & ~shortcut_modifier_mask) ||
-        shortcut_key_is_modifier(chord.key) || chord.key < key::backspace)
+        shortcut_key_is_modifier(chord.key) || (chord.key < key::backspace && !side_button))
         return CustomKeybindError::invalid;
     if (!(chord.modifiers & (shortcut_ctrl | shortcut_alt)) && !standalone_key(chord.key))
         return CustomKeybindError::needs_modifier;
