@@ -159,7 +159,7 @@ void report_text_cache_microbench() noexcept {
         out.kv("glyphs", generation.glyph_count);
         out.kv("runs", generation.run_count);
         out.kv("decorations", generation.decoration_count);
-        out.kv("hits", generation.hit_count);
+        out.kv("hit_regions", generation.hit_count);
         out.kv("key_bytes", generation.key_byte_count);
         out.s("\n");
     }
