@@ -1,13 +1,7 @@
 #include "http_network.hpp"
-#include "maicord/app/plugins/http.hpp"
 #include "maicord/core/scratch_pages.hpp"
 
 namespace maicord {
-namespace {
-bool allow_plugin_destination(void*, const NetworkAddress& address) noexcept {
-    return plugin_network_address_allowed(address);
-}
-} // namespace
 
 UpdateHttpsTransport* plugin_http_network_open() noexcept {
     auto* https = commit_pages<UpdateHttpsTransport>();
@@ -21,10 +15,7 @@ UpdateHttpsTransport* plugin_http_network_open() noexcept {
 UpdateTransportError plugin_http_network_exchange(UpdateHttpsTransport* https, const UpdateHttpRequest& request,
                                                   const HttpsExchangeOptions& options,
                                                   UpdateHttpResponse* response) noexcept {
-    HttpsExchangeOptions restricted = options;
-    restricted.address_filter = allow_plugin_destination;
-    restricted.address_filter_context = nullptr;
-    return https_exchange(https, request, restricted, response);
+    return https_exchange(https, request, options, response);
 }
 
 void plugin_http_network_cancel(UpdateHttpsTransport* https) noexcept {
