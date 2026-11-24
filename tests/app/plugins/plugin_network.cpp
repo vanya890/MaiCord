@@ -5,6 +5,7 @@
 #include "maicord/core/ascii.hpp"
 #include "maicord/core/memory.hpp"
 #include "maicord/core/time.hpp"
+#include "maicord/core/interlocked.hpp"
 #include "plugins/binding_internal.hpp"
 #include "plugins/http_network.hpp"
 #include "fake_transport.hpp"
