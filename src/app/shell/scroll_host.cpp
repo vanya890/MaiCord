@@ -284,7 +284,8 @@ bool message_autoscroll_toggle(float x, float y) noexcept {
         return true;
     }
     UiScrollRange range{};
-    if (!read_surface(nullptr, messages, &range) || !ui_rect_contains(range.viewport, x, y))
+    if (g_app.image_viewer.scene.active || application_settings_active() || g_app.text_form ||
+        !read_surface(nullptr, messages, &range) || !ui_rect_contains(range.viewport, x, y))
         return false;
     g_app.message_autoscroll = {};
     g_app.message_autoscroll.anchor_y = y;
@@ -327,7 +328,8 @@ bool message_autoscroll_tick(u64 now_us, bool* changed) noexcept {
         return true;
     }
     UiScrollRange range{};
-    if (!read_surface(nullptr, messages, &range)) {
+    if (g_app.image_viewer.scene.active || application_settings_active() || g_app.text_form ||
+        !read_surface(nullptr, messages, &range)) {
         message_autoscroll_stop();
         return true;
     }
