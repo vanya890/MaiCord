@@ -1,4 +1,4 @@
-#include "shortcuts.hpp"
+#include "shell/shortcuts.hpp"
 
 // The UI probe links button_input.cpp without the custom-keybind input unit.
 // This fake replaces src/app/shell/custom_keybind_input.cpp at link time and
