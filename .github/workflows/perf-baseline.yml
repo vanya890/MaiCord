@@ -3,6 +3,8 @@ run-name: MaiCord performance baseline (${{ github.event_name }})
 
 on:
   workflow_dispatch:
+  push:
+    branches: [perf/windows-source-baseline]
   pull_request:
     branches: [master]
     paths:
