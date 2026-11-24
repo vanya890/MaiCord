@@ -532,13 +532,20 @@ void test_scoped_revocation(PluginRuntime* runtime, PluginBinding* binding) noex
     const mc_http_request first{MC_HTTP_GET, 0, MC_S("https://api.example.com/hold"), nullptr, 0, 0, nullptr, 0, 0};
     const mc_http_request second{MC_HTTP_GET, 0, MC_S("https://img.cdn.example.net/ok"), nullptr, 0, 0, nullptr, 0, 0};
     const u32 completions = state.completions;
-    check(plugin_http_submit(binding, first, 201) == MC_OK, "the request to the soon-to-be-revoked host is queued");
+    const mc_status first_status = plugin_http_submit(binding, first, 201);
+    check(first_status == MC_OK, "the request to the soon-to-be-revoked host is queued");
+    if (first_status != MC_OK) return;
     bool entered = false;
     for (u32 spin = 0; spin < 3000 && !read_acquire(&g_hold_entered); ++spin) Sleep(1);
     entered = read_acquire(&g_hold_entered) != 0;
     check(entered, "the first request is held in the worker before the second is queued");
-    check(plugin_http_submit(binding, second, 202) == MC_OK, "a request to another approved host remains queued");
-    check(plugin_binding_set_host(binding, 0, false), "revoking one host succeeds while both requests are pending");
+    if (!entered) { write_release(&g_hold_release, 1); (void)pump(runtime, 1); return; }
+    const mc_status second_status = plugin_http_submit(binding, second, 202);
+    check(second_status == MC_OK, "a request to another approved host remains queued");
+    if (second_status != MC_OK) { write_release(&g_hold_release, 1); (void)pump(runtime, 1); return; }
+    const bool revoked = plugin_binding_set_host(binding, 0, false);
+    check(revoked, "revoking one host succeeds while both requests are pending");
+    if (!revoked) { write_release(&g_hold_release, 1); (void)pump(runtime, 2); return; }
     write_release(&g_hold_release, 1);
     const u32 delivered = pump(runtime, 1);
     check(delivered == 1 && state.completions == completions + 1 && state.last_tag == 202 &&
@@ -555,13 +562,20 @@ void test_queued_host_revocation(PluginRuntime* runtime, PluginBinding* binding)
     const mc_http_request second{MC_HTTP_GET, 0, MC_S("https://api.example.com/x"), nullptr, 0, 0, nullptr, 0, 0};
     const u32 completions = state.completions;
     const u32 requests = g_network.requests;
-    check(plugin_http_submit(binding, first, 301) == MC_OK, "an approved other-host request starts first");
+    const mc_status first_status = plugin_http_submit(binding, first, 301);
+    check(first_status == MC_OK, "an approved other-host request starts first");
+    if (first_status != MC_OK) return;
     bool entered = false;
     for (u32 spin = 0; spin < 3000 && !read_acquire(&g_hold_entered); ++spin) Sleep(1);
     entered = read_acquire(&g_hold_entered) != 0;
     check(entered, "the other-host request is held in flight");
-    check(plugin_http_submit(binding, second, 302) == MC_OK, "a request to the soon-to-be-revoked host remains queued");
-    check(plugin_binding_set_host(binding, 0, false), "revoking the queued request's host succeeds");
+    if (!entered) { write_release(&g_hold_release, 1); (void)pump(runtime, 1); return; }
+    const mc_status second_status = plugin_http_submit(binding, second, 302);
+    check(second_status == MC_OK, "a request to the soon-to-be-revoked host remains queued");
+    if (second_status != MC_OK) { write_release(&g_hold_release, 1); (void)pump(runtime, 1); return; }
+    const bool revoked = plugin_binding_set_host(binding, 0, false);
+    check(revoked, "revoking the queued request's host succeeds");
+    if (!revoked) { write_release(&g_hold_release, 1); (void)pump(runtime, 2); return; }
     const u32 denied = plugin_http_deliver(runtime);
     check(denied == 1 && state.completions == completions + 1 && state.last_tag == 302 &&
               state.last_error == MC_HTTP_E_DENIED,
@@ -581,12 +595,17 @@ void test_revoked_redirect(PluginRuntime* runtime, PluginBinding* binding) noexc
     const mc_http_request request{MC_HTTP_GET, 0, MC_S("https://img.cdn.example.net/hold-redirect"), nullptr, 0, 0,
                                   nullptr, 0, 0};
     const u32 requests = g_network.requests, completions = state.completions;
-    check(plugin_http_submit(binding, request, 401) == MC_OK, "a request to another approved host is queued");
+    const mc_status submit_status = plugin_http_submit(binding, request, 401);
+    check(submit_status == MC_OK, "a request to another approved host is queued");
+    if (submit_status != MC_OK) return;
     bool entered = false;
     for (u32 spin = 0; spin < 3000 && !read_acquire(&g_hold_entered); ++spin) Sleep(1);
     entered = read_acquire(&g_hold_entered) != 0;
     check(entered, "the redirect response is held until the host is revoked");
-    check(plugin_binding_set_host(binding, 0, false), "the redirect destination host is revoked in flight");
+    if (!entered) { write_release(&g_hold_release, 1); (void)pump(runtime, 1); return; }
+    const bool revoked = plugin_binding_set_host(binding, 0, false);
+    check(revoked, "the redirect destination host is revoked in flight");
+    if (!revoked) { write_release(&g_hold_release, 1); (void)pump(runtime, 1); return; }
     write_release(&g_hold_release, 1);
     const u32 delivered = pump(runtime, 1);
     check(delivered == 1 && state.completions == completions + 1 && state.last_tag == 401 &&
@@ -920,12 +939,18 @@ void run() noexcept {
             test_queue_limits(&runtime, binding);
             test_gestures(&runtime, binding);
             test_revocation(&runtime, binding);
-            test_queued_host_revocation(&runtime, binding);
-            test_scoped_revocation(&runtime, binding);
-            test_revoked_redirect(&runtime, binding);
             test_consent(binding);
             test_page(binding);
             check(plugin_runtime_disable(&runtime, binding), "the first plugin is disabled");
+        }
+        // Use a fresh binding so the revocation regression cases are isolated from the
+        // preceding rate-limit accounting tests and start with the descriptor's default approvals.
+        binding = enable(&runtime);
+        if (binding) {
+            test_queued_host_revocation(&runtime, binding);
+            test_scoped_revocation(&runtime, binding);
+            test_revoked_redirect(&runtime, binding);
+            check(plugin_runtime_disable(&runtime, binding), "the revocation fixture is disabled");
         }
         test_rate_limit(&runtime);
         test_translate(&runtime, root);
