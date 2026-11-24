@@ -43,7 +43,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $report = Join-Path $env:RUNNER_TEMP 'timing.txt'
-          & ./tools/perf/run_perf.ps1 -Runs 3 -RunTimeoutSeconds 60 -Raw 6>&1 2>&1 | Tee-Object -FilePath $report
+          & ./tools/perf/run_perf.ps1 -Runs 3 -RunTimeoutSeconds 60 -ReportPath $report
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           @(
             "tested_commit=$env:GITHUB_SHA"
@@ -81,7 +81,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $report = Join-Path $env:RUNNER_TEMP 'sampling.txt'
-          & ./tools/perf/run_perf.ps1 -Runs 1 -WarmOnly -Sampling -RunTimeoutSeconds 60 -Raw 6>&1 2>&1 | Tee-Object -FilePath $report
+          & ./tools/perf/run_perf.ps1 -Runs 1 -WarmOnly -Sampling -RunTimeoutSeconds 60 -ReportPath $report
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           @(
             "tested_commit=$env:GITHUB_SHA"
@@ -119,7 +119,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $report = Join-Path $env:RUNNER_TEMP 'owners.txt'
-          & ./tools/perf/run_perf.ps1 -Runs 1 -WarmOnly -Owners -RunTimeoutSeconds 60 -Raw 6>&1 2>&1 | Tee-Object -FilePath $report
+          & ./tools/perf/run_perf.ps1 -Runs 1 -WarmOnly -Owners -RunTimeoutSeconds 60 -ReportPath $report
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           @(
             "tested_commit=$env:GITHUB_SHA"
