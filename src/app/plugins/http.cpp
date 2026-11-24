@@ -119,6 +119,8 @@ struct PluginHttp {
     Waitable notify;
     // The HTTPS transport a request is using, so that close can cancel it.
     UpdateHttpsTransport* volatile active;
+    // update_https_cancel permanently poisons a transport instance; reopen it after a revoked in-flight request.
+    volatile Atomic32 transport_cancelled;
     volatile Atomic32 stopping;
     // Set, under the lock, when a slot becomes done. The UI thread clears it before it looks at the slots.
     volatile Atomic32 done;
@@ -369,10 +371,22 @@ u32 worker_main(void* parameter) noexcept {
         }
         if (https) run(*slot, https);
         else finish(*slot, MC_HTTP_E_NETWORK, 0);
+        bool reopen_transport = false;
         AcquireSRWLockExclusive(http->lock.native());
         slot->state = State::done;
+        if (read_acquire(&http->transport_cancelled)) {
+            // The exchange has fully returned; no slot can cancel this transport again until the next
+            // request is taken. Detach it under the lock, then release it outside the lock.
+            write_release(&http->transport_cancelled, 0);
+            http->active = nullptr;
+            reopen_transport = true;
+        }
         write_release(&http->done, 1);
         ReleaseSRWLockExclusive(http->lock.native());
+        if (reopen_transport && https) {
+            plugin_http_network_close(https);
+            https = nullptr;
+        }
         event_set(http->notify);
     }
     return 0;
@@ -584,7 +598,10 @@ void plugin_http_revoke_host(PluginRuntime* runtime, const PluginBinding* bindin
             // atomic cancellation flag after the exchange, so a late response cannot follow a redirect.
             slot.discard = true;
             write_release(&slot.cancel_requested, 1);
-            if (http->active) plugin_http_network_cancel(http->active);
+            if (http->active) {
+                write_release(&http->transport_cancelled, 1);
+                plugin_http_network_cancel(http->active);
+            }
         }
     }
     ReleaseSRWLockExclusive(http->lock.native());
