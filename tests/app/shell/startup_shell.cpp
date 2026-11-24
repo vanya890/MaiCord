@@ -322,6 +322,21 @@ void test_startup_shell(void (*check)(bool, const char*) noexcept) noexcept {
               !target->state.selected_channel_id && target->state.restore_channel_id == 201 &&
               target->state.restore_guild_id == 20,
           "startup shell: without its channel the saved server shows loading until READY");
+    // The preference changes only the destination: cached guilds, channels and conversations stay resident.
+    check(initialize(*target), "startup shell: Friends-on-startup fixture initializes");
+    target->state.restore_channel_id = 201;
+    target->state.restore_guild_id = 20;
+    check(startup_shell_apply(*shell, target->view(), true) && target->state.home_selected &&
+              !target->state.restore_channel_id && !target->state.restore_guild_id &&
+              target->state.guild_count == 3 && target->state.channel_count == 3 &&
+              target->state.self_user_id == kSelf,
+          "startup shell: Friends preference overrides saved destination but keeps cached shell data");
+    check(initialize(*target), "startup shell: last-location opt-out fixture initializes");
+    target->state.restore_channel_id = 201;
+    target->state.restore_guild_id = 20;
+    check(startup_shell_apply(*shell, target->view(), false) && !target->state.home_selected &&
+              target->state.selected_channel_id == 201 && target->state.selected_guild_id == 20,
+          "startup shell: opting out continues to restore the saved channel");
     release(*target);
     release(*source);
     VirtualFree(image, 0, MEM_RELEASE);

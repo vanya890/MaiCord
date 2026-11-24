@@ -43,6 +43,8 @@ void test_client_preferences(void (*check)(bool, const char*) noexcept) noexcept
             value.theme = static_cast<ClientTheme>(theme);
             value.output_volume = static_cast<u8>(volume);
             value.selected_message_sounds_enabled = (volume & 1) != 0;
+            value.tabs_enabled = (volume & 2) != 0;
+            value.open_friends_on_startup = (volume & 4) != 0;
             value.speak_messages = static_cast<u8>(volume % 3);
             value.test_mode_application = volume * 0x0123456789ull;
             value.gradient = {{0xff0000, 0x00ff00, 0x0000ff, 0x102030, 0xffffff},
@@ -61,8 +63,9 @@ void test_client_preferences(void (*check)(bool, const char*) noexcept) noexcept
                          client_preferences_decode({record, kBytes}, &decoded).ok() &&
                          client_preferences_equal(value, decoded);
         }
-    check(round_trip,
-          "preferences: all eight themes, exact volumes, five gradient stops and effects round trip");
+    check(round_trip && defaults.open_friends_on_startup,
+          "preferences: themes, volumes, gradient profiles, title tabs and "
+          "Friends-on-startup round trip; Friends is the default");
     auto solid = defaults;
     solid.theme = ClientTheme::custom_gradient;
     solid.gradient = {{0x00e0ff, 0, 0, 0, 0}, 271, 1, 100, BackgroundEffect::comets, 20, 22, 30};
@@ -133,7 +136,8 @@ void test_client_preferences(void (*check)(bool, const char*) noexcept) noexcept
         return client_preferences_decode({record, bytes}, &decoded).error == error &&
                client_preferences_equal(decoded, sentinel);
     };
-    check(reset() && record[8] == 10 && record[12] == kBytes && record[17] == 30 && record[18] == 100 &&
+    check(reset() && record[8] == 11 && record[12] == kBytes && record[17] == 30 && record[18] == 100 &&
+              record[79] == 2 &&
               byte_load_le32(record + 20) == 0x6935b8 && byte_load_le16(record + 40) == 120 &&
               record[42] == 3 && record[43] == 40,
           "preferences: portable fields use a trailing checksum without struct serialization");
@@ -167,11 +171,28 @@ void test_client_preferences(void (*check)(bool, const char*) noexcept) noexcept
     record[72] ^= 1;
     check(version9 && reject(ClientPreferencesError::checksum, 80),
           "preferences: a version 9 record migrates with the newer fields at their defaults");
+    auto version10_value = defaults;
+    version10_value.theme = ClientTheme::ocean;
+    version10_value.output_volume = 77;
+    version10_value.message_group_spacing = 4;
+    version10_value.taskbar_flash = false;
+    version10_value.tabs_enabled = true;
+    version10_value.open_friends_on_startup = false;
+    bool version10 = client_preferences_encode(version10_value, {record, kBytes}).ok();
+    byte_store_le32(record + 8, 10);
+    record[79] = 1; // Version 10 knew title tabs but had no Friends-on-startup bit.
+    checksum();
+    auto version10_expected = version10_value;
+    version10_expected.open_friends_on_startup = true;
+    version10 = version10 && client_preferences_decode({record, kBytes}, &decoded).ok() &&
+                client_preferences_equal(decoded, version10_expected);
+    check(version10, "preferences: version 10 preserves title tabs and migrates Friends-on-startup to enabled");
+    decoded = sentinel;
     reset();
     record[0] ^= 1;
     check(reject(ClientPreferencesError::format), "preferences: magic failure preserves output");
     reset();
-    record[8] = 11;
+    record[8] = 12;
     check(reject(ClientPreferencesError::version), "preferences: future version rejected");
     reset();
     record[12] = 32;
@@ -182,6 +203,10 @@ void test_client_preferences(void (*check)(bool, const char*) noexcept) noexcept
     reset();
     record[17] ^= 1;
     check(reject(ClientPreferencesError::checksum), "preferences: damaged supported value fails integrity");
+    reset();
+    record[79] = 4;
+    checksum();
+    check(reject(ClientPreferencesError::format), "preferences: unknown startup flags are rejected");
     auto attention = defaults;
     attention.taskbar_flash = false;
     attention.unread_badge = false;
