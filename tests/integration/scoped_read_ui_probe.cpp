@@ -721,6 +721,9 @@ bool application_pinned_messages_read_blocked() noexcept {
 bool application_thread_browser_read_blocked() noexcept {
     return false;
 }
+bool application_friends_active() noexcept {
+    return false;
+}
 u32 application_notification_menu_items(u64, u64, const Slice<PopupItem>&) noexcept {
     return 0;
 }
