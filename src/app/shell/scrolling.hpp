@@ -33,10 +33,10 @@ inline float message_autoscroll_velocity(float displacement_dips) noexcept {
     const float speed = minimum((distance - 12.0f) * 8.0f, 1000.0f);
     return displacement_dips < 0.0f ? -speed : speed;
 }
-// The inbox popout floats above the message timeline, so autoscroll must yield to it.
-inline bool message_autoscroll_surface_blocked(bool inbox_active, bool image_viewer_active,
+// Overlay pages cover the message timeline; autoscroll only owns the visible timeline.
+inline bool message_autoscroll_surface_blocked(bool friends_active, bool inbox_active, bool image_viewer_active,
                                                bool settings_active, bool text_form_active) noexcept {
-    return inbox_active || image_viewer_active || settings_active || text_form_active;
+    return friends_active || inbox_active || image_viewer_active || settings_active || text_form_active;
 }
 // A keyboard move or scroll-into-view already placed the rail or menu at its
 // target. With smooth scrolling on, replay that move from `before` with the

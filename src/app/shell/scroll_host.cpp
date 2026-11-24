@@ -6,6 +6,7 @@
 #include "window_events.hpp"
 #include "scrolling.hpp"
 #include "../account/profile.hpp"
+#include "../account/friends.hpp"
 #include "../account/account_presentation.hpp"
 #include "../chat/messages/history.hpp"
 #include "../chat/messages/interaction.hpp"
@@ -284,8 +285,8 @@ bool message_autoscroll_toggle(float x, float y) noexcept {
         return true;
     }
     UiScrollRange range{};
-    if (message_autoscroll_surface_blocked(application_inbox_active(), g_app.image_viewer.scene.active,
-                                            application_settings_active(), g_app.text_form) ||
+    if (message_autoscroll_surface_blocked(application_friends_active(), application_inbox_active(),
+                                            g_app.image_viewer.scene.active, application_settings_active(), g_app.text_form) ||
         !read_surface(nullptr, messages, &range) || !ui_rect_contains(range.viewport, x, y))
         return false;
     g_app.message_autoscroll = {};
@@ -329,8 +330,8 @@ bool message_autoscroll_tick(u64 now_us, bool* changed) noexcept {
         return true;
     }
     UiScrollRange range{};
-    if (message_autoscroll_surface_blocked(application_inbox_active(), g_app.image_viewer.scene.active,
-                                            application_settings_active(), g_app.text_form) ||
+    if (message_autoscroll_surface_blocked(application_friends_active(), application_inbox_active(),
+                                            g_app.image_viewer.scene.active, application_settings_active(), g_app.text_form) ||
         !read_surface(nullptr, messages, &range)) {
         message_autoscroll_stop();
         return true;

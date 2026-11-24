@@ -389,6 +389,12 @@ bool chain(const WindowEvent& event, WindowEventResult* answer) noexcept {
         if ((input_press(content) || input_release(content) || input_move(content)) &&
             application_video_pointer(content))
             return true;
+        // Give the message timeline its middle-button gesture before the
+        // generic widget router can claim a press on a message row.
+        if (type == EventType::pointer_down && input_press(event, PointerButton::middle) &&
+            g_app.renderer_ready &&
+            message_autoscroll_toggle(client_dip_x(content), client_dip_y(content)))
+            return true;
         if (application_button_pointer(content))
             return true;
     }
@@ -583,8 +589,6 @@ bool chain(const WindowEvent& event, WindowEventResult* answer) noexcept {
                 return true;
             }
         } else if (input_press(event, PointerButton::middle)) {
-            if (g_app.renderer_ready && message_autoscroll_toggle(client_dip_x(content), client_dip_y(content)))
-                return true;
             if (g_app.renderer_ready && (application_navigation_middle_click(content) ||
                                          application_plugins_message_click(content, true, 1)))
                 return true;
