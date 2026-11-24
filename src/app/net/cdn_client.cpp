@@ -34,6 +34,9 @@ inline constexpr u32 kCdnTransportIdleTimeoutMs = 10 * 1000;
 inline constexpr u32 kCdnKeepAliveCooldownMs = 60 * 1000;
 inline constexpr u32 kCdnHostCooldownCount = static_cast<u32>(CdnHost::track_art) + 1;
 inline constexpr u32 kMaximumTransportRetries = 2;
+// Every decode lane owns a separate CdnClient. A failed reused connection must
+// suppress keep-alive for the host across all of them, not just the failing lane.
+volatile LONG64 g_keep_alive_suppressed_until[kCdnHostCooldownCount]{};
 inline constexpr u32 kTransportRetryBaseDelayMs = 250;
 inline constexpr u32 kTransportRetryJitterMs = 150;
 
@@ -70,7 +73,6 @@ struct CdnClientRuntime {
     u64 idle_deadline_ms;
     u64 retry_at_ms;
     u64 transport_idle_since_ms;
-    u64 keep_alive_suppressed_until[kCdnHostCooldownCount];
     u32 allocation_bytes;
     u32 storage_committed_bytes;
     u32 response_capacity;
@@ -174,18 +176,25 @@ const wchar_t* host_wide(CdnHost host) noexcept {
     }
 }
 
-bool host_keep_alive_suppressed(const CdnClientRuntime* runtime, CdnHost host,
-                                u64 now_ms) noexcept {
+bool host_keep_alive_suppressed(CdnHost host, u64 now_ms) noexcept {
     const u32 index = static_cast<u32>(host);
     return host_wide(host) && index < kCdnHostCooldownCount &&
-           runtime->keep_alive_suppressed_until[index] > now_ms;
+           static_cast<u64>(InterlockedCompareExchange64(&g_keep_alive_suppressed_until[index], 0, 0)) > now_ms;
 }
 
-void suppress_host_keep_alive(CdnClientRuntime* runtime, CdnHost host,
-                              u64 now_ms) noexcept {
+void suppress_host_keep_alive(CdnHost host, u64 now_ms) noexcept {
     const u32 index = static_cast<u32>(host);
     if (host_wide(host) && index < kCdnHostCooldownCount) {
-        runtime->keep_alive_suppressed_until[index] = deadline_after(now_ms, kCdnKeepAliveCooldownMs);
+        const LONG64 desired = static_cast<LONG64>(deadline_after(now_ms, kCdnKeepAliveCooldownMs));
+        LONG64 observed = InterlockedCompareExchange64(&g_keep_alive_suppressed_until[index], 0, 0);
+        // Concurrent lane failures may arrive out of order. Never let an older
+        // observation shorten a newer host-wide cooldown.
+        while (observed < desired) {
+            const LONG64 previous =
+                InterlockedCompareExchange64(&g_keep_alive_suppressed_until[index], desired, observed);
+            if (previous == observed) break;
+            observed = previous;
+        }
         LogEvent("cdn_keep_alive_cooldown")
             .field("host_id", static_cast<u64>(index))
             .field("duration_ms", static_cast<u64>(kCdnKeepAliveCooldownMs))
@@ -491,7 +500,7 @@ TlsStreamReadAction response_plaintext(void* opaque, ConstSlice<u8> plaintext, b
 
 bool retryable_transport_error(CdnClientError error) noexcept {
     return error == CdnClientError::resolve || error == CdnClientError::connect ||
-           error == CdnClientError::send || error == CdnClientError::receive;
+           error == CdnClientError::tls || error == CdnClientError::send || error == CdnClientError::receive;
 }
 
 CdnClientError transport_idle_error(const CdnClientRuntime* runtime) noexcept {
@@ -529,7 +538,7 @@ void note_reused_transport_failure(CdnClientRuntime* runtime, CdnClientError err
                                    u64 now_ms) noexcept {
     if (runtime->attempt_reused_connection && runtime->retry_attempts == 0 &&
         retryable_transport_error(error))
-        suppress_host_keep_alive(runtime, runtime->command.host, now_ms);
+        suppress_host_keep_alive(runtime->command.host, now_ms);
 }
 
 bool transport_retry_allowed(const CdnClient* client, const CdnClientRuntime* runtime) noexcept {
@@ -733,7 +742,7 @@ bool finish_http_response(CdnClient* client, CdnClientRuntime* runtime, NetworkL
         runtime->command.host = redirected.host;
         runtime->attempt_reused_connection = reusable && same_host;
         runtime->force_close_connection = runtime->retry_attempts != 0 ||
-            host_keep_alive_suppressed(runtime, runtime->command.host, now_ms);
+            host_keep_alive_suppressed(runtime->command.host, now_ms);
         runtime->command.target_bytes = redirected.target_bytes;
         if (!reusable || !same_host) {
             close_transport(runtime);
@@ -763,7 +772,13 @@ bool drive_transport_event(CdnClient* client, CdnClientRuntime* runtime, Network
             }
             const CdnClientError error = transport_error(runtime, current.error);
             note_reused_transport_failure(runtime, error, now_ms);
-            begin_drain(client, runtime, error, CdnHttpError::none, current.native_error);
+            // Preserve the native TLS status when Schannel/OpenSSL fails without a socket error.
+            const u32 native_error = current.native_error != 0
+                                         ? current.native_error
+                                         : current.error == TlsStreamError::tls
+                                               ? static_cast<u32>(runtime->transport.tls_status)
+                                               : 0;
+            begin_drain(client, runtime, error, CdnHttpError::none, native_error);
             return false;
         }
         if (current.kind == TlsStreamEventKind::waiting) {
@@ -811,7 +826,7 @@ void activate_request(CdnClient* client, CdnClientRuntime* runtime, NetworkLoop*
     runtime->retry_attempts = 0;
     runtime->redirects = 0;
     retire_idle_transport(runtime, now_ms);
-    runtime->force_close_connection = host_keep_alive_suppressed(runtime, runtime->command.host, now_ms);
+    runtime->force_close_connection = host_keep_alive_suppressed(runtime->command.host, now_ms);
     runtime->logical_reused_connection = !runtime->force_close_connection && runtime->transport_ready &&
                                          runtime->transport_host == runtime->command.host &&
                                          runtime->connection_request_count != 0;
