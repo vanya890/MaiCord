@@ -27,10 +27,10 @@ The fork README additionally documents stereo microphone input, processed microp
 
 | Area | Current finding | Priority | Evidence / next check |
 |---|---|---:|---|
-| Sending webcam video | Confirmed missing end-to-end: capture API exposes screens/windows only, and the main voice connection is explicitly documented as video-receive-only. Go Live sends a screen stream on a separate connection. | P0 | Architecture and acceptance criteria recorded in [Issue #31](https://github.com/vanya890/MaiCord/issues/31); pending coordinator approval before source changes. |
-| Middle-click autoscroll | Implemented on `feature/message-middle-autoscroll`; Windows Release, core tests and app tests passed in CI. | P1 | [PR #27](https://github.com/vanya890/MaiCord/pull/27) is open as Draft; not merged. |
-| Friends page on startup | Client preferences contain `start_minimized` but no obvious persisted startup-destination preference. Upstream parity issue #33 reports that the client restores the last DM instead of opening Friends. | P2 | Trace startup navigation restoration and add an explicit, backward-compatible preference if the behavior is still present. |
-| Mouse 4 / Mouse 5 keybinds | Input translation, labels and recording already existed; custom-key validation and foreground dispatch were missing. Fix is implemented and awaiting the latest Windows CI run. | P1 | [PR #30](https://github.com/vanya890/MaiCord/pull/30) is open as Draft; not merged. |
+| Sending webcam video | Confirmed missing end-to-end: capture API exposes screens/windows only, and the main voice connection is explicitly documented as video-receive-only. Go Live sends a screen stream on a separate connection. | P0 | Architecture and acceptance criteria are recorded in [Issue #31](https://github.com/vanya890/MaiCord/issues/31). No source changes yet; coordinator review of DAVE ordering and capture integration remains required. |
+| Middle-click autoscroll | Implemented on `feature/message-middle-autoscroll`; Windows Release, core tests and app tests passed in CI. | P1 | [PR #27](https://github.com/vanya890/MaiCord/pull/27) remains open as Draft. Manual Windows interaction check and screenshot are still pending. |
+| Friends page on startup | Implemented as a default-on local preference. Client preferences v10→v11 migration preserves existing values; turning the setting off retains last-DM/server restoration. | P2 | [PR #34](https://github.com/vanya890/MaiCord/pull/34) is open as Draft. Windows CI is running; manual restart verification remains pending. |
+| Mouse 4 / Mouse 5 keybinds | Implemented and merged into `master`; Mouse 4/5 are valid standalone custom chords and foreground presses enter the existing custom/plugin dispatcher. | P1 | [PR #30](https://github.com/vanya890/MaiCord/pull/30) merged at `5ff9dd4a33556199ec4ea83963c36008f1db6b26`; Windows Release, core and app CI passed in [run 45410427198](https://github.com/vanya890/MaiCord/actions/runs/45410427198). Physical mouse verification remains a manual follow-up. |
 | Profile decoration visibility control | Profile data and rendering include decoration fields. The upstream parity issue #34 describes a missing decoration display/toggle, but the precise expected behavior is ambiguous. | P2 | Compare the profile popout and editor against Discord; distinguish missing rendering from a missing user preference before changing code. |
 | Plugin API coverage | Upstream documents missing plugin APIs for on-demand Discord fetches and the voice panel. | P2 | Review the public SDK and permission model; design narrowly scoped, user-approved APIs rather than exposing credentials or unrestricted REST access. |
 
@@ -92,12 +92,11 @@ The inherited upstream client targets Windows and Linux/Wayland. macOS, mobile c
 
 ## Recommended implementation order
 
-1. **Camera transmission** — largest user-visible functional gap; first perform a focused architecture/compatibility study of capture APIs, video codecs, voice signaling and DAVE.
-2. **Middle-click autoscroll** — small, self-contained desktop interaction improvement.
-3. **Mouse 4 / Mouse 5 bindings** — complete the already partially present input plumbing.
-4. **Friends-on-startup preference** — low-risk navigation preference, after confirming current startup behavior.
-5. **Plugin API expansion** — design and threat-model first; implement only the smallest useful capability set.
-6. **Profile decoration behavior** — resolve the ambiguous requirement through UI comparison before coding.
+1. **Camera transmission** — largest user-visible functional gap; review the Issue #31 architecture, then implement capture, DAVE-serialized video send and UI in Windows-first stages.
+2. **Middle-click autoscroll** — implementation and CI are complete; obtain the physical Windows interaction check before merge.
+3. **Friends-on-startup preference** — implementation and migration tests are in PR #34; finish Windows CI and restart verification.
+4. **Plugin API expansion** — design and threat-model first; implement only the smallest useful capability set.
+5. **Profile decoration behavior** — resolve the ambiguous requirement through UI comparison before coding. Mouse 4/5 is already merged and removed from the active backlog.
 
 ## Validation policy
 
