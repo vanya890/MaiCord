@@ -2,6 +2,7 @@
 #include "maicord/sys/d3d11.hpp"
 #include "maicord/sys/process_info.hpp"
 #include "maicord/core/win32_exception.hpp"
+#include "../../src/render/text/shaped_text_cache.hpp"
 
 namespace maicord::perf {
 namespace perf_probe_detail {
@@ -1013,6 +1014,28 @@ namespace perf_probe_detail {
 void report_account_ui_fields() noexcept {
     if (!g_app.account_ui)
         return;
+    const ShapedTextCache* const shaped_cache = g_app.renderer.shaped_text_cache;
+    g_fields.s("shaped_cache");
+    g_fields.kv("present", shaped_cache ? 1 : 0);
+    if (shaped_cache) {
+        g_fields.kv("bytes", sizeof(ShapedTextCache));
+        g_fields.kv("current", shaped_cache->current);
+        g_fields.s("\n");
+        for (u32 index = 0; index < 2; ++index) {
+            const ShapedTextGeneration& generation = shaped_cache->generations[index];
+            g_fields.s("shaped_cache_generation");
+            g_fields.kv("index", index);
+            g_fields.kv("entries", generation.entry_count);
+            g_fields.kv("glyphs", generation.glyph_count);
+            g_fields.kv("runs", generation.run_count);
+            g_fields.kv("decorations", generation.decoration_count);
+            g_fields.kv("hits", generation.hit_count);
+            g_fields.kv("key_bytes", generation.key_byte_count);
+            g_fields.s("\n");
+        }
+    } else {
+        g_fields.s("\n");
+    }
     const u64 base = reinterpret_cast<u64>(g_app.account_ui);
     const u64 total = sizeof(app_detail::AccountUiRuntime);
     // Covers the demand tail too (tens of MiB reserved); pages past the table read as absent.
