@@ -29,18 +29,6 @@ Utf8View pattern_base(const Utf8View& pattern) noexcept {
                : pattern;
 }
 
-bool ipv4_public(const u8* ip) noexcept {
-    const u8 a = ip[0], b = ip[1], c = ip[2];
-    if (!a || a == 10 || a == 127 || a >= 224 ||
-        (a == 100 && b >= 64 && b <= 127) || (a == 169 && b == 254) ||
-        (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 0 && (c == 0 || c == 2)) ||
-        (a == 192 && b == 88 && c == 99) || (a == 192 && b == 168) ||
-        (a == 198 && (b == 18 || b == 19)) || (a == 198 && b == 51 && c == 100) ||
-        (a == 203 && b == 0 && c == 113))
-        return false;
-    return true;
-}
-
 } // namespace
 
 bool plugin_network_host_denied(Utf8View host) noexcept {
@@ -52,25 +40,6 @@ bool plugin_network_host_denied(Utf8View host) noexcept {
             return true;
     }
     return false;
-}
-
-bool plugin_network_address_allowed(const NetworkAddress& address) noexcept {
-    if (address.family == 4) return ipv4_public(address.ip);
-    if (address.family != 6) return false;
-    const u8* const ip = address.ip;
-    bool mapped_ipv4 = ip[10] == 0xFF && ip[11] == 0xFF;
-    for (u32 i = 0; i < 10 && mapped_ipv4; ++i) mapped_ipv4 = ip[i] == 0;
-    if (mapped_ipv4) return ipv4_public(ip + 12);
-    // Only global-unicast IPv6 is eligible. This excludes unspecified, loopback, link-local,
-    // unique-local, multicast, IPv4-compatible and NAT64 well-known destinations.
-    if ((ip[0] & 0xE0) != 0x20) return false;
-    // Exclude special-purpose/documentation ranges and 6to4, which can tunnel to private IPv4.
-    if ((ip[0] == 0x20 && ip[1] == 0x01 &&
-         (ip[2] <= 1 || (ip[2] == 0x0D && ip[3] == 0xB8))) ||
-        (ip[0] == 0x20 && ip[1] == 0x02) ||
-        (ip[0] == 0x3F && ip[1] == 0xFF && (ip[2] & 0xF0) == 0))
-        return false;
-    return true;
 }
 
 bool plugin_network_pattern_valid(const Utf8View& pattern) noexcept {
