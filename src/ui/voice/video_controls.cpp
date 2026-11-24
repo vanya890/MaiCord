@@ -253,7 +253,7 @@ UiVideoControl ui_video_controls_hit(const UiVideoControlsProjection& projection
     if (!(ui_coordinate_valid(point.x) & ui_coordinate_valid(point.y)))
         return UiVideoControl::none;
     for (const auto& descriptor : projection.controls)
-        if (!descriptor.hidden & descriptor.enabled & ui_rect_contains(descriptor.bounds, point.x, point.y))
+        if (!descriptor.hidden && descriptor.enabled && ui_rect_contains(descriptor.bounds, point.x, point.y))
             return descriptor.id;
     return UiVideoControl::none;
 }
