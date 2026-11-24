@@ -607,7 +607,7 @@ bool plugin_binding_set_host(PluginBinding* binding, u32 index, bool approved) n
     if (was == approved) return true;
     binding->approved_hosts ^= 1u << index;
     // Requests still waiting for a host the user just took away do not run.
-    if (!approved) plugin_http_cancel(binding->runtime, binding, false);
+    if (!approved) plugin_http_revoke_host(binding->runtime, binding, index);
     return true;
 }
 

@@ -5,6 +5,7 @@
 #include "maicord/core/ascii.hpp"
 #include "maicord/core/memory.hpp"
 #include "maicord/core/time.hpp"
+#include "maicord/core/interlocked.hpp"
 #include "plugins/binding_internal.hpp"
 #include "plugins/http_network.hpp"
 #include "fake_transport.hpp"
@@ -85,6 +86,9 @@ struct Network {
     u32 contacted_count;
 };
 Network g_network;
+volatile Atomic32 g_transport_cancelled;
+volatile Atomic32 g_hold_entered;
+volatile Atomic32 g_hold_release;
 
 bool header_is(const HttpsHeader& header, const char* name) noexcept {
     return ascii_equal_ignore_case(header.name, {name, length(name)});
@@ -102,6 +106,15 @@ UpdateTransportError exchange(void* context, const UpdateHttpRequest& request, c
     clear_bytes(network->target, sizeof(network->target));
     copy_bytes(network->target, request.target.data,
                request.target.count < sizeof(network->target) ? request.target.count : 0);
+    // Hold one worker exchange so the test can queue a second host and revoke the first deterministically.
+    const bool api_host = utf8_equal(request.host_name, utf8_literal("api.example.com"));
+    const bool cdn_host = utf8_equal(request.host_name, utf8_literal("img.cdn.example.net"));
+    const bool held_target = (request.target.count == 5 && bytes_equal(request.target.data, "/hold", 5)) ||
+                             (request.target.count == 14 && bytes_equal(request.target.data, "/hold-redirect", 14));
+    if ((api_host || cdn_host) && held_target) {
+        write_release(&g_hold_entered, 1);
+        for (u32 spin = 0; spin < 3000 && !read_acquire(&g_hold_release); ++spin) Sleep(1);
+    }
     network->post = options.body.count != 0;
     network->body_bytes = options.body.count;
     copy_bytes(network->body, options.body.data, options.body.count < sizeof(network->body) ? options.body.count : 0);
@@ -154,6 +167,7 @@ void script() noexcept {
     serve(api, provider, "/loop", 302, nullptr, 0, "/loop");
     serve(api, provider, "/post-redirect", 307, nullptr, 0, "/post");
     serve(g_network.cdn, provider, "/ok", 200, "cdn!", 4);
+    serve(g_network.cdn, provider, "/hold-redirect", 302, nullptr, 0, "https://api.example.com/x");
     static const char translated[] = "[[[\"Hallo \",\"Hello \",null,null,10],[\"Welt\",\"world\",null,null,10]],null,\"en\"]";
     static const char deepl[] = "{\"translations\":[{\"detected_source_language\":\"EN\",\"text\":\"Hallo Welt\"}]}";
     serve(g_network.deepl, provider, "/v2/translate", 200, deepl, sizeof(deepl) - 1);
@@ -512,6 +526,95 @@ void test_revocation(PluginRuntime* runtime, PluginBinding* binding) noexcept {
     check(state.submit_status == MC_OK && state.last_status == 200, "an approved host works again");
 }
 
+void test_scoped_revocation(PluginRuntime* runtime, PluginBinding* binding) noexcept {
+    const auto& state = *static_cast<const NetState*>(binding->ctx.state);
+    write_release(&g_hold_entered, 0);
+    write_release(&g_hold_release, 0);
+    const mc_http_request first{MC_HTTP_GET, 0, MC_S("https://api.example.com/hold"), nullptr, 0, 0, nullptr, 0, 0};
+    const mc_http_request second{MC_HTTP_GET, 0, MC_S("https://img.cdn.example.net/ok"), nullptr, 0, 0, nullptr, 0, 0};
+    const u32 completions = state.completions;
+    const mc_status first_status = plugin_http_submit(binding, first, 201);
+    check(first_status == MC_OK, "the request to the soon-to-be-revoked host is queued");
+    if (first_status != MC_OK) return;
+    bool entered = false;
+    for (u32 spin = 0; spin < 3000 && !read_acquire(&g_hold_entered); ++spin) Sleep(1);
+    entered = read_acquire(&g_hold_entered) != 0;
+    check(entered, "the first request is held in the worker before the second is queued");
+    if (!entered) { write_release(&g_hold_release, 1); (void)pump(runtime, 1); return; }
+    const mc_status second_status = plugin_http_submit(binding, second, 202);
+    check(second_status == MC_OK, "a request to another approved host remains queued");
+    if (second_status != MC_OK) { write_release(&g_hold_release, 1); (void)pump(runtime, 1); return; }
+    const bool revoked = plugin_binding_set_host(binding, 0, false);
+    check(revoked, "revoking one host succeeds while both requests are pending");
+    if (!revoked) { write_release(&g_hold_release, 1); (void)pump(runtime, 2); return; }
+    write_release(&g_hold_release, 1);
+    const u32 delivered = pump(runtime, 1);
+    check(delivered == 1 && state.completions == completions + 1 && state.last_tag == 202 &&
+              state.last_error == MC_HTTP_OK && state.last_status == 200 && state.last_body_bytes == 4,
+          "revocation discards the matching in-flight request while the other approved host completes");
+    check(plugin_binding_set_host(binding, 0, true), "the host can be approved again after scoped cancellation");
+}
+
+void test_queued_host_revocation(PluginRuntime* runtime, PluginBinding* binding) noexcept {
+    const auto& state = *static_cast<const NetState*>(binding->ctx.state);
+    write_release(&g_hold_entered, 0);
+    write_release(&g_hold_release, 0);
+    const mc_http_request first{MC_HTTP_GET, 0, MC_S("https://img.cdn.example.net/hold"), nullptr, 0, 0, nullptr, 0, 0};
+    const mc_http_request second{MC_HTTP_GET, 0, MC_S("https://api.example.com/x"), nullptr, 0, 0, nullptr, 0, 0};
+    const u32 completions = state.completions;
+    const u32 requests = g_network.requests;
+    const mc_status first_status = plugin_http_submit(binding, first, 301);
+    check(first_status == MC_OK, "an approved other-host request starts first");
+    if (first_status != MC_OK) return;
+    bool entered = false;
+    for (u32 spin = 0; spin < 3000 && !read_acquire(&g_hold_entered); ++spin) Sleep(1);
+    entered = read_acquire(&g_hold_entered) != 0;
+    check(entered, "the other-host request is held in flight");
+    if (!entered) { write_release(&g_hold_release, 1); (void)pump(runtime, 1); return; }
+    const mc_status second_status = plugin_http_submit(binding, second, 302);
+    check(second_status == MC_OK, "a request to the soon-to-be-revoked host remains queued");
+    if (second_status != MC_OK) { write_release(&g_hold_release, 1); (void)pump(runtime, 1); return; }
+    const bool revoked = plugin_binding_set_host(binding, 0, false);
+    check(revoked, "revoking the queued request's host succeeds");
+    if (!revoked) { write_release(&g_hold_release, 1); (void)pump(runtime, 2); return; }
+    const u32 denied = plugin_http_deliver(runtime);
+    check(denied == 1 && state.completions == completions + 1 && state.last_tag == 302 &&
+              state.last_error == MC_HTTP_E_DENIED,
+          "the queued request to the revoked host is completed as denied before the worker is released");
+    write_release(&g_hold_release, 1);
+    const u32 delivered = pump(runtime, 1);
+    check(delivered == 1 && state.completions == completions + 2 && state.last_tag == 301 &&
+              state.last_error == MC_HTTP_OK && state.last_status == 404 && g_network.requests == requests + 1,
+          "the other approved host still completes and the revoked queued host never reaches the network");
+    check(plugin_binding_set_host(binding, 0, true), "the queued-revocation test restores the host approval");
+}
+
+void test_revoked_redirect(PluginRuntime* runtime, PluginBinding* binding) noexcept {
+    const auto& state = *static_cast<const NetState*>(binding->ctx.state);
+    write_release(&g_hold_entered, 0);
+    write_release(&g_hold_release, 0);
+    const mc_http_request request{MC_HTTP_GET, 0, MC_S("https://img.cdn.example.net/hold-redirect"), nullptr, 0, 0,
+                                  nullptr, 0, 0};
+    const u32 requests = g_network.requests, completions = state.completions;
+    const mc_status submit_status = plugin_http_submit(binding, request, 401);
+    check(submit_status == MC_OK, "a request to another approved host is queued");
+    if (submit_status != MC_OK) return;
+    bool entered = false;
+    for (u32 spin = 0; spin < 3000 && !read_acquire(&g_hold_entered); ++spin) Sleep(1);
+    entered = read_acquire(&g_hold_entered) != 0;
+    check(entered, "the redirect response is held until the host is revoked");
+    if (!entered) { write_release(&g_hold_release, 1); (void)pump(runtime, 1); return; }
+    const bool revoked = plugin_binding_set_host(binding, 0, false);
+    check(revoked, "the redirect destination host is revoked in flight");
+    if (!revoked) { write_release(&g_hold_release, 1); (void)pump(runtime, 1); return; }
+    write_release(&g_hold_release, 1);
+    const u32 delivered = pump(runtime, 1);
+    check(delivered == 1 && state.completions == completions + 1 && state.last_tag == 401 &&
+              state.last_error == MC_HTTP_E_REDIRECT && state.last_status == 0 && g_network.requests == requests + 1,
+          "an in-flight redirect cannot reach a host revoked after the original request was queued");
+    check(plugin_binding_set_host(binding, 0, true), "the redirect test restores the host approval");
+}
+
 void test_disable_discards(PluginRuntime* runtime) noexcept {
     PluginBinding* binding = enable(runtime);
     if (!binding) return;
@@ -841,6 +944,15 @@ void run() noexcept {
             test_page(binding);
             check(plugin_runtime_disable(&runtime, binding), "the first plugin is disabled");
         }
+        // Use a fresh binding so the revocation regression cases are isolated from the
+        // preceding rate-limit accounting tests and start with the descriptor's default approvals.
+        binding = enable(&runtime);
+        if (binding) {
+            test_queued_host_revocation(&runtime, binding);
+            test_scoped_revocation(&runtime, binding);
+            test_revoked_redirect(&runtime, binding);
+            check(plugin_runtime_disable(&runtime, binding), "the revocation fixture is disabled");
+        }
         test_rate_limit(&runtime);
         test_translate(&runtime, root);
         test_disable_discards(&runtime);
@@ -855,14 +967,19 @@ void run() noexcept {
 
 namespace maicord {
 UpdateHttpsTransport* plugin_http_network_open() noexcept {
+    write_release(&plugin_network_tests::g_transport_cancelled, 0);
     return reinterpret_cast<UpdateHttpsTransport*>(&plugin_network_tests::g_network);
 }
 UpdateTransportError plugin_http_network_exchange(UpdateHttpsTransport* https, const UpdateHttpRequest& request,
                                                   const HttpsExchangeOptions& options,
                                                   UpdateHttpResponse* response) noexcept {
+    if (read_acquire(&plugin_network_tests::g_transport_cancelled))
+        return UpdateTransportError::cancelled;
     return plugin_network_tests::exchange(https, request, options, response);
 }
-void plugin_http_network_cancel(UpdateHttpsTransport*) noexcept {}
+void plugin_http_network_cancel(UpdateHttpsTransport*) noexcept {
+    write_release(&plugin_network_tests::g_transport_cancelled, 1);
+}
 void plugin_http_network_close(UpdateHttpsTransport*) noexcept {}
 } // namespace maicord
 
