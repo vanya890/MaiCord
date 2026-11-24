@@ -93,10 +93,7 @@ function(maicord_test target)
     # custom-keybind dispatcher lives in the client-only shell source list. Supply
     # one inert test implementation after app_core for every test target that links it.
     # Bundled tests accumulate this library once through maicord_finish_test_bundles().
-    if(NOT MAICORD_LINUX AND maicord_test_custom_keybind_input_fake IN_LIST program)
-        message(FATAL_ERROR "The custom-keybind test fake must not be listed explicitly.")
-    endif()
-    if(NOT MAICORD_LINUX AND maicord_app_core IN_LIST program)
+    if(NOT MAICORD_LINUX AND "maicord_app_core" IN_LIST program)
         list(FIND program LIBS libs_index)
         if(libs_index LESS 0)
             message(FATAL_ERROR "A test linking maicord_app_core must declare LIBS.")
