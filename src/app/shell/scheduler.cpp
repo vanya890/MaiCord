@@ -307,7 +307,7 @@ u32 application_wait_timeout(u64 now_ms, u64 now_us, bool frame_clock_armed, boo
 }
 
 bool application_smooth_scroll_active() noexcept {
-    return ui_scroll_host_active(g_app.scroll_host);
+    return ui_scroll_host_active(g_app.scroll_host) || g_app.message_autoscroll.active;
 }
 
 bool application_animation_frame_due(u64 now_us) noexcept {
