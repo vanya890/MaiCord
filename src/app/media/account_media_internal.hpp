@@ -10,6 +10,33 @@ namespace account_media_detail {}
 using namespace account_media_detail;
 namespace account_media_detail {
 
+inline constexpr u64 kAccountMediaTransportFailureRetryMs = 3'000;
+inline constexpr u64 kAccountMediaProtocolFailureRetryMs = 10'000;
+
+// Transport failures have already exhausted the CDN client's bounded in-request
+// retries. Keep their negative cache short so a recovered route can refill the
+// UI promptly. Decode and unsupported results retain the longer safety window.
+inline u64 account_media_failure_retry_delay_ms(const AccountMediaRequestResult& failure) noexcept {
+    if (failure.error == AccountMediaError::client) {
+        switch (failure.client_error) {
+        case CdnClientError::resolve:
+        case CdnClientError::connect:
+        case CdnClientError::send:
+        case CdnClientError::receive:
+        case CdnClientError::timeout:
+            return kAccountMediaTransportFailureRetryMs;
+        case CdnClientError::tls:
+        case CdnClientError::response:
+            return kAccountMediaProtocolFailureRetryMs;
+        default:
+            break;
+        }
+    }
+    if (failure.error == AccountMediaError::http)
+        return kAccountMediaProtocolFailureRetryMs;
+    return kAccountMediaFailureRetryMs;
+}
+
 ProgressiveVideoFetch* allocate_fetch() noexcept;
 
 } // namespace account_media_detail
