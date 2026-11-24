@@ -554,6 +554,7 @@ void test_queued_host_revocation(PluginRuntime* runtime, PluginBinding* binding)
     const mc_http_request first{MC_HTTP_GET, 0, MC_S("https://img.cdn.example.net/hold"), nullptr, 0, 0, nullptr, 0, 0};
     const mc_http_request second{MC_HTTP_GET, 0, MC_S("https://api.example.com/x"), nullptr, 0, 0, nullptr, 0, 0};
     const u32 completions = state.completions;
+    const u32 requests = g_network.requests;
     check(plugin_http_submit(binding, first, 301) == MC_OK, "an approved other-host request starts first");
     bool entered = false;
     for (u32 spin = 0; spin < 3000 && !read_acquire(&g_hold_entered); ++spin) Sleep(1);
@@ -561,11 +562,15 @@ void test_queued_host_revocation(PluginRuntime* runtime, PluginBinding* binding)
     check(entered, "the other-host request is held in flight");
     check(plugin_http_submit(binding, second, 302) == MC_OK, "a request to the soon-to-be-revoked host remains queued");
     check(plugin_binding_set_host(binding, 0, false), "revoking the queued request's host succeeds");
-    write_release(&g_hold_release, 1);
-    const u32 delivered = pump(runtime, 2);
-    check(delivered == 2 && state.completions == completions + 2 && state.last_tag == 302 &&
+    const u32 denied = plugin_http_deliver(runtime);
+    check(denied == 1 && state.completions == completions + 1 && state.last_tag == 302 &&
               state.last_error == MC_HTTP_E_DENIED,
-          "a queued request to the revoked host fails while the other approved request completes");
+          "the queued request to the revoked host is completed as denied before the worker is released");
+    write_release(&g_hold_release, 1);
+    const u32 delivered = pump(runtime, 1);
+    check(delivered == 1 && state.completions == completions + 2 && state.last_tag == 301 &&
+              state.last_error == MC_HTTP_OK && state.last_status == 404 && g_network.requests == requests + 1,
+          "the other approved host still completes and the revoked queued host never reaches the network");
     check(plugin_binding_set_host(binding, 0, true), "the queued-revocation test restores the host approval");
 }
 
