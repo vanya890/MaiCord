@@ -280,8 +280,8 @@ VoiceStateResult voice_state_store_apply_batch(VoiceStateStore* store, ConstSlic
     // of one guild, so the pass hashes only the records inside the range of the batch's guilds.
     const u32 bits = 32 - static_cast<u32>(__builtin_clz(2 * rows - 1)), mask = (1u << bits) - 1, shift = 64 - bits;
     u32* table = reinterpret_cast<u32*>(&store->records[count]);
-    u32* first = table + mask + 1;
-    u32* where = first + rows;
+    u32* first = &table[mask + 1];
+    u32* where = &first[rows];
     clear_bytes(table, (mask + 1) * static_cast<u32>(sizeof(u32)));
     u64 lowest = ~u64{0}, highest = 0;
     for (u32 i = 0; i < rows; ++i) {

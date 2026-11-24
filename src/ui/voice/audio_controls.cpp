@@ -231,7 +231,7 @@ UiAudioControl ui_audio_controls_hit(const UiAudioControlsProjection& projection
     if (!(ui_coordinate_valid(point.x) & ui_coordinate_valid(point.y)))
         return UiAudioControl::none;
     for (const auto& descriptor : projection.controls)
-        if (!descriptor.hidden & descriptor.enabled & ui_rect_contains(descriptor.bounds, point.x, point.y))
+        if (!descriptor.hidden && descriptor.enabled && ui_rect_contains(descriptor.bounds, point.x, point.y))
             return descriptor.id;
     return UiAudioControl::none;
 }

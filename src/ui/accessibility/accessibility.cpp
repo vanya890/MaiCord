@@ -239,9 +239,9 @@ void walk(WalkContext& context, u16 slot, u32 parent, bool leaf) noexcept {
     u32* map = tree->slot_map.data + context.owner->slot_base;
     if (leaf) {
         map[slot] = parent;
-        for (u16 child = layout.first_child; child != kInvalidUiLayoutSlot;
+        for (u32 child = layout.first_child; child != static_cast<u32>(kInvalidUiLayoutSlot);
              child = manager.layout.storage[child].next_sibling)
-            walk(context, child, parent, true);
+            walk(context, static_cast<u16>(child), parent, true);
         return;
     }
     const UiWidgetHandle handle{slot, manager.generation};
@@ -305,9 +305,9 @@ void walk(WalkContext& context, u16 slot, u32 parent, bool leaf) noexcept {
         }
     }
     map[slot] = node;
-    for (u16 child = layout.first_child; child != kInvalidUiLayoutSlot;
+    for (u32 child = layout.first_child; child != static_cast<u32>(kInvalidUiLayoutSlot);
          child = manager.layout.storage[child].next_sibling)
-        walk(context, child, node, info.leaf && !info.transparent);
+        walk(context, static_cast<u16>(child), node, info.leaf && !info.transparent);
     if (info.mount && !info.transparent && !context.failed)
         info.mount(info.mount_context, tree, node);
 }
