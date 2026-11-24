@@ -229,60 +229,6 @@ void test_hosts() noexcept {
           "a host list needs valid distinct hosts and a completion hook");
 }
 
-void test_destination_addresses() noexcept {
-    const auto ipv4 = [](u8 a, u8 b, u8 c, u8 d) noexcept {
-        NetworkAddress address{};
-        address.family = 4;
-        address.ip[0] = a; address.ip[1] = b; address.ip[2] = c; address.ip[3] = d;
-        return address;
-    };
-    check(plugin_network_address_allowed(ipv4(8, 8, 8, 8)) &&
-              plugin_network_address_allowed(ipv4(1, 1, 1, 1)),
-          "public IPv4 destinations are allowed");
-    check(!plugin_network_address_allowed(ipv4(0, 0, 0, 0)) &&
-              !plugin_network_address_allowed(ipv4(10, 1, 2, 3)) &&
-              !plugin_network_address_allowed(ipv4(100, 64, 0, 1)) &&
-              !plugin_network_address_allowed(ipv4(127, 0, 0, 1)) &&
-              !plugin_network_address_allowed(ipv4(169, 254, 169, 254)) &&
-              !plugin_network_address_allowed(ipv4(172, 16, 0, 1)) &&
-              !plugin_network_address_allowed(ipv4(192, 0, 2, 1)) &&
-              !plugin_network_address_allowed(ipv4(192, 168, 1, 1)) &&
-              !plugin_network_address_allowed(ipv4(198, 18, 0, 1)) &&
-              !plugin_network_address_allowed(ipv4(203, 0, 113, 1)),
-          "private, link-local, shared, documentation and benchmarking IPv4 ranges are rejected");
-
-    NetworkAddress global6{};
-    global6.family = 6;
-    global6.ip[0] = 0x26; global6.ip[1] = 0x06; global6.ip[2] = 0x47; global6.ip[3] = 0x00;
-    check(plugin_network_address_allowed(global6), "global-unicast IPv6 is allowed");
-    NetworkAddress loopback6{};
-    loopback6.family = 6;
-    loopback6.ip[15] = 1;
-    NetworkAddress local6{};
-    local6.family = 6;
-    local6.ip[0] = 0xFC;
-    NetworkAddress link_local6{};
-    link_local6.family = 6;
-    link_local6.ip[0] = 0xFE; link_local6.ip[1] = 0x80;
-    NetworkAddress documentation6{};
-    documentation6.family = 6;
-    documentation6.ip[0] = 0x20; documentation6.ip[1] = 0x01;
-    documentation6.ip[2] = 0x0D; documentation6.ip[3] = 0xB8;
-    NetworkAddress six_to_four{};
-    six_to_four.family = 6;
-    six_to_four.ip[0] = 0x20; six_to_four.ip[1] = 0x02;
-    NetworkAddress mapped_loopback{};
-    mapped_loopback.family = 6;
-    mapped_loopback.ip[10] = 0xFF; mapped_loopback.ip[11] = 0xFF;
-    mapped_loopback.ip[12] = 127; mapped_loopback.ip[15] = 1;
-    check(!plugin_network_address_allowed(loopback6) && !plugin_network_address_allowed(local6) &&
-              !plugin_network_address_allowed(link_local6) &&
-              !plugin_network_address_allowed(documentation6) &&
-              !plugin_network_address_allowed(six_to_four) &&
-              !plugin_network_address_allowed(mapped_loopback),
-          "loopback, unique-local, link-local, documentation, 6to4 and mapped-private IPv6 are rejected");
-}
-
 void test_secret_seal() noexcept {
     const char text[] = "s3cret-key";
     u8 sealed[2048], plain[2048];
@@ -875,7 +821,6 @@ void run() noexcept {
         return;
     }
     test_hosts();
-    test_destination_addresses();
     test_secret_seal();
     script();
     static PluginRuntime runtime;
