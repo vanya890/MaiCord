@@ -55,6 +55,19 @@ The **Hear my microphone** control in **Voice & Video** plays back the processed
 
 The monitor represents the locally accepted outgoing Opus stream. It does not simulate remote network packet loss or the receiving user's playback hardware. Headphones are recommended to prevent acoustic feedback.
 
+### 🎧 Processed microphone monitoring
+
+The **Hear my microphone** control in **Voice & Video** plays back the processed outgoing audio rather than opening a second, raw microphone loopback.
+
+- Uses the same capture, input gain, voice-processing settings, voice-activity / Push-to-Talk gate and Opus encoder as voice transmission.
+- During a call, monitoring decodes the exact Opus payload after the local voice transport accepts it.
+- Outside a call, it runs the same processing and Opus encode/decode path as a local microphone test, without sending anything to a channel.
+- Mono is played in both ears; stereo preserves separate left and right channels.
+- Playback uses the selected voice output device and a bounded non-blocking audio queue.
+- The control is temporary and turns off when Voice & Video settings close.
+
+The monitor represents the locally accepted outgoing Opus stream. It does not simulate remote network packet loss or the receiving user's playback hardware. Headphones are recommended to prevent acoustic feedback.
+
 ### 🖼️ More resilient image previews
 
 The CDN media-loading path has been improved to recover from several transient transport failures instead of immediately giving up on an image preview.
