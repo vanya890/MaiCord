@@ -334,6 +334,13 @@ struct MessageAutoscroll {
     bool active;
 };
 
+inline bool message_autoscroll_update_pointer(MessageAutoscroll& scroll, float y) noexcept {
+    if (!scroll.active)
+        return false;
+    scroll.pointer_y = y;
+    return true;
+}
+
 struct Application {
     struct LoadTrace {
         i64 channel_started;
