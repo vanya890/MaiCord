@@ -156,6 +156,10 @@ inline bool open_overlay() noexcept {
 }
 } // namespace
 
+bool application_custom_keybind_action(CustomKeybindAction action) noexcept {
+    return run_custom(action);
+}
+
 ShortcutContext application_shortcut_context() noexcept {
     ShortcutContext context{ShortcutFocus::content, false};
     const auto& composer = g_app.message_composer;
@@ -264,21 +268,6 @@ bool handle_shortcut_key(u32 key, bool repeated) noexcept {
         if (run_shortcut(candidates[i], repeated))
             return true;
     return false;
-}
-
-bool application_custom_keybind_input(UiInputKind kind, u32 code, bool repeated) noexcept {
-    if ((kind != UiInputKind::key_down && kind != UiInputKind::system_key_down) || !g_app.account_ui ||
-        g_app.login.visible || shortcut_key_is_modifier(code) || application_keybinds_settings_recording() ||
-        application_voice_settings_recording())
-        return false;
-    const auto& custom = application_custom_keybinds();
-    const u32 index = custom.count ? custom_keybinds_find(custom, shortcut_chord_from_keyboard(code)) : kCustomKeybindMaximum;
-    // Plugin chords never match a custom keybind; they apply only outside overlays.
-    if (index >= kCustomKeybindMaximum)
-        return application_plugins_keybind_input(kind, code, repeated);
-    if (!repeated)
-        run_custom(custom.items[index].action);
-    return true;
 }
 
 bool application_shortcuts_pump() noexcept {
