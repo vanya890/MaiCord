@@ -43,9 +43,6 @@ struct HttpsExchangeOptions {
     bool read_error_body{}; // A 4xx/5xx response body is streamed like a 2xx one instead of failing the exchange.
     // Asks for Content-Encoding: gzip; the body then streams as sent (response.gzip) and the caller inflates it.
     bool accept_gzip{};
-    // Optional destination policy, evaluated against each resolved IP before connect.
-    TlsStreamAddressFilter address_filter{};
-    void* address_filter_context{};
 };
 // Shared native Schannel exchange for bounded provider metadata.
 // No redirects, cookie jar or credential forwarding. The caller owns origin
