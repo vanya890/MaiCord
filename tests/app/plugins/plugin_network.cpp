@@ -106,8 +106,11 @@ UpdateTransportError exchange(void* context, const UpdateHttpRequest& request, c
     copy_bytes(network->target, request.target.data,
                request.target.count < sizeof(network->target) ? request.target.count : 0);
     // Hold one worker exchange so the test can queue a second host and revoke the first deterministically.
-    if (utf8_equal(request.host_name, utf8_literal("api.example.com")) && request.target.count == 5 &&
-        bytes_equal(request.target.data, "/hold", 5)) {
+    const bool api_host = utf8_equal(request.host_name, utf8_literal("api.example.com"));
+    const bool cdn_host = utf8_equal(request.host_name, utf8_literal("img.cdn.example.net"));
+    const bool held_target = (request.target.count == 5 && bytes_equal(request.target.data, "/hold", 5)) ||
+                             (request.target.count == 15 && bytes_equal(request.target.data, "/hold-redirect", 15));
+    if ((api_host || cdn_host) && held_target) {
         write_release(&g_hold_entered, 1);
         for (u32 spin = 0; spin < 3000 && !read_acquire(&g_hold_release); ++spin) Sleep(1);
     }
@@ -163,6 +166,7 @@ void script() noexcept {
     serve(api, provider, "/loop", 302, nullptr, 0, "/loop");
     serve(api, provider, "/post-redirect", 307, nullptr, 0, "/post");
     serve(g_network.cdn, provider, "/ok", 200, "cdn!", 4);
+    serve(g_network.cdn, provider, "/hold-redirect", 302, nullptr, 0, "https://api.example.com/x");
     static const char translated[] = "[[[\"Hallo \",\"Hello \",null,null,10],[\"Welt\",\"world\",null,null,10]],null,\"en\"]";
     static const char deepl[] = "{\"translations\":[{\"detected_source_language\":\"EN\",\"text\":\"Hallo Welt\"}]}";
     serve(g_network.deepl, provider, "/v2/translate", 200, deepl, sizeof(deepl) - 1);
@@ -543,6 +547,49 @@ void test_scoped_revocation(PluginRuntime* runtime, PluginBinding* binding) noex
     check(plugin_binding_set_host(binding, 0, true), "the host can be approved again after scoped cancellation");
 }
 
+void test_queued_host_revocation(PluginRuntime* runtime, PluginBinding* binding) noexcept {
+    const auto& state = *static_cast<const NetState*>(binding->ctx.state);
+    write_release(&g_hold_entered, 0);
+    write_release(&g_hold_release, 0);
+    const mc_http_request first{MC_HTTP_GET, 0, MC_S("https://img.cdn.example.net/hold"), nullptr, 0, 0, nullptr, 0, 0};
+    const mc_http_request second{MC_HTTP_GET, 0, MC_S("https://api.example.com/x"), nullptr, 0, 0, nullptr, 0, 0};
+    const u32 completions = state.completions;
+    check(plugin_http_submit(binding, first, 301) == MC_OK, "an approved other-host request starts first");
+    bool entered = false;
+    for (u32 spin = 0; spin < 3000 && !read_acquire(&g_hold_entered); ++spin) Sleep(1);
+    entered = read_acquire(&g_hold_entered) != 0;
+    check(entered, "the other-host request is held in flight");
+    check(plugin_http_submit(binding, second, 302) == MC_OK, "a request to the soon-to-be-revoked host remains queued");
+    check(plugin_binding_set_host(binding, 0, false), "revoking the queued request's host succeeds");
+    write_release(&g_hold_release, 1);
+    const u32 delivered = pump(runtime, 2);
+    check(delivered == 2 && state.completions == completions + 2 && state.last_tag == 302 &&
+              state.last_error == MC_HTTP_E_DENIED,
+          "a queued request to the revoked host fails while the other approved request completes");
+    check(plugin_binding_set_host(binding, 0, true), "the queued-revocation test restores the host approval");
+}
+
+void test_revoked_redirect(PluginRuntime* runtime, PluginBinding* binding) noexcept {
+    const auto& state = *static_cast<const NetState*>(binding->ctx.state);
+    write_release(&g_hold_entered, 0);
+    write_release(&g_hold_release, 0);
+    const mc_http_request request{MC_HTTP_GET, 0, MC_S("https://img.cdn.example.net/hold-redirect"), nullptr, 0, 0,
+                                  nullptr, 0, 0};
+    const u32 requests = g_network.requests, completions = state.completions;
+    check(plugin_http_submit(binding, request, 401) == MC_OK, "a request to another approved host is queued");
+    bool entered = false;
+    for (u32 spin = 0; spin < 3000 && !read_acquire(&g_hold_entered); ++spin) Sleep(1);
+    entered = read_acquire(&g_hold_entered) != 0;
+    check(entered, "the redirect response is held until the host is revoked");
+    check(plugin_binding_set_host(binding, 0, false), "the redirect destination host is revoked in flight");
+    write_release(&g_hold_release, 1);
+    const u32 delivered = pump(runtime, 1);
+    check(delivered == 1 && state.completions == completions + 1 && state.last_tag == 401 &&
+              state.last_error == MC_HTTP_E_REDIRECT && state.last_status == 0 && g_network.requests == requests + 1,
+          "an in-flight redirect cannot reach a host revoked after the original request was queued");
+    check(plugin_binding_set_host(binding, 0, true), "the redirect test restores the host approval");
+}
+
 void test_disable_discards(PluginRuntime* runtime) noexcept {
     PluginBinding* binding = enable(runtime);
     if (!binding) return;
@@ -868,7 +915,9 @@ void run() noexcept {
             test_queue_limits(&runtime, binding);
             test_gestures(&runtime, binding);
             test_revocation(&runtime, binding);
+            test_queued_host_revocation(&runtime, binding);
             test_scoped_revocation(&runtime, binding);
+            test_revoked_redirect(&runtime, binding);
             test_consent(binding);
             test_page(binding);
             check(plugin_runtime_disable(&runtime, binding), "the first plugin is disabled");
