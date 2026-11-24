@@ -12,14 +12,14 @@ bool application_thread_browser_read_blocked() noexcept { return false; }
 }
 namespace maicord {
 void test_history_scrollback(void (*check)(bool, const char*) noexcept) noexcept {
-    check(message_autoscroll_velocity(12.0f) == 0.0f &&
-              message_autoscroll_velocity(-12.0f) == 0.0f,
+    check(app_detail::message_autoscroll_velocity(12.0f) == 0.0f &&
+              app_detail::message_autoscroll_velocity(-12.0f) == 0.0f,
           "middle-click autoscroll has a neutral dead zone around its anchor");
-    check(message_autoscroll_velocity(112.0f) == 800.0f &&
-              message_autoscroll_velocity(-112.0f) == -800.0f,
+    check(app_detail::message_autoscroll_velocity(112.0f) == 800.0f &&
+              app_detail::message_autoscroll_velocity(-112.0f) == -800.0f,
           "middle-click autoscroll speed follows pointer distance and direction");
-    check(message_autoscroll_velocity(10000.0f) == 1000.0f &&
-              message_autoscroll_velocity(-10000.0f) == -1000.0f,
+    check(app_detail::message_autoscroll_velocity(10000.0f) == 1000.0f &&
+              app_detail::message_autoscroll_velocity(-10000.0f) == -1000.0f,
           "middle-click autoscroll speed is bounded in both directions");
     MessageRecord records[6]{}; u32 order[6]{}, heights[6]{}; u64 sums[6]{}; u8 text[512]{};
     MessageStore store{}; UiVariableList list{}; MessageTimeline timeline{};
