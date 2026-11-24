@@ -189,8 +189,11 @@ void startup_shell_capture(const StartupShellStores& stores, const MessageStore*
 // Fills empty stores as READY would, before READY: guilds, channels with
 // their saved permissions, conversations, users, author display and the
 // account, then selects the saved channel (or the saved server, pending).
+// When open_friends_on_startup is true, it selects Home instead, retaining
+// the restored cache so the Friends page is ready before READY.
 // shell is a decoded one (its self_user_id is set). True when the selection
 // was placed.
-bool startup_shell_apply(const StartupShell& shell, const StartupShellStores& stores) noexcept;
+bool startup_shell_apply(const StartupShell& shell, const StartupShellStores& stores,
+                         bool open_friends_on_startup = false) noexcept;
 
 } // namespace maicord
