@@ -171,6 +171,10 @@ function ConvertFrom-Report([string]$Text) {
             'stage' { $report.stages += , $values }
             'MAICORD_STARTUP_MARK' { $report.marks += , $values }
             'thread' { $report.threads += , $values }
+            'microbench' {
+                if ($values.ok -ne '1') { throw "Performance microbenchmark failed: $line" }
+                $report.lines[$parts[0]] = $values
+            }
             # Memory owners and GPU resources (repeated per snapshot).
             { $_ -in @('gpu', 'heap', 'owner', 'region', 'gpu_resource', 'owner_table', 'owner_tag', 'owner_sizes') } {
                 $key = "$($values.snapshot)/$($parts[0])"
