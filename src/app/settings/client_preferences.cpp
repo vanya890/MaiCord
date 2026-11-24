@@ -53,7 +53,8 @@ static_assert(in_bit_order(AT(reduced_motion), AT(smooth_scroll), AT(member_pane
                            AT(spellcheck), AT(game_detection), AT(dm_profile_visible)) &&
               in_bit_order(AT(reduced_motion_sync), AT(desaturate_user_colors), AT(underline_links)) &&
               in_bit_order(AT(streamer_mode), AT(streamer_auto), AT(streamer_hide_personal), AT(streamer_hide_invites),
-                           AT(streamer_disable_sounds), AT(streamer_disable_notifications), AT(streamer_hide_window)));
+                           AT(streamer_disable_sounds), AT(streamer_disable_notifications), AT(streamer_hide_window)) &&
+              in_bit_order(AT(tabs_enabled), AT(open_friends_on_startup)));
 // The byte of `count` switches from offset `first` (each bool 0 or 1).
 inline u8 gather_switches(const ClientPreferences& preferences, usize first, u32 count) noexcept {
     u64 bools;
@@ -74,7 +75,7 @@ constexpr u8 kInverted60 = 0x01, kInverted65 = 0x01, kInverted66 = 0x57;
 static_assert(AT(desaturation) == AT(chat_font_size) + 1 && AT(zoom) == AT(chat_font_size) + 2 &&
               AT(speech_rate) == AT(chat_font_size) + 3 && AT(image_zoom_size) == AT(image_zoom_factor) + 1);
 // Bytes 72..87 as the defaults encode them: a version 9 record (which ends at byte 72) reads with them.
-constexpr u8 kVersion10Defaults[16]{0, 0, 100, kClientPreferencesSpeechRateDefault, 1, 0x3C};
+constexpr u8 kVersion11Defaults[16]{0, 0, 100, kClientPreferencesSpeechRateDefault, 1, 0x3C, 0, 2};
 constexpr ClientPreferences kDefaults = client_preferences_defaults();
 static_assert(!kDefaults.chat_font_size && !kDefaults.desaturation && kDefaults.zoom == 100 &&
               kDefaults.reduced_motion_sync && !kDefaults.desaturate_user_colors && !kDefaults.underline_links &&
@@ -82,7 +83,7 @@ static_assert(!kDefaults.chat_font_size && !kDefaults.desaturation && kDefaults.
               !kDefaults.streamer_auto &&
               kDefaults.streamer_hide_personal && kDefaults.streamer_hide_invites && kDefaults.streamer_disable_sounds &&
               kDefaults.streamer_disable_notifications && !kDefaults.streamer_hide_window && !kDefaults.speak_messages &&
-              !kDefaults.tabs_enabled && !kDefaults.test_mode_application);
+              !kDefaults.tabs_enabled && kDefaults.open_friends_on_startup && !kDefaults.test_mode_application);
 } // namespace
 
 bool client_preferences_valid(const ClientPreferences& preferences) noexcept {
@@ -132,7 +133,7 @@ ClientPreferencesResult client_preferences_encode(const ClientPreferences& prefe
                               !preferences.display_name_styles << 5);
     out[77] = gather_switches(preferences, AT(streamer_mode), 7);
     out[78] = preferences.speak_messages;
-    out[79] = preferences.tabs_enabled;
+    out[79] = gather_switches(preferences, AT(tabs_enabled), 2);
     byte_store_le64(out + 80, preferences.test_mode_application);
     byte_store_le64(record.data + kChecksumOffset, hash64_bytes(kHash64Seed, record.data, kChecksumOffset));
     return {};
@@ -144,31 +145,36 @@ ClientPreferencesResult client_preferences_decode(ConstSlice<u8> record,
         return failure(ClientPreferencesError::size);
     if (!bytes_equal(record.data, kMagic, sizeof(kMagic)))
         return failure(ClientPreferencesError::format);
-    // Version 9 records decode with the fields added since at their defaults; older ones are not migrated and
-    // callers treat them like a missing file.
+    // Version 10 records gain Friends-on-startup; version 9 records receive all fields added since then at defaults.
+    // Older ones are not migrated and callers treat them like a missing file.
     const u32 version = byte_load_le32(record.data + 8);
-    if (version != kClientPreferencesVersion && version != 9)
+    if (version != kClientPreferencesVersion && version != 10 && version != 9)
         return failure(ClientPreferencesError::version);
+    const bool version9 = version == 9;
     const bool current = version == kClientPreferencesVersion;
-    const u32 bytes = current ? kClientPreferencesRecordBytes : kVersion9Bytes;
-    const u32 checksum = current ? kChecksumOffset : kVersion9ChecksumOffset;
+    const u32 bytes = version9 ? kVersion9Bytes : kClientPreferencesRecordBytes;
+    const u32 checksum = version9 ? kVersion9ChecksumOffset : kChecksumOffset;
     if (record.count != bytes)
         return failure(ClientPreferencesError::size);
     if (byte_load_le32(record.data + 12) != bytes)
         return failure(ClientPreferencesError::format);
-    // A version 9 record reads as a current one with the fields added since at their defaults.
+    // Version 9 records read with the current defaults; version 10 records keep their saved fields and receive
+    // the new Friends-on-startup default. Check the original checksum before applying that migration.
     u8 data[kChecksumOffset];
     copy_bytes(data, record.data, kVersion9ChecksumOffset);
-    copy_bytes(data + kVersion9ChecksumOffset, current ? record.data + kVersion9ChecksumOffset : kVersion10Defaults,
-               sizeof(kVersion10Defaults));
-    if (data[16] > static_cast<u8>(ClientTheme::custom_light_gradient) || (data[17] & ~kKnownFlags) != 0 ||
+    copy_bytes(data + kVersion9ChecksumOffset, version9 ? kVersion11Defaults : record.data + kVersion9ChecksumOffset,
+               sizeof(kVersion11Defaults));
+    if ((version == 10 && (data[79] & ~1u)) || (current && (data[79] & ~3u)) ||
+        data[16] > static_cast<u8>(ClientTheme::custom_light_gradient) || (data[17] & ~kKnownFlags) != 0 ||
         data[18] > 200 || (data[66] & ~127u) || (data[65] & ~kBuiltInFlags) ||
         data[67] >= kClientPreferencesGroupSpacingCount || (data[60] & ~3u) ||
         (data[61] && (data[61] < 2 || data[61] > 100)) || (data[62] && (data[62] < 5 || data[62] > 100)) ||
-        (data[76] & ~63u) || (data[77] & ~127u) || data[78] > client_speak_messages_all || (data[79] & ~1u))
+        (data[76] & ~63u) || (data[77] & ~127u) || data[78] > client_speak_messages_all)
         return failure(ClientPreferencesError::format);
     if (byte_load_le64(record.data + checksum) != hash64_bytes(kHash64Seed, record.data, checksum))
         return failure(ClientPreferencesError::checksum);
+    if (version == 10)
+        data[79] |= 2;
     ClientPreferences decoded;
     // In member order: a switch group's eight-byte store reaches into the members after it, written after it.
     decoded.theme = static_cast<ClientTheme>(data[16]);
@@ -193,7 +199,7 @@ ClientPreferencesResult client_preferences_decode(ConstSlice<u8> record,
     decoded.display_name_styles = !(data[76] & 32);
     spread_switches(decoded, AT(streamer_mode), data[77]);
     decoded.speak_messages = data[78];
-    decoded.tabs_enabled = data[79] != 0;
+    spread_switches(decoded, AT(tabs_enabled), data[79]);
     decoded.test_mode_application = byte_load_le64(data + 80);
     // Image zoom and lens size: zero restores the default.
     if (!decoded.image_zoom_factor)

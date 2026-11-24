@@ -108,8 +108,10 @@ struct ClientPreferences {
     u8 speak_messages = 0;
     // Appearance > Layout: channel tabs in the title bar (opt-in).
     bool tabs_enabled = false;
+    // Open the Friends/Home page instead of restoring the last conversation on startup.
+    bool open_friends_on_startup;
     // Zero. With them every byte is a member.
-    u8 reserved[7] = {};
+    u8 reserved[6] = {};
     // Developer > Application Test Mode: the application in test mode (0 for none), kept across restarts.
     u64 test_mode_application = 0;
 };
@@ -150,7 +152,7 @@ constexpr bool client_preferences_reduced_motion(const ClientPreferences& prefer
 inline constexpr u8 kClientPreferencesGroupSpacingCount = 6;
 inline constexpr u16 kClientPreferencesPaneWidthMinimum = 120;
 inline constexpr u16 kClientPreferencesPaneWidthMaximum = 1024;
-inline constexpr u32 kClientPreferencesVersion = 10;
+inline constexpr u32 kClientPreferencesVersion = 11;
 inline constexpr u32 kClientPreferencesRecordBytes = 96;
 
 enum class ClientPreferencesError : u8 {
@@ -190,6 +192,7 @@ constexpr ClientPreferences client_preferences_defaults() noexcept {
     preferences.reduced_motion_sync = preferences.display_name_styles = true;
     preferences.streamer_hide_personal = preferences.streamer_hide_invites = true;
     preferences.streamer_disable_sounds = preferences.streamer_disable_notifications = true;
+    preferences.open_friends_on_startup = true;
     return preferences;
 }
 bool client_preferences_valid(const ClientPreferences& preferences) noexcept;
@@ -215,11 +218,12 @@ bool client_preferences_valid(const ClientPreferences& preferences) noexcept;
 // colours, 2 links underlined, 3..4 role style, 5 display name styles off; byte 77 bits 0 Streamer Mode, 1
 // automatic, 2 hide personal information, 3 hide invite links, 4 disable sounds,
 // 5 disable notifications, 6 hide the window from capture. Byte 78 is Speak all messages out loud
-// (ClientSpeakMessages), 79 bit 0 shows the title bar's channel tabs (other bits must be zero), and 80..87 hold
+// (ClientSpeakMessages), byte 79 bit 0 shows title-bar channel tabs and bit 1 opens Friends on startup
+// (other bits must be zero), and 80..87 hold
 // the test mode application id (little-endian u64).
 // Exactly 96 bytes; portable byte encoding, zero reserved fields, accidental
-// corruption checksum at 88..95. A version 9 record (80 bytes, checksum at
-// 72..79) decodes with the newer fields at their defaults; any other version
+// corruption checksum at 88..95. Version 10 records migrate with Friends-on-startup enabled; a version 9 record
+// (80 bytes, checksum at 72..79) decodes with the newer fields at their defaults; any other version
 // fails with `version` and callers treat it like a missing file.
 // No heap allocation. Encode takes a record of exactly kClientPreferencesRecordBytes.
 // Decode preserves output on failure.
