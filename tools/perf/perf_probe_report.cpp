@@ -1029,7 +1029,7 @@ void report_account_ui_fields() noexcept {
             g_fields.kv("glyphs", generation.glyph_count);
             g_fields.kv("runs", generation.run_count);
             g_fields.kv("decorations", generation.decoration_count);
-            g_fields.kv("hits", generation.hit_count);
+            g_fields.kv("hit_regions", generation.hit_count);
             g_fields.kv("key_bytes", generation.key_byte_count);
             g_fields.s("\n");
         }
