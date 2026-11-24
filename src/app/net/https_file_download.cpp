@@ -9,6 +9,8 @@
 #include "maicord/core/memory.hpp"
 #include "maicord/core/scratch_pages.hpp"
 #include "maicord/core/time.hpp"
+#include "maicord/core/deadline.hpp"
+#include "maicord/core/log_event.hpp"
 #include "maicord/protocol/media/cdn_url.hpp"
 
 #include "maicord/core/win32_kernel.hpp"
@@ -20,6 +22,7 @@ namespace maicord {
 namespace {
 // valid_path keeps this many units free after the path for the staged file's name.
 constexpr u32 kStageNameUnits = 64;
+constexpr u32 kHttpsFileDownloadIdleTimeoutMs = 30 * 1000;
 struct Runtime {
     TlsStream tls;
     StagedFile staged;
@@ -30,14 +33,15 @@ struct Runtime {
     SrwLock result_lock;
     Clock clock;
     i64 started;
-    u64 deadline, expected_bytes, notify_at;
+    u64 deadline, idle_deadline_ms, request_expected_bytes, expected_bytes, notify_at, retry_at_ms;
+    u32 retry_attempts;
     FileSnapshot destination;
     // The record that the TLS stream decrypted in place. The stream reads no more input while the
     // handler holds a part of it (pause), so the bytes stay where they are until pump takes them all.
     const u8* plaintext;
     u32 head_bytes, path_units, plaintext_bytes, plaintext_offset, write_bytes;
     bool destination_exists, overwrite_authorized, tls_initialized;
-    bool draining, stopping, published, plaintext_closed, response_failed;
+    bool draining, stopping, published, plaintext_closed, response_failed, retry_pending;
     wchar_t host[254];
     u8 head[kCdnMaximumTargetBytes + 512];
     u8 response_input[32 * 1024];
@@ -56,6 +60,7 @@ bool cancelled(HttpsFileDownload* owner) noexcept {
 }
 void drain(HttpsFileDownload* owner, Runtime* r, HttpsFileDownloadError error, u32 native = 0) noexcept {
     if (r->draining || r->published) return;
+    r->retry_pending = false;
     r->draining = true; r->result.error = error; r->result.native_error = native;
     phase(owner, HttpsFileDownloadPhase::draining);
     network_file_close(&r->staged.file);
@@ -106,6 +111,41 @@ NetworkWorkerStep finish(HttpsFileDownload* owner, Runtime* r) noexcept {
     if (r->draining || r->published) {
         const auto discarded = staged_file_discard(&r->staged);
         const u32 cleanup = discarded.ok() ? 0 : discarded.native_error;
+        const u64 now_ms = clock_monotonic_milliseconds();
+        if (!r->published && discarded.ok() && !r->staged.stage_owned && !cancelled(owner) &&
+            !r->stopping && r->retry_attempts < https_file_download_detail::kMaximumRetries &&
+            https_file_download_detail::retryable_failure(r->result.error, r->result.status_code)) {
+            const u32 delay = https_file_download_detail::retry_delay_ms(r->retry_attempts + 1, now_ms);
+            if (delay && now_ms < r->deadline && delay < r->deadline - now_ms) {
+                ++r->retry_attempts;
+                r->retry_at_ms = now_ms + delay;
+                r->retry_pending = true;
+                r->draining = false;
+                LogEvent("download_retry")
+                    .field("attempt", static_cast<u64>(r->retry_attempts))
+                    .field("error", static_cast<u64>(r->result.error))
+                    .field("status_code", static_cast<u64>(r->result.status_code))
+                    .error("native_error", r->result.native_error)
+                    .field("delay_ms", static_cast<u64>(delay))
+                    .write(LogLevel::warning, "download");
+                r->result.error = HttpsFileDownloadError::none;
+                r->result.native_error = 0;
+                r->result.status_code = 0;
+                r->result.cleanup_pending = false;
+                r->result.cleanup_native_error = 0;
+                r->response_failed = false;
+                r->expected_bytes = r->request_expected_bytes;
+                r->policy = {r->expected_bytes, maximum_bytes(r), AttachmentDownloadResponseError::none};
+                r->plaintext = nullptr;
+                r->plaintext_bytes = r->plaintext_offset = r->write_bytes = 0;
+                r->plaintext_closed = false;
+                r->notify_at = 0;
+                write_release(&owner->committed_bytes, 0);
+                phase(owner, HttpsFileDownloadPhase::opening);
+                event_set(owner->notification);
+                return {delay, false};
+            }
+        }
         AcquireSRWLockExclusive(r->result_lock.native());
         const bool cleanup_changed = r->result.cleanup_pending != r->staged.stage_owned ||
             r->result.cleanup_native_error != cleanup;
@@ -231,6 +271,66 @@ void drive(HttpsFileDownload* owner, Runtime* r, TlsStreamEvent step) noexcept {
         }
     }
 }
+void start_attempt(HttpsFileDownload* owner, NetworkLoop* loop, Runtime* r) noexcept {
+    if (cancelled(owner)) {
+        drain(owner, r, HttpsFileDownloadError::cancelled, ERROR_OPERATION_ABORTED);
+        return;
+    }
+    if (r->tls_initialized) {
+        if (!tls_stream_drained(&r->tls)) {
+            drain(owner, r, HttpsFileDownloadError::worker);
+            return;
+        }
+        r->tls_initialized = false;
+    }
+    r->expected_bytes = r->request_expected_bytes;
+    r->policy = {r->expected_bytes, maximum_bytes(r), AttachmentDownloadResponseError::none};
+    r->response_failed = false;
+    r->plaintext = nullptr;
+    r->plaintext_bytes = r->plaintext_offset = r->write_bytes = 0;
+    r->plaintext_closed = false;
+    r->notify_at = 0;
+    const auto opened = create_stage(loop, r);
+    if (!opened.ok()) {
+        drain(owner, r, opened.error == StagedFileError::destination_changed
+                            ? HttpsFileDownloadError::destination_changed
+                            : HttpsFileDownloadError::file_open,
+              opened.native_error);
+        return;
+    }
+    if (!http_response_stream_initialize(
+            &r->response, {r->response_input, sizeof(r->response_input)}, r->expected_bytes,
+            maximum_bytes(r), 16 * 1024, 64, attachment_download_parse_response_head, &r->policy)) {
+        drain(owner, r, HttpsFileDownloadError::worker);
+        return;
+    }
+    if (!tls_stream_initialize(&r->tls, r->host,
+                               {{r->encrypted, sizeof(r->encrypted)},
+                                {r->handshake, sizeof(r->handshake)},
+                                {r->record, sizeof(r->record)}, true})) {
+        drain(owner, r, HttpsFileDownloadError::worker);
+        return;
+    }
+    r->tls_initialized = true;
+    r->idle_deadline_ms = deadline_after(clock_monotonic_milliseconds(), kHttpsFileDownloadIdleTimeoutMs);
+    phase(owner, HttpsFileDownloadPhase::connecting);
+    event_set(owner->notification);
+    drive(owner, r, tls_stream_begin_connect(&r->tls, loop));
+}
+void note_progress(Runtime* r, const NetworkCompletion& completion, u64 now_ms) noexcept {
+    if (!completion.succeeded || completion.stale)
+        return;
+    const bool resolved = completion.kind == NetworkOperationKind::resolve &&
+                          completion.resolver == &r->tls.resolver;
+    const bool socket_progress = completion.connection == &r->tls.connection &&
+        (completion.kind == NetworkOperationKind::connect ||
+         ((completion.kind == NetworkOperationKind::send || completion.kind == NetworkOperationKind::receive) &&
+          completion.transferred != 0));
+    const bool file_progress = completion.kind == NetworkOperationKind::file_write &&
+                               completion.file == &r->staged.file && completion.transferred != 0;
+    if (resolved || socket_progress || file_progress)
+        r->idle_deadline_ms = deadline_after(now_ms, kHttpsFileDownloadIdleTimeoutMs);
+}
 NetworkWorkerStep worker(void* context, NetworkLoop* loop, const NetworkWorkerEvent& event) noexcept {
     auto* owner = static_cast<HttpsFileDownload*>(context);
     auto* r = static_cast<Runtime*>(owner->runtime);
@@ -242,21 +342,7 @@ NetworkWorkerStep worker(void* context, NetworkLoop* loop, const NetworkWorkerEv
     if (event.kind == NetworkWorkerEventKind::started) {
         r->clock = clock_initialize(); r->started = clock_now();
         if (cancelled(owner)) drain(owner, r, HttpsFileDownloadError::cancelled, ERROR_OPERATION_ABORTED);
-        else {
-            const auto opened = create_stage(loop, r);
-            if (!opened.ok()) drain(owner, r, opened.error == StagedFileError::destination_changed ?
-                HttpsFileDownloadError::destination_changed : HttpsFileDownloadError::file_open, opened.native_error);
-            else if (!http_response_stream_initialize(
-                         &r->response, {r->response_input, sizeof(r->response_input)}, r->expected_bytes,
-                         maximum_bytes(r), 16 * 1024, 64, attachment_download_parse_response_head,
-                         &r->policy) ||
-                     !tls_stream_initialize(&r->tls, r->host,
-                                            {{r->encrypted, sizeof(r->encrypted)},
-                                             {r->handshake, sizeof(r->handshake)},
-                                             {r->record, sizeof(r->record)}, true}))
-                drain(owner, r, HttpsFileDownloadError::tls);
-            else { r->tls_initialized = true; phase(owner, HttpsFileDownloadPhase::connecting); drive(owner, r, tls_stream_begin_connect(&r->tls, loop)); }
-        }
+        else start_attempt(owner, loop, r);
     } else if (event.kind == NetworkWorkerEventKind::stop_requested) {
         r->stopping = true;
         if (!r->published) drain(owner, r, HttpsFileDownloadError::cancelled, ERROR_OPERATION_ABORTED);
@@ -264,6 +350,7 @@ NetworkWorkerStep worker(void* context, NetworkLoop* loop, const NetworkWorkerEv
         drain(owner, r, HttpsFileDownloadError::worker, static_cast<u32>(event.poll.completion.native_error));
     } else if (event.kind == NetworkWorkerEventKind::completion && event.poll.completion.kind != NetworkOperationKind::signal) {
         const auto& completion = event.poll.completion;
+        note_progress(r, completion, event.now_ms);
         if (completion.kind == NetworkOperationKind::file_write && completion.file == &r->staged.file) {
             if (!r->draining && !r->published) {
                 if (completion.stale || !completion.succeeded || !completion.transferred || completion.transferred > r->write_bytes)
@@ -281,13 +368,29 @@ NetworkWorkerStep worker(void* context, NetworkLoop* loop, const NetworkWorkerEv
             if (!r->draining && !r->published) drive(owner, r, step);
         }
     }
-    if (!r->draining && !r->published) {
+    if (r->retry_pending) {
+        if (cancelled(owner)) {
+            drain(owner, r, HttpsFileDownloadError::cancelled, ERROR_OPERATION_ABORTED);
+        } else if (event.now_ms >= r->deadline) {
+            drain(owner, r, HttpsFileDownloadError::timeout, WAIT_TIMEOUT);
+        } else if (event.now_ms >= r->retry_at_ms) {
+            r->retry_pending = false;
+            r->retry_at_ms = 0;
+            start_attempt(owner, loop, r);
+        }
+    }
+    if (!r->draining && !r->published && !r->retry_pending) {
         if (cancelled(owner)) drain(owner, r, HttpsFileDownloadError::cancelled, ERROR_OPERATION_ABORTED);
         else if (event.now_ms >= r->deadline) drain(owner, r, HttpsFileDownloadError::timeout, WAIT_TIMEOUT);
+        else if (!r->staged.file.pending && event.now_ms >= r->idle_deadline_ms)
+            drain(owner, r, HttpsFileDownloadError::timeout, WAIT_TIMEOUT);
     }
     if (r->draining || r->published || r->stopping) return finish(owner, r);
     const u64 now = clock_monotonic_milliseconds();
-    return {now >= r->deadline ? 0u : static_cast<u32>(minimum<u64>(r->deadline - now, 1000)), false};
+    u64 next = r->retry_pending ? minimum(r->retry_at_ms, r->deadline) : r->deadline;
+    if (!r->retry_pending && !r->staged.file.pending)
+        next = minimum(next, r->idle_deadline_ms);
+    return {now >= next ? 0u : static_cast<u32>(minimum<u64>(next - now, 1000)), false};
 }
 // The worker has exited, so a stream that started has drained and retired its buffers. The rest is wiped as far as
 // it can hold written bytes: a page that was never written is not made resident only to be cleared.
@@ -344,7 +447,8 @@ HttpsFileDownloadError https_file_download_start(HttpsFileDownload* owner, const
     const auto host = cdn_host_name(head.host);
     for (u32 i = 0; i < host.bytes; ++i) r->host[i] = static_cast<wchar_t>(host.data[i]);
     copy_bytes(r->path, request.path.data, request.path.count * sizeof(wchar_t));
-    r->path_units = request.path.count; r->head_bytes = head.request_bytes; r->expected_bytes = request.expected_bytes;
+    r->path_units = request.path.count; r->head_bytes = head.request_bytes;
+    r->request_expected_bytes = r->expected_bytes = request.expected_bytes;
     r->destination = request.destination; r->destination_exists = request.destination_exists; r->overwrite_authorized = request.overwrite_authorized;
     r->policy = {request.expected_bytes, maximum_bytes(r), AttachmentDownloadResponseError::none};
     r->deadline = clock_monotonic_milliseconds() + request.timeout_ms;
