@@ -32,7 +32,7 @@ void test_history_scrollback(void (*check)(bool, const char*) noexcept) noexcept
     app_detail::g_app.message_autoscroll = {};
     app_detail::g_app.message_autoscroll.active = true;
     app_detail::g_app.message_autoscroll.pointer_y = 24.0f;
-    check(app_detail::message_autoscroll_pointer(80.0f, 96.0f) &&
+    check(app_detail::message_autoscroll_update_pointer(app_detail::g_app.message_autoscroll, 96.0f) &&
               app_detail::g_app.message_autoscroll.pointer_y == 96.0f,
           "an active middle-click autoscroll claims pointer motion and updates its anchor displacement");
     app_detail::g_app.message_autoscroll = saved_autoscroll;
