@@ -359,7 +359,7 @@ u8 emphasis_marker(const Parser& parser, u32* style, DelimiterKind* kind) noexce
         return 0;
     // The bytes equal to the first one, up to three.
     const u32 left = parser.input.bytes - parser.input_offset;
-    u8 run = 1;
+    u32 run = 1;
     while (run < 3 && run < left && at[run] == first)
         ++run;
     if (first == '`') {
