@@ -87,7 +87,9 @@ bool application_startup_shell_gateway_ready(u64) noexcept {
 }
 void application_startup_shell_ready() noexcept {}
 bool application_startup_shell_take_release() noexcept {
-    return false;
+    const bool pending = account_pump_detail::startup_shell_release_pending;
+    account_pump_detail::startup_shell_release_pending = false;
+    return pending;
 }
 void application_startup_shell_pump(u64) noexcept {}
 u64 application_startup_shell_next_wake() noexcept {
@@ -110,6 +112,7 @@ u32 normal_media_pumps, forum_preview_pumps, covered_media_pumps;
 bool fixture_forum_active, fixture_preview_ok = true;
 bool navigation_ok = true, history_ok = true, order_ok = true, rejected;
 AccountModuleStatus next_status{};
+bool startup_shell_release_pending;
 u32 failures, catalog_restores, scoped_read_syncs, scoped_read_menu_refreshes;
 u64 scoped_read_wake;
 bool scoped_read_menu_ok = true;
@@ -158,6 +161,7 @@ AccountModuleStatus WINAPI pump(void*, u64) noexcept {
 void reset_counts() noexcept {
     refreshes = forced = history_calls = stops = login_returns = order = 0;
     friends_show_calls = 0;
+    startup_shell_release_pending = false;
     scoped_read_syncs = scoped_read_menu_refreshes = 0;
     scoped_read_menu_ok = true;
     order_ok = navigation_ok = history_ok = true;

@@ -1169,8 +1169,9 @@ u32 run_account_pump_tests() noexcept {
     next_status.coordinator_phase = static_cast<u8>(UserAccountCoordinatorPhase::running);
     next_status.running = true;
     g_app.preferences.open_friends_on_startup = true;
-    g_app.login.status = LoginStatus::restoring_session;
-    g_app.login.visible = true;
+    g_app.login.status = LoginStatus::idle;
+    g_app.login.visible = false;
+    startup_shell_release_pending = true;
     check(application_pump_account() && refreshes == 1 && forced == 1 && history_calls == 1 && order_ok,
           "ready_transition_coalesces_model_and_phase_presentation");
     check(friends_show_calls == 1,
