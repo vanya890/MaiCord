@@ -6,8 +6,6 @@ name: Static analysis
 # with: python tools/analysis/sarif_gate.py check ... --write-baseline (see the
 # gate step below for the arguments).
 on:
-  push:
-    branches: [security/codeql-high-alerts]
   workflow_call:
   workflow_dispatch:
   schedule:
