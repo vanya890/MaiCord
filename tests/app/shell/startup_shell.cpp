@@ -316,12 +316,32 @@ void test_startup_shell(void (*check)(bool, const char*) noexcept) noexcept {
           "startup shell: READY's channels keep the shell's selection");
 
     // A saved channel that no longer exists leaves its server pending.
+    const u32 saved_channel_count = shell->channel_count;
+    release(*target);
     check(initialize(*target), "startup shell: second fixture initializes");
     shell->channel_count = 0;
     check(startup_shell_apply(*shell, target->view()) && target->state.selected_guild_id == 20 &&
               !target->state.selected_channel_id && target->state.restore_channel_id == 201 &&
               target->state.restore_guild_id == 20,
           "startup shell: without its channel the saved server shows loading until READY");
+    shell->channel_count = saved_channel_count;
+    // The preference changes only the destination: cached guilds, channels and conversations stay resident.
+    release(*target);
+    check(initialize(*target), "startup shell: Friends-on-startup fixture initializes");
+    target->state.restore_channel_id = 201;
+    target->state.restore_guild_id = 20;
+    check(startup_shell_apply(*shell, target->view(), true) && target->state.home_selected &&
+              !target->state.restore_channel_id && !target->state.restore_guild_id &&
+              target->state.guild_count == 3 && target->state.channel_count == 3 &&
+              target->state.self_user_id == kSelf,
+          "startup shell: Friends preference overrides saved destination but keeps cached shell data");
+    release(*target);
+    check(initialize(*target), "startup shell: last-location opt-out fixture initializes");
+    target->state.restore_channel_id = 201;
+    target->state.restore_guild_id = 20;
+    check(startup_shell_apply(*shell, target->view(), false) && !target->state.home_selected &&
+              target->state.selected_channel_id == 201 && target->state.selected_guild_id == 20,
+          "startup shell: opting out continues to restore the saved channel");
     release(*target);
     release(*source);
     VirtualFree(image, 0, MEM_RELEASE);

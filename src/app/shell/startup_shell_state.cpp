@@ -228,7 +228,8 @@ void startup_shell_capture(const StartupShellStores& stores, const MessageStore*
         capture_authors(shell, stores, *messages);
 }
 
-bool startup_shell_apply(const StartupShell& s, const StartupShellStores& stores) noexcept {
+bool startup_shell_apply(const StartupShell& s, const StartupShellStores& stores,
+                         bool open_friends_on_startup) noexcept {
     ChatStateStore& state = *stores.state;
     // Each upsert would select the restoration target as soon as it is
     // resident; the saved selection is placed once everything is in.
@@ -313,8 +314,10 @@ bool startup_shell_apply(const StartupShell& s, const StartupShellStores& stores
             saturating_increment(stores.users->revision);
     }
     const bool placed =
-        (s.channel_id && chat_state_store_select_channel(&state, s.channel_id).ok()) ||
-        (s.guild_id && chat_state_store_select_pending_guild(&state, s.guild_id, s.channel_id).ok());
+        open_friends_on_startup
+            ? chat_state_store_select_home(&state).ok()
+            : ((s.channel_id && chat_state_store_select_channel(&state, s.channel_id).ok()) ||
+               (s.guild_id && chat_state_store_select_pending_guild(&state, s.guild_id, s.channel_id).ok()));
     if (!placed) {
         state.restore_channel_id = restore_channel;
         state.restore_guild_id = restore_guild;

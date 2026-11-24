@@ -14,6 +14,10 @@ extern u32 refreshes, forced, history_calls, stops, login_returns, order;
 
 extern u32 presentation_failures;
 
+extern u32 friends_show_calls;
+
+extern bool startup_shell_release_pending;
+
 extern bool forum_sync_ok;
 
 extern u32 normal_media_pumps, forum_preview_pumps, covered_media_pumps;
