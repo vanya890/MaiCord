@@ -126,7 +126,8 @@ else()
         src/app/media/attachment_probe.cpp src/app/media/attachment_media_probe.cpp
         src/app/chat/threads/header_activation.cpp src/app/chat/threads/header.cpp
         src/app/shell/quick_switcher.cpp src/app/chat/messages/forward.cpp
-        src/app/media/downloads.cpp src/app/media/downloads_input.cpp src/app/shell/shortcuts.cpp
+        src/app/media/downloads.cpp src/app/media/downloads_input.cpp
+        src/app/shell/shortcuts.cpp src/app/shell/custom_keybind_input.cpp
         src/app/settings/keybinds_settings.cpp src/app/chat/messages/pinned_messages.cpp
         src/app/media/picker.cpp src/app/media/picker_projection.cpp src/app/media/picker_stickers.cpp
         src/app/media/picker_input.cpp src/app/media/gif_favorites.cpp
