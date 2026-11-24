@@ -14,6 +14,7 @@ param(
     [switch]$Execute,
     [string]$Probe,
     [string]$ProfileRoot,
+    [string]$ReportPath,
     [ValidateRange(1, 600)][int]$RunTimeoutSeconds = 15,
     # Run each launch under cdb and print the faulting stack (diagnosis only).
     [switch]$Debugger,
@@ -26,6 +27,15 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+if ($ReportPath) {
+    $reportDirectory = Split-Path -Parent $ReportPath
+    if ($reportDirectory -and !(Test-Path -LiteralPath $reportDirectory -PathType Container)) {
+        [void](New-Item -ItemType Directory -Force -Path $reportDirectory)
+    }
+    if (!$Execute -or !(Test-Path -LiteralPath $ReportPath -PathType Leaf)) {
+        [IO.File]::WriteAllText($ReportPath, '', [Text.UTF8Encoding]::new($false))
+    }
+}
 if ($ProductionStartup) {
     if ($WarmOnly -or $Debugger -or $Sampling -or $Owners) {
         throw '-ProductionStartup does not support -WarmOnly, -Debugger, -Sampling or -Owners.'
@@ -89,6 +99,9 @@ function Invoke-Probe([string]$RunProfile) {
         $text = $stdout.GetAwaiter().GetResult()
         [void]$stderr.GetAwaiter().GetResult()
         $code = $process.ExitCode
+        if ($ReportPath) {
+            [IO.File]::AppendAllText($ReportPath, $text + [Environment]::NewLine, [Text.UTF8Encoding]::new($false))
+        }
     } finally {
         # This handle belongs only to the child launched above. Never locate or
         # terminate another MaiCord instance when a benchmark fails.
