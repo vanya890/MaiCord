@@ -795,6 +795,11 @@ bool application_pump_account() noexcept {
         g_app.login.status = LoginStatus::idle;
         if (!application_synchronize_login_view())
             return false;
+        // The startup shell restores the navigation model before authentication
+        // completes. Showing Home must also activate its Friends presentation;
+        // otherwise the selected recent DM remains the visible page.
+        if (g_app.preferences.open_friends_on_startup && !application_friends_show())
+            log_write(LogLevel::warning, "friends", "startup_show_failed");
         application_catalog_restore();
         application_request_frame();
     }
