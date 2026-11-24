@@ -100,7 +100,10 @@ void test_recorder(Check check) noexcept {
     shortcut_recorder_start(&recorder, ShortcutRecordMode::single_key);
     const bool mouse = shortcut_recorder_input(&recorder, true, key::xbutton1, 0, &chord) == ShortcutRecordStep::recorded &&
                        chord.key == key::xbutton1;
-    check(single && cleared && mouse,
+    shortcut_recorder_start(&recorder, ShortcutRecordMode::single_key);
+    const bool mouse_forward = shortcut_recorder_input(&recorder, true, key::xbutton2, 0, &chord) ==
+                                   ShortcutRecordStep::recorded && chord.key == key::xbutton2;
+    check(single && cleared && mouse && mouse_forward,
           "shortcut recorder: push-to-talk mode takes the first key or mouse button; Backspace clears");
 }
 
@@ -114,16 +117,33 @@ void test_custom(Check check) noexcept {
     };
     const bool added = custom_keybinds_add(&keybinds, {K::toggle_mute, {'M', C | L}}, &error) && error == E::none &&
                        custom_keybinds_add(&keybinds, {K::toggle_deafen, {key::f9, 0}}) && keybinds.count == 2;
+    CustomKeybinds side_buttons{};
+    const bool side_buttons_added =
+        custom_keybinds_add(&side_buttons, {K::toggle_mute, {key::xbutton1, 0}}, &error) &&
+        custom_keybinds_add(&side_buttons, {K::toggle_deafen, {key::xbutton2, 0}}, &error) &&
+        custom_keybinds_find(side_buttons, {key::xbutton1, 0}) == 0 &&
+        custom_keybinds_find(side_buttons, {key::xbutton2, 0}) == 1;
+    u8 side_record[kCustomKeybindsMaximumBytes]{};
+    CustomKeybinds side_decoded{};
+    const u32 side_bytes = custom_keybinds_encode(side_buttons, {side_record, sizeof(side_record)});
+    const bool side_roundtrip = side_bytes && custom_keybinds_decode({side_record, side_bytes}, &side_decoded) &&
+                                bytes_equal(&side_buttons, &side_decoded, sizeof(side_buttons));
     check(added && rejects({K::toggle_deafen, {'M', C | L}}, E::duplicate) &&
               rejects({K::toggle_mute, {'M', C | H}}, E::reserved) && rejects({K::toggle_mute, {'M', H}}, E::needs_modifier) &&
               rejects({K::toggle_mute, {'V', C}}, E::system) && rejects({K::toggle_mute, {key::f4, L}}, E::system) &&
               rejects({K::toggle_mute, {key::left, C | H}}, E::system) &&
               custom_keybind_check(keybinds, {K::toggle_mute, {key::left, C | L}}) == E::none &&
+              custom_keybind_check(keybinds, {K::toggle_mute, {key::xbutton1, 0}}) == E::none &&
+              custom_keybind_check(keybinds, {K::toggle_deafen, {key::xbutton2, 0}}) == E::none &&
+              custom_keybind_check(keybinds, {K::toggle_mute, {key::lbutton, 0}}) == E::invalid &&
+              custom_keybind_check(keybinds, {K::toggle_mute, {key::mbutton, 0}}) == E::invalid &&
               custom_keybind_check(keybinds, {K::toggle_streamer_mode, {'S', C | L}}) == E::none &&
               utf8_equal(custom_keybind_action_label(K::toggle_streamer_mode), utf8_literal("Toggle Streamer Mode")) &&
               rejects({K::toggle_mute, {'Q', 0}}, E::needs_modifier) && rejects({K::push_to_talk, {'Q', C}}, E::invalid) &&
               rejects({K::toggle_mute, {key::shift, C}}, E::invalid) && rejects({K::toggle_mute, {}}, E::invalid) &&
-              keybinds.count == 2,
+              keybinds.count == 2 && side_buttons_added && side_roundtrip &&
+              label_is({key::xbutton1, 0}, utf8_literal("Mouse 4")) &&
+              label_is({key::xbutton2, 0}, utf8_literal("Mouse 5")),
           "custom keybinds: duplicates, built-in chords, typing keys and stored-elsewhere actions are refused");
     check(custom_keybinds_find(keybinds, {key::f9, 0}) == 1 && custom_keybinds_find(keybinds, {key::f9, C}) == kCustomKeybindMaximum,
           "custom keybinds: lookup matches exact chords");
