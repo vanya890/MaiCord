@@ -543,8 +543,10 @@ NativeLatinBoundaryStorage boundary_storage(Slice<NativeParagraphRun> runs) noex
     // Derive both borrowed views from the allocation, never the UTF-8 length.
     static_assert(sizeof(NativeParagraphRun)>=sizeof(u32)+2);
     if(!runs.count||!runs.data)return {};
-    auto* scalars=reinterpret_cast<u32*>(runs.data);
-    return {{scalars,runs.count},{reinterpret_cast<u8*>(scalars+runs.count),runs.count+1}};
+    auto* bytes = reinterpret_cast<u8*>(runs.data);
+    auto* scalars = reinterpret_cast<u32*>(bytes);
+    auto* breaks = bytes + static_cast<usize>(runs.count) * sizeof(u32);
+    return {{scalars, runs.count}, {breaks, runs.count + 1}};
 }
 // Whether the text at byte begins a paragraph: it starts the text or follows CR, LF, VT, FF, NEL, LS or PS.
 bool begins_paragraph(Utf8View text,u32 byte) noexcept {
