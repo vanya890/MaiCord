@@ -171,6 +171,10 @@ void test_client_preferences(void (*check)(bool, const char*) noexcept) noexcept
     check(version9 && reject(ClientPreferencesError::checksum, 80),
           "preferences: a version 9 record migrates with the newer fields at their defaults");
     auto version10_value = defaults;
+    version10_value.theme = ClientTheme::ocean;
+    version10_value.output_volume = 77;
+    version10_value.message_group_spacing = 4;
+    version10_value.taskbar_flash = false;
     version10_value.tabs_enabled = true;
     version10_value.open_friends_on_startup = false;
     bool version10 = client_preferences_encode(version10_value, {record, kBytes}).ok();
