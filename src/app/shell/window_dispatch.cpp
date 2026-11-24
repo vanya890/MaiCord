@@ -258,6 +258,11 @@ bool chain(const WindowEvent& event, WindowEventResult* answer) noexcept {
             type == EventType::wheel)
             application_read_state_activity();
         update_keyboard_focus_visible(content);
+        // An active timeline gesture owns pointer motion before navigation, video and widget routers
+        // can consume it; otherwise the anchor never receives the new pointer position.
+        if (type == EventType::pointer_move &&
+            message_autoscroll_pointer(client_dip_x(content), client_dip_y(content)))
+            return true;
         // Typing, focus loss or another button ends a multi-click sequence.
         if (type == EventType::key_down || (type == EventType::character && !system_key) || input_focus_lost(event) ||
             input_press(event, PointerButton::right) || input_press(event, PointerButton::middle))
@@ -291,14 +296,17 @@ bool chain(const WindowEvent& event, WindowEventResult* answer) noexcept {
         // Leaving the client retires video hover even when a modal owns the event.
         // The observer preserves an active seek/volume capture and never consumes it.
         if (type == EventType::pointer_leave) {
+            message_autoscroll_stop();
             application_video_pointer(content);
             if (g_app.renderer_ready && !application_message_hover_leave())
                 log_write(LogLevel::error, "ui", "message_hover_leave_failed");
             // The DM profile's name effect animates only under the pointer.
             application_dm_profile_hover({-1, -1});
         }
-        if (input_focus_lost(event))
+        if (input_focus_lost(event)) {
+            message_autoscroll_stop();
             application_video_blur();
+        }
         // The image magnifier watches the pointer, Ctrl and focus; only the wheel over a shown lens is its own.
         if (g_app.renderer_ready && application_image_zoom_message(content))
             return true;
@@ -386,6 +394,12 @@ bool chain(const WindowEvent& event, WindowEventResult* answer) noexcept {
         if ((input_press(content) || input_release(content) || input_move(content)) &&
             application_video_pointer(content))
             return true;
+        // Give the message timeline its middle-button gesture before the
+        // generic widget router can claim a press on a message row.
+        if (type == EventType::pointer_down && input_press(event, PointerButton::middle) &&
+            g_app.renderer_ready &&
+            message_autoscroll_toggle(client_dip_x(content), client_dip_y(content)))
+            return true;
         if (application_button_pointer(content))
             return true;
     }
@@ -460,6 +474,7 @@ bool chain(const WindowEvent& event, WindowEventResult* answer) noexcept {
         return true;
     }
     case EventType::wheel:
+        message_autoscroll_stop();
         if (g_app.renderer_ready && handle_scroll_wheel(content))
             return true;
         break;
@@ -524,6 +539,7 @@ bool chain(const WindowEvent& event, WindowEventResult* answer) noexcept {
         break;
     }
     case EventType::capture_lost:
+        message_autoscroll_stop();
         application_video_cancel_pointer();
         application_profile_pointer(UiButtonPointerEvent::cancel, {});
         application_dm_profile_pointer(UiButtonPointerEvent::cancel, {});
@@ -537,6 +553,7 @@ bool chain(const WindowEvent& event, WindowEventResult* answer) noexcept {
         return true;
     case EventType::pointer_down:
         if (input_press(event)) {
+            message_autoscroll_stop();
             const UiPoint dip{client_dip_x(content), client_dip_y(content)};
             if (application_profile_pointer(UiButtonPointerEvent::press, dip))
                 return true;
@@ -604,6 +621,10 @@ bool chain(const WindowEvent& event, WindowEventResult* answer) noexcept {
     case EventType::key_down: {
         const u32 code = event.key.key;
         const bool repeated = input_repeated(event);
+        if (!system_key && code == key::escape && g_app.message_autoscroll.active) {
+            message_autoscroll_stop();
+            return true;
+        }
         if (system_key) {
             if (route_application_input(UiInputKind::system_key_down, code, repeated))
                 return true;
@@ -622,6 +643,7 @@ bool chain(const WindowEvent& event, WindowEventResult* answer) noexcept {
             return true;
         break;
     case EventType::cancel_input:
+        message_autoscroll_stop();
         application_video_cancel_pointer();
         ui_button_keyboard_cancel(&g_app.button_keyboard);
         break;
@@ -650,6 +672,7 @@ bool chain(const WindowEvent& event, WindowEventResult* answer) noexcept {
             // As in the official client, a recording stops when the client stops being active.
             application_voice_message_deactivated();
         }
+        message_autoscroll_stop();
         g_app.composer_menu_held_key = 0;
         application_composer_text_input_suspend();
         ui_button_keyboard_cancel(&g_app.button_keyboard);
@@ -671,6 +694,7 @@ bool chain(const WindowEvent& event, WindowEventResult* answer) noexcept {
     case EventType::ime_delete_surrounding:
         return secure_text_store_ime_event(event);
     case EventType::context_menu: {
+        message_autoscroll_stop();
         if (!g_app.renderer_ready)
             break;
         if (g_app.reaction_viewer.active)

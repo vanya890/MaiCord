@@ -325,6 +325,22 @@ struct LoginRuntime {
 #endif
 };
 
+struct MessageAutoscroll {
+    float anchor_y;
+    float pointer_y;
+    u64 last_tick_us;
+    u64 channel_id;
+    double fractional_units;
+    bool active;
+};
+
+inline bool message_autoscroll_update_pointer(MessageAutoscroll& scroll, float y) noexcept {
+    if (!scroll.active)
+        return false;
+    scroll.pointer_y = y;
+    return true;
+}
+
 struct Application {
     struct LoadTrace {
         i64 channel_started;
@@ -398,6 +414,7 @@ struct Application {
     i64 process_start;
     u64 frame_clock_watchdog_at_us;
     UiScrollHost scroll_host;
+    MessageAutoscroll message_autoscroll;
     // Active content surface; its logical row focus survives virtual rebuilds.
     // Managers live in Application. Popups temporarily retain this owner.
     UiWidgetManager* context_focus;

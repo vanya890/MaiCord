@@ -12,6 +12,30 @@ bool application_thread_browser_read_blocked() noexcept { return false; }
 }
 namespace maicord {
 void test_history_scrollback(void (*check)(bool, const char*) noexcept) noexcept {
+    check(app_detail::message_autoscroll_velocity(12.0f) == 0.0f &&
+              app_detail::message_autoscroll_velocity(-12.0f) == 0.0f,
+          "middle-click autoscroll has a neutral dead zone around its anchor");
+    check(app_detail::message_autoscroll_velocity(112.0f) == 800.0f &&
+              app_detail::message_autoscroll_velocity(-112.0f) == -800.0f,
+          "middle-click autoscroll speed follows pointer distance and direction");
+    check(app_detail::message_autoscroll_velocity(10000.0f) == 1000.0f &&
+              app_detail::message_autoscroll_velocity(-10000.0f) == -1000.0f,
+          "middle-click autoscroll speed is bounded in both directions");
+    check(app_detail::message_autoscroll_surface_blocked(true, false, false, false, false) &&
+              app_detail::message_autoscroll_surface_blocked(false, true, false, false, false) &&
+              app_detail::message_autoscroll_surface_blocked(false, false, true, false, false) &&
+              app_detail::message_autoscroll_surface_blocked(false, false, false, true, false) &&
+              app_detail::message_autoscroll_surface_blocked(false, false, false, false, true) &&
+              !app_detail::message_autoscroll_surface_blocked(false, false, false, false, false),
+          "middle-click autoscroll yields to Friends, inbox and other covering surfaces");
+    const auto saved_autoscroll = app_detail::g_app.message_autoscroll;
+    app_detail::g_app.message_autoscroll = {};
+    app_detail::g_app.message_autoscroll.active = true;
+    app_detail::g_app.message_autoscroll.pointer_y = 24.0f;
+    check(app_detail::message_autoscroll_update_pointer(app_detail::g_app.message_autoscroll, 96.0f) &&
+              app_detail::g_app.message_autoscroll.pointer_y == 96.0f,
+          "an active middle-click autoscroll claims pointer motion and updates its anchor displacement");
+    app_detail::g_app.message_autoscroll = saved_autoscroll;
     MessageRecord records[6]{}; u32 order[6]{}, heights[6]{}; u64 sums[6]{}; u8 text[512]{};
     MessageStore store{}; UiVariableList list{}; MessageTimeline timeline{};
     const u32 row = ui_extent_units(300.0f);
