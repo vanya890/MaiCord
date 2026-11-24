@@ -172,8 +172,6 @@ bool continue_send(TlsStream* stream) noexcept {
 bool start_connect_candidate(TlsStream* stream, NetworkLoop* loop) noexcept {
     while (stream->next_address < stream->resolver.address_count) {
         const NetworkAddress& candidate = stream->resolver.addresses[stream->next_address++];
-        if (stream->address_filter && !stream->address_filter(stream->address_filter_context, candidate))
-            continue;
         const NetworkResult connected = network_connection_connect(loop, &stream->connection, candidate);
         if (connected.ok()) {
             ++stream->outstanding_operations;
@@ -444,15 +442,6 @@ bool tls_stream_initialize_endpoint(TlsStream* stream, const wchar_t* server_nam
     decimal_write(stream->service, port);
     stream->buffers = buffers;
     byte_queue_initialize(&stream->encrypted_input, buffers.encrypted_input);
-    return true;
-}
-
-bool tls_stream_set_address_filter(TlsStream* stream, TlsStreamAddressFilter filter, void* context) noexcept {
-    if (!stream || stream->state != TlsStreamState::empty || stream->resolver.pending ||
-        stream->outstanding_operations || !stream->server_name)
-        return false;
-    stream->address_filter = filter;
-    stream->address_filter_context = context;
     return true;
 }
 
