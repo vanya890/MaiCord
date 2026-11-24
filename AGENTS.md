@@ -109,3 +109,110 @@ overrides, per-system seams); each area's design notes are in the `README.md` be
 - Update tests with every behaviour change and register them in `cmake/test_registry.cmake` (`ONLY WINDOWS`/`ONLY LINUX` for
   code one system builds). A test on the headless window lists `maicord_window_null` before `maicord_platform`.
 - Imperative subject lines, one topic per commit.
+
+
+## Multi-agent development and coordination
+
+These rules apply to every human contributor and AI agent working in this repository. They supplement the technical rules above; they do not override them. If instructions conflict, follow the more restrictive safety/build rule and ask the project coordinator to resolve the conflict before editing.
+
+### 1. Required startup checks
+
+Before starting a non-trivial task:
+
+1. Read this file completely, then read the relevant directory-level README/design notes and `CONTRIBUTING.md`.
+2. Inspect the current default branch, relevant Issues, open PRs, recent commits, and active branches. Do not assume a task or branch is unused because another chat did not mention it.
+3. Search for existing implementations, dependencies, tests, and upstream solutions before creating new infrastructure.
+4. Record the task's goal, acceptance criteria, likely files, dependencies, risks, and validation plan.
+5. Check whether another agent already owns the same files or behavior. If ownership overlaps, coordinate first; do not race-edit.
+
+### 2. Task ownership and parallel work
+
+- Every independently deliverable task must have a GitHub Issue, or be explicitly tracked as a subtask of an existing Issue. Include links to related Issues and PRs.
+- Every task has exactly one **lead owner** responsible for implementation, tests, status reporting, and handoff. Other agents may review or perform explicitly scoped subtasks.
+- Every concurrent implementation uses its own uniquely named branch, based on a recorded current base commit. Never have two agents commit to the same working branch concurrently.
+- Before coding, the lead posts a task claim in the Issue: owner/agent, branch, base SHA, files or modules in scope, exclusions, dependencies, expected deliverables, and validation commands.
+- Maintain a file/module ownership boundary. Two agents must not modify the same file concurrently unless the coordinator explicitly splits the work into non-overlapping sections and agrees on integration order.
+- Prefer parallel tasks with disjoint files and clear interfaces. Shared headers, build configuration, generated files, registries, public interfaces, and central documentation are coordination-sensitive resources.
+- One task owns each shared integration point. Dependent tasks wait for its interface/commit or use a documented contract; do not invent parallel incompatible APIs.
+- Do not create duplicate fixes for an existing Issue/PR. If new evidence changes the scope, update the owning Issue and notify the coordinator.
+- An agent that becomes blocked must stop conflicting work, report the exact blocker and evidence, and leave the branch in a reviewable state.
+
+### 3. Branch and change isolation
+
+- Use a branch name that identifies the task, for example `fix/issue-23-short-description`, `feature/stereo-monitor`, or `docs/agent-workflow`.
+- Do not commit directly to `master` for task implementation. Use a PR for review and integration.
+- Do not force-push, reset, rebase shared branches, overwrite another agent's commits, or discard unrecognized working-tree changes.
+- Before every commit, inspect the diff and status. Stage only files owned by the task; never use broad staging when unrelated changes may exist.
+- Keep commits small and single-purpose. Do not include generated artifacts or local build outputs unless the task explicitly requires them.
+- If the base branch advances, inspect the incoming changes and coordinate a merge/rebase strategy. Never silently resolve semantic conflicts by choosing one side.
+- Do not edit generated files manually when a generator is the source of truth. Regenerate them using the documented command.
+
+### 4. Dependencies and integration order
+
+- Mark tasks as `blocked-by`, `blocks`, or `independent` in the Issue and in handoff notes.
+- Define interfaces and data contracts before parallel implementation of dependent components.
+- The coordinator maintains the cross-task dependency map and decides integration order. A lead owner may not unilaterally change another task's scope or shared interface.
+- Integrate the smallest coherent PR first. Rebase dependent branches only after the prerequisite change is available, then rerun affected tests.
+- If two PRs overlap, pause one integration path and perform a joint conflict review. Do not merge merely because GitHub reports `mergeable: true`.
+- After each merge, re-check dependent PRs, CI, and the default branch before proceeding.
+
+### 5. Required status and handoff format
+
+Every agent reports meaningful progress in the task Issue and to the coordinator using this structure:
+
+```text
+TASK: #<issue> — <short title>
+STATUS: planned | in_progress | blocked | review | done
+OWNER: <agent/chat>
+BRANCH: <branch> @ <base SHA>
+SCOPE: <files/modules owned>
+DEPENDENCIES: <issues/PRs or none>
+CHANGES: <commits and concrete behavior changed>
+TESTS: <commands and pass/fail results>
+CI: <run URL and actual conclusion, or pending>
+RISKS/BLOCKERS: <specific evidence or none>
+NEXT: <single next action>
+HANDOFF: <what the next agent/reviewer needs>
+```
+
+- Distinguish implemented, locally tested, CI-tested, manually verified, and released. They are not interchangeable.
+- Report exact commit SHAs, PR/Issue links, workflow run URLs, test commands, and artifact links where applicable.
+- Do not report "done" while tests or required CI are pending, a known blocker remains, or the acceptance criteria are unmet.
+- A receiving agent acknowledges ownership and scope before modifying the handed-off files.
+
+### 6. Review and merge gates
+
+A PR is ready for review only when it has:
+- A clear problem statement, scope, rationale, and linked Issue.
+- A concise list of changed behavior and files, including compatibility implications.
+- Regression tests for behavior changes and relevant test registration.
+- Actual build/test results, CI run links, and known limitations.
+- No unrelated changes, unresolved review threads, or unexplained generated-file changes.
+
+Reviewers independently inspect the diff and test coverage; the author’s summary is not a substitute for review. Security findings must be traced to their actual source/sink and fixed or documented with evidence; do not suppress findings merely to obtain a green dashboard.
+
+A successful CI run is necessary but not sufficient for merge. Verify the PR head SHA matches the tested commit, all required checks pass, review threads are resolved, the base is current, and the merge result will not invalidate dependent work. Merge only when the project owner/coordinator has authorized it under the current task instructions.
+
+### 7. Platform and build policy
+
+- **Current development priority: Windows.** Run the documented Windows build and relevant tests for implementation work.
+- Do not spend CI capacity on Linux client builds during the current Windows-focused development phase unless the coordinator or user explicitly requests Linux validation, or a change specifically requires Linux-only validation.
+- Linux-specific workflow/configuration changes still require appropriate static validation and targeted checks when requested; do not claim Linux runtime validation if it was not run.
+- Use only the documented build directories, locks, scripts, and safety rules in the original Build and test section above. Never run competing builds in the same build tree or terminate a user's running client.
+- Performance changes require before/after measurements under the existing performance policy. Do not claim an optimization based only on code inspection.
+
+### 8. Coordinator responsibilities and authority
+
+The project coordinator maintains the single source of truth for roadmap, task ownership, dependencies, blockers, integration order, and release readiness. The coordinator:
+- Checks repository state rather than trusting status summaries.
+- Prevents duplicate work and overlapping file ownership.
+- Assigns independent tasks to separate agents/branches and sequences dependent work.
+- Requests reviews, verifies CI and artifacts, and returns incomplete work for correction.
+- Updates Issues and project memory when decisions or statuses materially change.
+- Does not silently broaden task scope or override the repository's technical constraints.
+
+Specialist agents own their implementation and evidence. They must promptly report material changes, blockers, and scope changes to the coordinator. If no coordinator is available, agents may continue only clearly independent work and must not make shared-interface or integration decisions.
+
+### 9. Definition of done
+
+A task is complete only when its acceptance criteria are met, its changes are committed on the task branch, the PR is reviewed and integrated when authorized, required Windows checks pass, dependent work is revalidated, and the Issue is updated with final commit/PR/CI evidence. Release completion additionally requires a verified release artifact and a working download link.
