@@ -43,10 +43,11 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $report = Join-Path $env:RUNNER_TEMP 'timing.txt'
-          & ./tools/perf/run_perf.ps1 -Runs 3 -Raw 2>&1 | Tee-Object -FilePath $report
+          & ./tools/perf/run_perf.ps1 -Runs 3 -RunTimeoutSeconds 60 -Raw 6>&1 2>&1 | Tee-Object -FilePath $report -Encoding UTF8
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           @(
-            "commit=$env:GITHUB_SHA"
+            "tested_commit=$env:GITHUB_SHA"
+            "source_commit=${{ github.event.pull_request.head.sha || github.sha }}"
             "runner=$env:ImageOS $env:ImageVersion"
             "llvm=$env:MAICORD_LLVM_VERSION"
             "mode=timing"
@@ -80,10 +81,11 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $report = Join-Path $env:RUNNER_TEMP 'sampling.txt'
-          & ./tools/perf/run_perf.ps1 -Runs 1 -WarmOnly -Sampling -Raw 2>&1 | Tee-Object -FilePath $report
+          & ./tools/perf/run_perf.ps1 -Runs 1 -WarmOnly -Sampling -RunTimeoutSeconds 60 -Raw 6>&1 2>&1 | Tee-Object -FilePath $report -Encoding UTF8
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           @(
-            "commit=$env:GITHUB_SHA"
+            "tested_commit=$env:GITHUB_SHA"
+            "source_commit=${{ github.event.pull_request.head.sha || github.sha }}"
             "runner=$env:ImageOS $env:ImageVersion"
             "llvm=$env:MAICORD_LLVM_VERSION"
             "mode=cpu-sampling"
@@ -117,10 +119,11 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $report = Join-Path $env:RUNNER_TEMP 'owners.txt'
-          & ./tools/perf/run_perf.ps1 -Runs 1 -WarmOnly -Owners -Raw 2>&1 | Tee-Object -FilePath $report
+          & ./tools/perf/run_perf.ps1 -Runs 1 -WarmOnly -Owners -RunTimeoutSeconds 60 -Raw 6>&1 2>&1 | Tee-Object -FilePath $report -Encoding UTF8
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           @(
-            "commit=$env:GITHUB_SHA"
+            "tested_commit=$env:GITHUB_SHA"
+            "source_commit=${{ github.event.pull_request.head.sha || github.sha }}"
             "runner=$env:ImageOS $env:ImageVersion"
             "llvm=$env:MAICORD_LLVM_VERSION"
             "mode=memory-owners"
