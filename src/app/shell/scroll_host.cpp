@@ -303,10 +303,11 @@ bool message_autoscroll_pointer(float x, float y) noexcept {
     auto& scroll = g_app.message_autoscroll;
     if (!scroll.active)
         return false;
-    if (scroll.pointer_y != y) {
-        scroll.pointer_y = y;
+    const bool changed = scroll.pointer_y != y;
+    if (!message_autoscroll_update_pointer(scroll, y))
+        return false;
+    if (changed)
         application_request_frame();
-    }
     (void)x;
     return true;
 }
