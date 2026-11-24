@@ -263,6 +263,8 @@ void finish(Slot& slot, u32 error, u32 status) noexcept {
 }
 
 void run(Slot& slot, UpdateHttpsTransport* https) noexcept {
+    if (read_acquire(&slot.cancel_requested))
+        return finish(slot, MC_HTTP_E_DENIED, 0);
     // Reserve the whole allowed response up front; pages are committed as bytes arrive.
     slot.response_reserved = align_page(slot.max_response ? slot.max_response : 4096);
     slot.response = static_cast<u8*>(pages_reserve(slot.response_reserved));
@@ -285,6 +287,8 @@ void run(Slot& slot, UpdateHttpsTransport* https) noexcept {
         const Utf8View host{at.origin, at.origin_bytes};
         const UpdateHttpRequest request{at.host, host, {at.target, at.target_bytes}, slot.max_response, sink, &slot};
         UpdateHttpResponse response{};
+        if (read_acquire(&slot.cancel_requested) || !slot_allows(slot, host))
+            return finish(slot, MC_HTTP_E_DENIED, 0);
         const UpdateTransportError sent = plugin_http_network_exchange(https, request, options, &response);
         // A host can be revoked while the transport is in flight. Do not deliver its result or follow a
         // redirect using the stale approval snapshot.
