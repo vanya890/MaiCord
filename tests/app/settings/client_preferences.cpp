@@ -182,6 +182,7 @@ void test_client_preferences(void (*check)(bool, const char*) noexcept) noexcept
     version10 = version10 && client_preferences_decode({record, kBytes}, &decoded).ok() &&
                 client_preferences_equal(decoded, version10_expected);
     check(version10, "preferences: version 10 preserves title tabs and migrates Friends-on-startup to enabled");
+    decoded = sentinel;
     reset();
     record[0] ^= 1;
     check(reject(ClientPreferencesError::format), "preferences: magic failure preserves output");
