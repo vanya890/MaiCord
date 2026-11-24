@@ -86,6 +86,7 @@ struct Network {
     u32 contacted_count;
 };
 Network g_network;
+volatile Atomic32 g_transport_cancelled;
 volatile Atomic32 g_hold_entered;
 volatile Atomic32 g_hold_release;
 
@@ -966,14 +967,19 @@ void run() noexcept {
 
 namespace maicord {
 UpdateHttpsTransport* plugin_http_network_open() noexcept {
+    write_release(&plugin_network_tests::g_transport_cancelled, 0);
     return reinterpret_cast<UpdateHttpsTransport*>(&plugin_network_tests::g_network);
 }
 UpdateTransportError plugin_http_network_exchange(UpdateHttpsTransport* https, const UpdateHttpRequest& request,
                                                   const HttpsExchangeOptions& options,
                                                   UpdateHttpResponse* response) noexcept {
+    if (read_acquire(&plugin_network_tests::g_transport_cancelled))
+        return UpdateTransportError::cancelled;
     return plugin_network_tests::exchange(https, request, options, response);
 }
-void plugin_http_network_cancel(UpdateHttpsTransport*) noexcept {}
+void plugin_http_network_cancel(UpdateHttpsTransport*) noexcept {
+    write_release(&plugin_network_tests::g_transport_cancelled, 1);
+}
 void plugin_http_network_close(UpdateHttpsTransport*) noexcept {}
 } // namespace maicord
 
