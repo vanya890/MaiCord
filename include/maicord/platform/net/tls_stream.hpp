@@ -77,6 +77,7 @@ enum class TlsStreamReadAction : u8 {
 using TlsStreamCommitHandler = void (*)(void* context, ConstSlice<u8> committed) noexcept;
 using TlsStreamReadHandler = TlsStreamReadAction (*)(void* context, ConstSlice<u8> plaintext,
                                                      bool peer_closed) noexcept;
+using TlsStreamAddressFilter = bool (*)(void* context, const NetworkAddress& address) noexcept;
 
 // tls_stream_begin_connect clears every member before `encrypted_input`, empties that queue and keeps the rest.
 struct TlsStream {
@@ -134,6 +135,9 @@ struct TlsStream {
     const wchar_t* server_name;
     wchar_t service[6];
     TlsStreamState state;
+    // Optional policy applied to each DNS answer immediately before its socket connect.
+    TlsStreamAddressFilter address_filter;
+    void* address_filter_context;
 };
 
 // Zero-initialize before first use. All API calls belong to one worker; socket
@@ -143,6 +147,8 @@ struct TlsStream {
 // unbracketed IP literal, not a URL or host:port authority.
 bool tls_stream_initialize_endpoint(TlsStream* stream, const wchar_t* server_name, u16 port,
                                     TlsStreamBuffers buffers) noexcept;
+// Set before begin_connect; rejected DNS answers are skipped without changing TLS SNI/certificate validation.
+bool tls_stream_set_address_filter(TlsStream* stream, TlsStreamAddressFilter filter, void* context) noexcept;
 inline bool tls_stream_initialize(TlsStream* stream, const wchar_t* server_name, TlsStreamBuffers buffers) noexcept {
     return tls_stream_initialize_endpoint(stream, server_name, 443, buffers);
 }
