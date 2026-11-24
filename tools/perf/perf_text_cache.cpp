@@ -48,18 +48,16 @@ void encode_key(char* output, u32 value) noexcept {
         output[index] = digits[(value >> ((7 - index) * 4)) & 15u];
 }
 
-double nanoseconds_per_operation(u64 ticks, u32 operations) noexcept {
+u64 nanoseconds_per_operation(u64 ticks, u32 operations) noexcept {
     if (!g_probe.qpc_frequency || !operations)
         return 0;
-    return static_cast<double>(ticks) * 1'000'000'000.0 /
-           static_cast<double>(g_probe.qpc_frequency) / operations;
+    return (ticks * 1'000'000'000ull / g_probe.qpc_frequency) / operations;
 }
 
-double microseconds(u64 ticks) noexcept {
+u64 microseconds(u64 ticks) noexcept {
     if (!g_probe.qpc_frequency)
         return 0;
-    return static_cast<double>(ticks) * 1'000'000.0 /
-           static_cast<double>(g_probe.qpc_frequency);
+    return ticks * 1'000'000ull / g_probe.qpc_frequency;
 }
 
 } // namespace
@@ -142,13 +140,14 @@ void report_text_cache_microbench() noexcept {
 
     out.s("microbench name=shaped_text_cache");
     out.kv("bytes", sizeof(ShapedTextCache));
-    out.kvf("create_us", microseconds(create_end - create_begin));
+    out.kv("qpc_hz", g_probe.qpc_frequency);
+    out.kv("create_us", microseconds(create_end - create_begin));
     out.kv("hit_ops", kHitIterations);
-    out.kvf("hit_ns_op", nanoseconds_per_operation(hit_end - hit_begin, kHitIterations));
+    out.kv("hit_ns_op", nanoseconds_per_operation(hit_end - hit_begin, kHitIterations));
     out.kv("miss_ops", kMissIterations);
-    out.kvf("miss_ns_op", nanoseconds_per_operation(miss_end - miss_begin, kMissIterations));
+    out.kv("miss_ns_op", nanoseconds_per_operation(miss_end - miss_begin, kMissIterations));
     out.kv("insert_ops", inserted);
-    out.kvf("find_insert_ns_op", nanoseconds_per_operation(insert_end - insert_begin, inserted));
+    out.kv("find_insert_ns_op", nanoseconds_per_operation(insert_end - insert_begin, inserted));
     out.kv("live_entries", entries);
     out.kv("live_glyphs", glyphs);
     out.kv("live_key_bytes", key_bytes);
