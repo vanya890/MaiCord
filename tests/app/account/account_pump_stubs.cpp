@@ -104,7 +104,7 @@ bool application_refresh_thread_actions_menu() noexcept {
 namespace account_pump_detail {
 
 u32 refreshes, forced, history_calls, stops, login_returns, order;
-u32 presentation_failures;
+u32 presentation_failures, friends_show_calls;
 bool forum_sync_ok = true;
 u32 normal_media_pumps, forum_preview_pumps, covered_media_pumps;
 bool fixture_forum_active, fixture_preview_ok = true;
@@ -302,6 +302,10 @@ bool application_private_channel_present_error() noexcept {
     return true;
 }
 bool application_synchronize_login_view() noexcept {
+    return true;
+}
+bool application_friends_show() noexcept {
+    ++account_pump_detail::friends_show_calls;
     return true;
 }
 void application_catalog_restore() noexcept {
