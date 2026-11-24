@@ -1,0 +1,138 @@
+name: Windows performance baseline
+run-name: MaiCord performance baseline (${{ github.event_name }})
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [perf/windows-source-baseline]
+  pull_request:
+    branches: [master]
+    paths:
+      - "src/**"
+      - "include/**"
+      - "tools/perf/**"
+      - "cmake/**"
+      - ".github/workflows/perf-baseline.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: perf-baseline-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  timing:
+    name: Timing baseline
+    runs-on: windows-2025
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/setup-toolchain
+      - name: Run warm and cold timing workload
+        shell: powershell
+        env:
+          MAICORD_UPDATE_VERSION: "0.8.3"
+          MAICORD_UPDATE_COMMIT: ${{ github.sha }}
+          MAICORD_UPDATE_REPOSITORY: ""
+          MAICORD_UPDATE_PUBLIC_KEY: ""
+          MAICORD_REQUIRE_DEFLATE_CACHE: "1"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $report = Join-Path $env:RUNNER_TEMP 'timing.txt'
+          & ./tools/perf/run_perf.ps1 -Runs 3 -RunTimeoutSeconds 60 -ReportPath $report
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          @(
+            "tested_commit=$env:GITHUB_SHA"
+            "source_commit=${{ github.event.pull_request.head.sha || github.sha }}"
+            "runner=$env:ImageOS $env:ImageVersion"
+            "llvm=$env:MAICORD_LLVM_VERSION"
+            "mode=timing"
+          ) | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'metadata.txt')
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: maicord-perf-timing-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/timing.txt
+            ${{ runner.temp }}/metadata.txt
+          if-no-files-found: error
+          retention-days: 30
+
+  cpu-sampling:
+    name: CPU hot-function sampling
+    runs-on: windows-2025
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-toolchain
+      - name: Sample hot functions by phase
+        shell: powershell
+        env:
+          MAICORD_UPDATE_VERSION: "0.8.3"
+          MAICORD_UPDATE_COMMIT: ${{ github.sha }}
+          MAICORD_UPDATE_REPOSITORY: ""
+          MAICORD_UPDATE_PUBLIC_KEY: ""
+          MAICORD_REQUIRE_DEFLATE_CACHE: "1"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $report = Join-Path $env:RUNNER_TEMP 'sampling.txt'
+          & ./tools/perf/run_perf.ps1 -Runs 1 -WarmOnly -Sampling -RunTimeoutSeconds 60 -ReportPath $report
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          @(
+            "tested_commit=$env:GITHUB_SHA"
+            "source_commit=${{ github.event.pull_request.head.sha || github.sha }}"
+            "runner=$env:ImageOS $env:ImageVersion"
+            "llvm=$env:MAICORD_LLVM_VERSION"
+            "mode=cpu-sampling"
+          ) | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'metadata.txt')
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: maicord-perf-sampling-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/sampling.txt
+            ${{ runner.temp }}/metadata.txt
+          if-no-files-found: error
+          retention-days: 30
+
+  memory-owners:
+    name: Allocation and memory ownership
+    runs-on: windows-2025
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-toolchain
+      - name: Attribute live allocations and private memory
+        shell: powershell
+        env:
+          MAICORD_UPDATE_VERSION: "0.8.3"
+          MAICORD_UPDATE_COMMIT: ${{ github.sha }}
+          MAICORD_UPDATE_REPOSITORY: ""
+          MAICORD_UPDATE_PUBLIC_KEY: ""
+          MAICORD_REQUIRE_DEFLATE_CACHE: "1"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $report = Join-Path $env:RUNNER_TEMP 'owners.txt'
+          & ./tools/perf/run_perf.ps1 -Runs 1 -WarmOnly -Owners -RunTimeoutSeconds 60 -ReportPath $report
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          @(
+            "tested_commit=$env:GITHUB_SHA"
+            "source_commit=${{ github.event.pull_request.head.sha || github.sha }}"
+            "runner=$env:ImageOS $env:ImageVersion"
+            "llvm=$env:MAICORD_LLVM_VERSION"
+            "mode=memory-owners"
+          ) | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'metadata.txt')
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: maicord-perf-owners-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/owners.txt
+            ${{ runner.temp }}/metadata.txt
+          if-no-files-found: error
+          retention-days: 30

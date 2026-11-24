@@ -24,6 +24,7 @@ list(FILTER maicord_perf_probe_sources EXCLUDE REGEX "/application_pch_[A-Za-z0-
 get_target_property(maicord_perf_probe_links MaiCord LINK_LIBRARIES)
 add_executable(MaiCordPerfProbe WIN32 ${maicord_perf_probe_sources} $<TARGET_OBJECTS:maicord_client_resources>
     tools/perf/perf_probe.cpp tools/perf/perf_probe_hooks.cpp tools/perf/perf_probe_report.cpp
+    tools/perf/perf_text_cache.cpp
     tools/perf/perf_startup.cpp tools/perf/perf_owners.cpp tools/perf/perf_account_load.cpp
     tests/support/account_module_fake.cpp)
 target_link_libraries(MaiCordPerfProbe PRIVATE ${maicord_perf_probe_links})

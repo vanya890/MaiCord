@@ -535,6 +535,7 @@ void report_threads() noexcept;
 void report_account_ui_fields_text() noexcept;
 
 void report_account_ui_fields() noexcept;
+void report_text_cache_microbench() noexcept;
 
 void report_image_data_pages() noexcept;
 
