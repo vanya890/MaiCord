@@ -55,7 +55,7 @@ void run(bool no_library) noexcept {
     check(!voice_audio_output_running(output), "audio unavailable: voice output stops and joins");
 
     VoiceAudioCapture capture{};
-    check(voice_audio_capture_start(&capture, nullptr, true, 1, sink, tick, nullptr) && voice_audio_capture_running(capture),
+    check(voice_audio_capture_start(&capture, L"", true, sink, tick, nullptr) && voice_audio_capture_running(capture),
           "audio unavailable: voice capture starts its retrying worker");
     check(test_wait_until(
               [&]() noexcept {

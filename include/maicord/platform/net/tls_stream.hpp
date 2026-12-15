@@ -93,27 +93,6 @@ struct TlsStream {
     u32 input_written; // The highest end the encrypted input queue reached: no plaintext lies above it.
     i32 tls_status;
     TlsHandshakeState after_tls_send;
-    // Credential-free handshake diagnostics, retained until the owner logs a transport failure.
-    u64 handshake_bytes_sent;
-    u64 handshake_bytes_received;
-    u32 handshake_steps;
-    u32 handshake_last_input_bytes;
-    u32 handshake_last_consumed;
-    u32 handshake_last_produced;
-    u32 client_hello_bytes;
-    u32 client_hello_bytes_sent;
-    u32 last_socket_transferred;
-    i32 last_socket_native_error;
-    NetworkOperationKind last_socket_operation;
-    i32 handshake_native_status;
-    TlsError handshake_error;
-    TlsHandshakeState handshake_state;
-    bool handshake_step_recorded;
-    bool client_hello_generated;
-    bool client_hello_sent;
-    bool client_hello_pending;
-    bool last_socket_recorded;
-    bool last_socket_succeeded;
     bool resolver_started;
     bool tls_initialized;
     bool handshake_send;

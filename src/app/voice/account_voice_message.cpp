@@ -51,9 +51,7 @@ void fail(AccountVoiceMessage* v, VoiceMessageFailure failure, u32 native_error 
     v->native_error = native_error;
     ReleaseSRWLockExclusive(v->lock.native());
 }
-void sink(void* context, ConstSlice<i16> mono, u8 channels, u64) noexcept {
-    if (channels != 1)
-        return;
+void sink(void* context, ConstSlice<i16> mono, u64) noexcept {
     auto* v = static_cast<AccountVoiceMessage*>(context);
     AcquireSRWLockExclusive(v->lock.native());
     if (v->state == VoiceMessageState::recording) voice_message_recorder_push(&v->recorder, mono);

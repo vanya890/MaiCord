@@ -3,8 +3,8 @@
 #include "maicord/core/slice.hpp"
 
 namespace maicord {
-// Receives interleaved 48 kHz PCM16 (one or two channels) on the capture thread; must not block.
-using VoiceAudioCaptureSink = void (*)(void* context, ConstSlice<i16> interleaved, u8 channels, u64 now_us) noexcept;
+// Receives 48 kHz mono PCM16 on the capture thread; must not block.
+using VoiceAudioCaptureSink = void (*)(void* context, ConstSlice<i16> mono, u64 now_us) noexcept;
 // Runs after every wake (audio or timer) and returns the absolute time
 // (voice_playback_now_us clock) of the next wanted wake, or 0 for none. The
 // sink and tick never run concurrently.
@@ -15,8 +15,8 @@ struct VoiceAudioCaptureStatus {
 };
 // Capture on the given endpoint (empty: the default communications capture
 // device), event driven on a dedicated thread with a 256 KiB stack
-// reservation for the sink's encoder. The engine converts to 48 kHz PCM16 in
-// the requested mono or stereo layout (~40 ms buffer, ~10 ms fragments). Windows: shared-mode WASAPI, where
+// reservation for the sink's encoder. The engine converts to 48 kHz mono
+// PCM16 (~40 ms buffer, ~10 ms fragments). Windows: shared-mode WASAPI, where
 // communications processing asks Windows for its echo cancellation, noise
 // suppression and gain control and otherwise a raw stream is preferred. Linux:
 // a PulseAudio (or pipewire-pulse) record stream through libpulse; the
@@ -28,8 +28,7 @@ struct VoiceAudioCapture {
     void* runtime;
 };
 bool voice_audio_capture_start(VoiceAudioCapture* capture, const wchar_t* device_id, bool communications,
-                               u8 channels, VoiceAudioCaptureSink sink, VoiceAudioCaptureTick tick,
-                               void* context) noexcept;
+                               VoiceAudioCaptureSink sink, VoiceAudioCaptureTick tick, void* context) noexcept;
 void voice_audio_capture_stop(VoiceAudioCapture* capture) noexcept;
 bool voice_audio_capture_running(const VoiceAudioCapture& capture) noexcept;
 VoiceAudioCaptureStatus voice_audio_capture_status(const VoiceAudioCapture& capture) noexcept;

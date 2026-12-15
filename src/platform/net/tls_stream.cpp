@@ -152,7 +152,6 @@ TlsStreamEvent ready(TlsStream* stream) noexcept {
 
 TlsStreamEvent drive_handshake(TlsStream* stream) noexcept {
     const ConstSlice<u8> incoming = byte_queue_readable(stream->encrypted_input);
-    const bool first_step = !stream->tls.context_valid;
     const TlsHandshakeStep step =
         tls_client_handshake(&stream->tls, incoming, stream->buffers.handshake_output);
     if (!step.ok() || !byte_queue_consume(&stream->encrypted_input, step.consumed))
@@ -474,11 +473,6 @@ TlsStreamEvent tls_stream_handle_completion(TlsStream* stream, NetworkLoop* loop
         if (completion.stale || !completion.succeeded || completion.transferred == 0 || !stream->send_data)
             return failure(stream, TlsStreamError::send, static_cast<u32>(completion.native_error));
         stream->send_offset += completion.transferred;
-        if (stream->handshake_send && stream->client_hello_pending &&
-            stream->send_offset == stream->send_bytes) {
-            stream->client_hello_sent = true;
-            stream->client_hello_pending = false;
-        }
         if (stream->send_offset < stream->send_bytes) {
             if (!continue_send(stream))
                 return failure(stream, TlsStreamError::send, static_cast<u32>(network_last_error()));

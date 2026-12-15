@@ -4,7 +4,6 @@
 #include "maicord/app/voice/transmit.hpp"
 #include "maicord/media/audio/opus_encoder.hpp"
 #include "maicord/platform/audio/voice_audio_capture.hpp"
-#include "maicord/platform/audio/voice_audio_output.hpp"
 
 #include "maicord/core/win32_records.hpp"
 
@@ -20,7 +19,6 @@ struct VoiceSendPacket {
     u64 frame; // Capture frame index: the RTP timestamp is base + frame * 960.
     u16 bytes;
     VoiceTransmitAction action;
-    bool monitor_test; // A settings test frame must never leak into a later call.
     u8 opus[kOpusEncoderMaximumPacketBytes];
 };
 // Worker -> capture thread: one word, which the capture thread reads once per frame without a lock.
@@ -28,7 +26,7 @@ struct VoiceSendControl {
     u16 gain_percent, release_ms;
     VoiceInputMode mode;
     u8 sensitivity, key;
-    bool automatic : 1, send : 1, monitor : 1, test_monitor : 1;
+    bool automatic : 1, send : 1;
 };
 static_assert(sizeof(VoiceSendControl) == sizeof(LONG64));
 struct VoiceSendStatusCells {
@@ -39,8 +37,6 @@ struct VoiceSendShared;
 // status. Everything else is worker-only.
 struct VoiceSend {
     VoiceAudioCapture capture;
-    VoiceAudioOutput monitor_output;
-    wchar_t monitor_output_device[kVoiceDeviceIdCharacters];
     VoiceSendShared* shared;
     SrwLock lock; // Guards settings/revision (UI writes) and capture_visible (status reads).
     VoiceAudioSettings settings;
@@ -53,7 +49,6 @@ struct VoiceSend {
     // Worker-owned.
     VoiceAudioSettings applied;
     bool capture_processing, speaking_on, speaking_off_pending, configured;
-    u8 capture_channels;
     wchar_t capture_device[kVoiceDeviceIdCharacters];
     u64 session;
     u32 timestamp_base;

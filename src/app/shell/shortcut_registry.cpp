@@ -430,7 +430,6 @@ Utf8View custom_keybind_error_text(CustomKeybindError error) noexcept {
 CustomKeybindError custom_keybind_check(const CustomKeybinds& keybinds, CustomKeybind keybind) noexcept {
     if (keybind.action == CustomKeybindAction::push_to_talk) return CustomKeybindError::invalid;
     const auto chord = keybind.chord;
-    const bool side_button = chord.key == key::xbutton1 || chord.key == key::xbutton2;
     if (!chord.key || chord.key == 0xff || (chord.modifiers & ~shortcut_modifier_mask) ||
         shortcut_key_is_modifier(chord.key) || (chord.key < key::backspace && !shortcut_key_is_button(chord.key)))
         return CustomKeybindError::invalid;

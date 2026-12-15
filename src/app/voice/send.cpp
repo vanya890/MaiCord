@@ -37,8 +37,7 @@ void process(VoiceSend& send, u64 now_us) noexcept {
         const u32 level = voice_level({frame, kVoiceFrameSamples});
         const bool active = voice_activity_update(&s.activity, level, c.sensitivity, c.automatic);
         const bool held = voice_push_to_talk_update(&s.push_to_talk, down, now_us, c.release_ms);
-        const bool gate = c.mode == VoiceInputMode::push_to_talk ? held : active;
-        const bool want = (c.send || (c.monitor && c.test_monitor)) && gate;
+        const bool want = c.send && (c.mode == VoiceInputMode::push_to_talk ? held : active);
         const auto action = voice_transmit_next(&s.transmitter, want);
         write_release(&send.cells.level, static_cast<LONG>(level));
         write_release(&send.cells.threshold, s.activity.threshold);
@@ -56,7 +55,6 @@ void process(VoiceSend& send, u64 now_us) noexcept {
         packet.frame = index;
         packet.action = action;
         packet.bytes = 0;
-        packet.monitor_test = c.monitor && c.test_monitor;
         if (action == VoiceTransmitAction::start || action == VoiceTransmitAction::voice)
             packet.bytes = static_cast<u16>(opus_encode(&s.encoder, frame, packet.opus));
         if (!packet.bytes) {
@@ -70,8 +68,6 @@ void process(VoiceSend& send, u64 now_us) noexcept {
 }
 inline void discard(VoiceSendShared& s) noexcept { write_release(&s.read, read_acquire(&s.write)); }
 void stop_capture(VoiceSend& send) noexcept {
-    if (send.shared)
-        write_release(&send.shared->monitor_enabled, 0);
     AcquireSRWLockExclusive(send.lock.native());
     send.capture_visible = false;
     ReleaseSRWLockExclusive(send.lock.native());
@@ -145,11 +141,9 @@ void voice_send_set_control(VoiceSend* send, const VoiceSendControl& control) no
     write_release(&send->shared->control, word);
 }
 
-void voice_send_push(void* context, ConstSlice<i16> interleaved, u8 channels, u64 now_us) noexcept {
+void voice_send_push(void* context, ConstSlice<i16> mono, u64 now_us) noexcept {
     auto& send = *static_cast<VoiceSend*>(context);
-    if (!send.shared || channels != send.shared->framer.channels)
-        return;
-    voice_framer_push(&send.shared->framer, interleaved, channels);
+    voice_framer_push(&send.shared->framer, mono);
     process(send, now_us);
 }
 
@@ -197,11 +191,6 @@ void voice_send_flush(VoiceSend* send, const VoiceSendTransport& t) noexcept {
         const u32 read = static_cast<u32>(read_acquire(&s->read));
         if (read == static_cast<u32>(read_acquire(&s->write))) break;
         const auto& packet = s->packets[read % kVoiceSendQueue];
-        if (packet.monitor_test) {
-            // A settings-only test frame is never transmitted if a call joins before it is drained.
-            write_release(&s->read, static_cast<LONG>(read + 1));
-            continue;
-        }
         if (t.ready(t.context)) {
             bool announce_ok = true;
             if (packet.action == VoiceTransmitAction::start || packet.action == VoiceTransmitAction::voice) {
@@ -224,15 +213,8 @@ void voice_send_flush(VoiceSend* send, const VoiceSendTransport& t) noexcept {
                 if (sent == VoiceUdpMediaSend::accepted) {
                     ++send->sequence;
                     increment_single_writer(&send->sent_packets); // worker only; the UI status read is lock-free
-                    if (send->applied.self_monitor && read_acquire(&s->monitor_enabled) &&
-                        voice_audio_output_running(send->monitor_output))
-                        monitor_decode_enqueue(*s, packet, false); // Decode only after transport accepts this exact Opus payload.
-                } else if (sent == VoiceUdpMediaSend::invalid && send->applied.self_monitor &&
-                           read_acquire(&s->monitor_enabled) && voice_audio_output_running(send->monitor_output))
-                    monitor_decode_lost(*s);
-            } else if (send->applied.self_monitor && read_acquire(&s->monitor_enabled) &&
-                       voice_audio_output_running(send->monitor_output))
-                monitor_decode_lost(*s);
+                }
+            }
         }
         if (packet.action == VoiceTransmitAction::tail_end) send->speaking_off_pending = send->speaking_on;
         write_release(&s->read, static_cast<LONG>(read + 1));
@@ -269,10 +251,9 @@ void voice_send_drive(VoiceSend* send, VoiceConnection* connection, const Gatewa
     const u64 round_trip = media_ready && heartbeat->has_round_trip ? minimum<u64>(heartbeat->round_trip_ms, 65535) : 0;
     write_release(&send->cells.round_trip, static_cast<LONG>(round_trip));
     const bool sending = media_ready && !muted;
-    const bool test_monitor = a.self_monitor && !voice.setup.channel_id;
     // A mute mid-sentence still finishes the silence tail before closing.
     const bool tail = media_ready && send->shared && read_acquire(&send->cells.announced);
-    const bool want = sending || a.monitor || test_monitor || tail;
+    const bool want = sending || a.monitor || tail;
     const bool running = voice_audio_capture_running(send->capture);
     if (running && (!want ||
 #if defined(__ANDROID__)
@@ -288,7 +269,7 @@ void voice_send_drive(VoiceSend* send, VoiceConnection* connection, const Gatewa
         voice_audio_capture_set_effects(&send->capture, voice_effects_on(a, voice_audio_capture_effects_available()));
 #endif
     voice_send_set_control(send, {a.input_gain_percent, a.push_to_talk_release_ms, a.mode, a.sensitivity,
-                                  a.push_to_talk_key, a.auto_sensitivity, sending, a.self_monitor, test_monitor});
+                                  a.push_to_talk_key, a.auto_sensitivity, sending});
     if (media_ready) {
         voice_send_flush(send, {connection, connection->ready_revision, connection->media.ssrc, connection_ready,
                                 connection_seal, connection_send, connection_speaking});
@@ -306,9 +287,8 @@ void voice_send_stop(VoiceSend* send) noexcept {
 }
 
 bool voice_send_active(const VoiceSend& send) noexcept {
-    return send.capture.runtime || send.monitor_output.runtime || send.shared ||
-           send.revision != send.applied_revision ||
-           (send.configured && (send.applied.monitor || send.applied.self_monitor));
+    return send.capture.runtime || send.shared || send.revision != send.applied_revision ||
+           (send.configured && send.applied.monitor);
 }
 
 bool voice_send_speaking(const VoiceSend& send) noexcept {

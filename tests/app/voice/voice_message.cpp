@@ -380,7 +380,7 @@ void test_module_flow() noexcept {
     i16 chunk[480];
     for (u32 i = 0; i < 200; ++i) { // 2 s in 10 ms capture packets.
         source.fill(chunk, 480, false);
-        capture.sink(capture.context, {chunk, 480}, 1, 0);
+        capture.sink(capture.context, {chunk, 480}, 0);
     }
     u8 live_peak = 0;
     const bool polled = run(VoiceMessageOperation::status);

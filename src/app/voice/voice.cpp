@@ -91,7 +91,6 @@ void push() noexcept {
     if (!h.instance) return;
     VoiceAudioSettings settings = voice.preferences.audio;
     settings.monitor = voice.monitor;
-    settings.self_monitor = voice.self_monitor;
     const u64 user = g_app.account_ui ? g_app.account_ui->voice_session.user_id : 0;
     if (!voice.dirty && h.instance == voice.pushed_instance && user == voice.pushed_user) return;
     if (!account_module_voice_audio_configure(h.instance, &settings)) return;

@@ -42,21 +42,7 @@ void feed(VoiceSend& send, Tone& t, u64* now, u32 frames, i32 amplitude) noexcep
     for (u32 i = 0; i < frames * 2; ++i) {
         tone(t, chunk, 480, amplitude, 400);
         *now += 10'000;
-        voice_send_push(&send, {chunk, 480}, 1, *now);
-    }
-}
-void feed_stereo(VoiceSend& send, Tone& left, Tone& right, u64* now, u32 frames,
-                 i32 left_amplitude, i32 right_amplitude) noexcept {
-    i16 left_chunk[480], right_chunk[480], interleaved[960];
-    for (u32 part = 0; part < frames * 2; ++part) {
-        tone(left, left_chunk, 480, left_amplitude, 400);
-        tone(right, right_chunk, 480, right_amplitude, 1000);
-        for (u32 i = 0; i < 480; ++i) {
-            interleaved[i * 2] = left_chunk[i];
-            interleaved[i * 2 + 1] = right_chunk[i];
-        }
-        *now += 10'000;
-        voice_send_push(&send, {interleaved, 960}, 2, *now);
+        voice_send_push(&send, {chunk, 480}, *now);
     }
 }
 
@@ -96,7 +82,7 @@ void test_blocks(Check check) noexcept {
     check(ok, "Voice send framing: 10 ms chunks become 20 ms frames released at most every 20 ms");
     // A device clock running ahead builds backlog; beyond two frames they leave at once.
     clear_bytes(&framer, sizeof(framer));
-    voice_framer_push(&framer, {burst, 960 * 4}, 1);
+    voice_framer_push(&framer, {burst, 960 * 4});
     u32 released = 0;
     while (voice_framer_pop(&framer, kStart, &index, &wake)) ++released;
     voice_framer_push(&framer, {burst, 960 * 9});
@@ -107,19 +93,6 @@ void test_blocks(Check check) noexcept {
     check(released == 2 && first_after_stall == 5 && dropped_index == 10,
           "Voice send pacing: backlog beyond two frames drains, a stalled ring drops the oldest audio and keeps "
           "capture time");
-
-    static VoiceFramer stereo_framer;
-    clear_bytes(&stereo_framer, sizeof(stereo_framer));
-    static i16 stereo_burst[960 * 2], stereo_frame[960 * 2];
-    for (u32 i = 0; i < 960; ++i) {
-        stereo_burst[i * 2] = static_cast<i16>(i);
-        stereo_burst[i * 2 + 1] = static_cast<i16>(-static_cast<i32>(i));
-    }
-    voice_framer_push(&stereo_framer, {stereo_burst, 960 * 2}, 2);
-    const bool stereo_ok = voice_framer_pop(&stereo_framer, kStart, {stereo_frame, 960 * 2}, &index, &wake) &&
-                           stereo_frame[0] == 0 && stereo_frame[1] == 0 && stereo_frame[200] == 100 &&
-                           stereo_frame[201] == -100 && stereo_framer.channels == 2;
-    check(stereo_ok, "Voice send framing: interleaved stereo keeps left and right samples in their own channels");
 
     VoiceActivity activity{};
     bool vad = voice_activity_update(&activity, 60, 50, false);
@@ -276,63 +249,6 @@ void test_pipeline(Check check) noexcept {
     voice_send_close(&send);
 }
 
-void test_monitor(Check check) noexcept {
-    static VoiceSend send;
-    static Recorder recorder;
-    static u32 capture_marker, output_marker;
-    send = {};
-    recorder = {};
-    recorder.ready = true;
-    send.applied = voice_audio_settings_defaults();
-    send.applied.stereo = true;
-    send.applied.monitor = true;
-    send.applied.self_monitor = true;
-    send.applied.voice_processing = false;
-    send.configured = true;
-    send.capture.runtime = &capture_marker; // A fake running capture: no hardware is opened by this test.
-    send.capture_channels = 2;
-    send.capture_processing = false;
-    send.monitor_output.runtime = &output_marker; // voice_audio_output_running() test seam.
-    check(voice_send_open(&send), "Voice monitor: allocate stereo Opus sender and decoder");
-    write_release(&send.shared->monitor_enabled, 1);
-
-    GatewayVoiceControl voice{};
-    voice_send_drive(&send, nullptr, voice, false, nullptr, nullptr);
-    Tone left{}, right{};
-    u64 now = kStart;
-    const VoiceSendTransport transport{&recorder, 7, kSsrc, recorder_ready, recorder_seal, recorder_send,
-                                       recorder_speaking};
-    feed_stereo(send, left, right, &now, 4, 14000, 3500);
-    voice_send_flush(&send, transport);
-    const bool test_frames_not_sent = recorder.count == 0 && !voice_send_queued(send);
-    feed_stereo(send, left, right, &now, 4, 14000, 3500);
-    voice_send_drive(&send, nullptr, voice, false, nullptr, nullptr);
-    const u32 test_samples = static_cast<u32>(read_acquire(&send.shared->monitor_write));
-    u64 test_left = 0, test_right = 0;
-    for (u32 i = 0; i + 1 < test_samples; i += 2) {
-        const i32 l = send.shared->monitor_samples[i];
-        const i32 r = send.shared->monitor_samples[i + 1];
-        test_left += static_cast<u64>(l * l);
-        test_right += static_cast<u64>(r * r);
-    }
-    const bool test_stereo = test_samples >= 1920 && test_left > test_right * 2;
-
-    // In a call, only a packet accepted by the transport is decoded for monitoring.
-    write_release(&send.shared->monitor_read, read_acquire(&send.shared->monitor_write));
-    voice_send_set_control(&send, {100, 20, VoiceInputMode::voice_activity, 50, 0, false, true, true, false});
-    feed_stereo(send, left, right, &now, 4, 14000, 3500);
-    voice_send_flush(&send, transport);
-    const u32 sent_samples = static_cast<u32>(read_acquire(&send.shared->monitor_write)) -
-                             static_cast<u32>(read_acquire(&send.shared->monitor_read));
-    check(test_frames_not_sent && test_stereo && recorder.packets >= 1 && sent_samples >= 1920,
-          "Voice monitor: test mode never leaks to the call; Opus playback preserves distinct stereo channels "
-          "and follows accepted outgoing packets");
-
-    send.capture.runtime = nullptr;
-    send.monitor_output.runtime = nullptr;
-    voice_send_close(&send);
-}
-
 // Capture pipeline -> transport encryption -> loopback UDP -> transport
 // decryption -> RTP strip -> DAVE -> jitter buffer -> Opus -> mixer.
 struct Loopback {
@@ -386,12 +302,12 @@ bool deliver(Loopback& v, u32 timeout) noexcept {
 }
 bool ignore(void*, ConstSlice<u8>, const VoicePacketResult&) noexcept { return true; }
 // Zero crossings of the left channel: a 400 Hz tone crosses 800 times a second.
-u32 crossings(const i16* stereo, u32 frames, u32 channel = 0) noexcept {
+u32 crossings(const i16* stereo, u32 frames) noexcept {
     u32 count = 0;
     for (u32 i = 1; i < frames; ++i) count += (stereo[(i - 1) * 2] < 0) != (stereo[i * 2] < 0);
     return count;
 }
-void loopback_case(Check check, bool synthetic_group, bool stereo) noexcept {
+void loopback_case(Check check, bool synthetic_group) noexcept {
     auto* v = static_cast<Loopback*>(VirtualAlloc(nullptr, sizeof(Loopback), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
     if (!v || !network_loop_initialize(&v->loop).ok()) {
         check(false, "Voice send loopback: network loop starts");
@@ -413,7 +329,6 @@ void loopback_case(Check check, bool synthetic_group, bool stereo) noexcept {
     const SOCKET peer = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     const DWORD timeout = 2000;
     dave_frame_sealer_initialize(&v->sealer, seed);
-    v->send.applied.stereo = stereo;
     bool ok = peer != INVALID_SOCKET && bind(peer, reinterpret_cast<const sockaddr*>(&address), address_bytes) == 0 &&
               getsockname(peer, reinterpret_cast<sockaddr*>(&address), &address_bytes) == 0 &&
               setsockopt(peer, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout)) ==
@@ -450,15 +365,12 @@ void loopback_case(Check check, bool synthetic_group, bool stereo) noexcept {
     check(ok, label);
     voice_send_set_control(&v->send, {100, 20, VoiceInputMode::voice_activity, 50, 0, false, true});
     const VoiceSendTransport transport{v, 3, kSsrc, loop_ready, loop_seal, loop_send, loop_speaking};
-    Tone t{}, right{};
+    Tone t{};
     u64 now = kStart;
     constexpr u32 kFrames = 14;
     u32 received = 0;
     for (u32 f = 0; ok && f < kFrames; ++f) {
-        if (stereo)
-            feed_stereo(v->send, t, right, &now, 1, 10000, 8000);
-        else
-            feed(v->send, t, &now, 1, 10000);
+        feed(v->send, t, &now, 1, 10000);
         const u64 deadline = GetTickCount64() + 2000;
         while (ok && voice_send_queued(v->send) && GetTickCount64() < deadline) {
             voice_send_flush(&v->send, transport);
@@ -485,15 +397,12 @@ void loopback_case(Check check, bool synthetic_group, bool stereo) noexcept {
     // The jitter buffer keeps only its 40-80 ms target of the burst; judge the
     // steady 80 ms after the first (warm-up) frame.
     const u32 level = voice_pcm_level({v->heard + 960 * 2 * 2, 960 * 2 * 4});
-    const u32 left_zero = crossings(v->heard + 960 * 2 * 2, 960 * 4, 0);
-    const u32 right_zero = crossings(v->heard + 960 * 2 * 2, 960 * 4, 1);
-    const bool channels_ok = !stereo || (right_zero >= 145 && right_zero <= 175);
-    check(ok && received == kFrames && level > 3000 && left_zero >= 58 && left_zero <= 70 && channels_ok,
-          stereo ? "Voice send stereo loopback: distinct 400 Hz left and 1 kHz right channels survive RTP, DAVE and Opus"
-          : synthetic_group ? "Voice send loopback (synthetic DAVE group): every frame arrives, decrypts and decodes "
-                              "to the 400 Hz input tone"
-                            : "Voice send loopback (DAVE passthrough): every frame arrives and decodes to the 400 Hz "
-                              "input tone");
+    const u32 zero = crossings(v->heard + 960 * 2 * 2, 960 * 4);
+    check(ok && received == kFrames && level > 3000 && zero >= 58 && zero <= 70,
+          synthetic_group ? "Voice send loopback (synthetic DAVE group): every frame arrives, decrypts and decodes "
+                            "to the 400 Hz input tone"
+                          : "Voice send loopback (DAVE passthrough): every frame arrives and decodes to the 400 Hz "
+                            "input tone");
     voice_udp_media_stop(&v->media);
     voice_udp_close(&v->discovery);
     const u64 deadline = GetTickCount64() + 3000;
@@ -519,9 +428,7 @@ void loopback_case(Check check, bool synthetic_group, bool stereo) noexcept {
 void test_voice_send(Check check) noexcept {
     test_blocks(check);
     test_pipeline(check);
-    test_monitor(check);
-    loopback_case(check, false, false);
-    loopback_case(check, true, false);
-    loopback_case(check, true, true);
+    loopback_case(check, false);
+    loopback_case(check, true);
 }
 } // namespace maicord

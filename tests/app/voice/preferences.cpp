@@ -27,7 +27,6 @@ void test_record(Check check) noexcept {
     original.audio.sensitivity = 37;
     original.audio.auto_sensitivity = false;
     original.audio.input_gain_percent = 150;
-    original.audio.stereo = true;
     original.self_mute = true;
     voice_preferences_set_user(&original, 1111, 175, false);
     voice_preferences_set_user(&original, 2222, 100, true);
@@ -36,19 +35,11 @@ void test_record(Check check) noexcept {
     decoded = voice_preferences_defaults();
     const bool round = bytes && voice_preferences_decode({record, bytes}, &decoded) &&
                        bytes_equal(&decoded.audio, &original.audio, sizeof(VoiceAudioSettings)) &&
-                       decoded.self_mute && !decoded.self_deaf && decoded.audio.stereo && decoded.user_count == 2 &&
+                       decoded.self_mute && !decoded.self_deaf && decoded.user_count == 2 &&
                        voice_preferences_user(decoded, 1111).gain_percent == 175 &&
                        voice_preferences_user(decoded, 2222).muted &&
                        voice_preferences_user(decoded, 3333).gain_percent == 100;
-    check(round, "Voice preferences: devices, input mode, stereo mic, self state and per-user volume survive a round trip");
-    // A v4 record has the same layout but its reserved high bit must still decode as mono.
-    static u8 old_v4_record[kVoicePreferencesMaximumBytes];
-    copy_bytes(old_v4_record, record, bytes);
-    old_v4_record[27] &= 0x7f;
-    reseal(old_v4_record, bytes, 4);
-    decoded = voice_preferences_defaults();
-    const bool old_v4 = voice_preferences_decode({old_v4_record, bytes}, &decoded) && !decoded.audio.stereo;
-    check(old_v4, "Voice preferences: v4 records without the stereo flag remain compatible and default to mono");
+    check(round, "Voice preferences: devices, input mode, self state and per-user volume survive a round trip");
     {
         static VoicePreferences board, back;
         static u8 board_record[kVoicePreferencesMaximumBytes];

@@ -26,10 +26,9 @@ inline constexpr u32 kVoiceFramerFrames = 8;
 inline constexpr u32 kVoiceFramerBacklog = 2;
 inline constexpr u64 kVoicePacingToleranceUs = 2'000;
 struct VoiceFramer {
-    i16 samples[kVoiceFramerFrames * kVoiceFrameSamples * 2]; // Interleaved; capacity for stereo.
-    u32 read, count; // Frame positions, not individual channel samples.
+    i16 samples[kVoiceFramerFrames * kVoiceFrameSamples];
+    u32 read, count;
     u64 index, next_due_us;
-    u8 channels;
 };
 void voice_framer_push(VoiceFramer* framer, ConstSlice<i16> mono) noexcept;
 // One frame (kVoiceFrameSamples, in the ring) when a whole frame is buffered and pacing allows it at now_us; the

@@ -1,9 +1,6 @@
 #include "account_media_worker_internal.hpp"
-#include "account_media_internal.hpp"
 #include "maicord/core/scratch_pages.hpp"
 #include "maicord/core/intrinsics.hpp"
-#include "maicord/core/deadline.hpp"
-#include "maicord/core/log_event.hpp"
 #include "maicord/os/file.hpp"
 #include "maicord/app/media/embed_resolver.hpp"
 
@@ -208,7 +205,9 @@ AccountMediaRequestResult execute_local_preview(AccountMediaWorkerLane* lane,
     const AccountMediaLocalPreviewRequest request{
         work.local_content,
         work.local_snapshot,
-        local_path,
+        work.local_content.context ? ConstSlice<wchar_t>{}
+                                   : ConstSlice<wchar_t>{reinterpret_cast<const wchar_t*>(work.text),
+                                                         static_cast<u32>(work.text_bytes / sizeof(wchar_t))},
         work.key,
         work.catalog_scope,
         work.catalog_generation,
@@ -217,10 +216,10 @@ AccountMediaRequestResult execute_local_preview(AccountMediaWorkerLane* lane,
     const bool video = media_asset_catalog_format(work.key) == MediaAttachmentFormat::mp4;
     LocalPreviewScope scope;
     scope.apartment = work.local_content.context && thread_com_enter();
-    bool valid = path_bytes_valid && (!work.local_content.context || scope.apartment);
+    bool valid = !work.local_content.context || scope.apartment;
     FileSnapshot found{};
     if (valid && !work.local_content.context) {
-        scope.file = file_open(path,
+        scope.file = file_open(reinterpret_cast<const wchar_t*>(work.text),
                                {FileAccess::read, FileCreate::existing, kFileShareRead,
                                 video ? kFileRandom : kFileSequential});
         valid = scope.file != INVALID_HANDLE_VALUE && file_snapshot_read(scope.file, &found) &&

@@ -117,7 +117,7 @@ u32 voice_preferences_encode(const VoicePreferences& p, Slice<u8> output) noexce
                             (p.stream_unlocked ? kStreamUnlocked : 0));
     r[26] = p.soundboard_volume;
     r[27] = static_cast<u8>(p.stream_preset | (index_of(kStreamResolutions, p.stream_resolution) << 2) |
-                            (index_of(kStreamFrameRates, p.stream_fps) << 5) | (a.stereo ? 0x80 : 0));
+                            (index_of(kStreamFrameRates, p.stream_fps) << 5));
     byte_store_le16(r + 28, static_cast<u16>(input));
     byte_store_le16(r + 30, static_cast<u16>(speaker));
     u32 at = kHeaderBytes;
@@ -167,7 +167,6 @@ bool voice_preferences_decode(ConstSlice<u8> record, VoicePreferences* preferenc
     a.push_to_talk_key = r[24];
     a.auto_sensitivity = (r[25] & kAutomatic) != 0;
     a.voice_processing = (r[25] & kProcessing) != 0;
-    a.stereo = version >= 5 && (r[27] & 0x80) != 0;
     decoded.self_mute = (r[25] & kSelfMute) != 0;
     decoded.self_deaf = (r[25] & kSelfDeaf) != 0;
     decoded.soundboard_muted = (r[25] & kSoundboardMuted) != 0;

@@ -132,9 +132,6 @@ bool application_voice_settings_activate(SettingBinding binding, bool checked, u
         if (choice) copy_bytes(id, list.devices[choice - 1].id, kVoiceDeviceIdCharacters * sizeof(wchar_t));
         break;
     }
-    case SettingBinding::voice_self_monitor:
-        application_voice_set_self_monitor(checked);
-        return true;
     case SettingBinding::voice_push_to_talk_key:
         if (page.recorder.active) page.recorder.active = false;
         else shortcut_recorder_start(&page.recorder, ShortcutRecordMode::single_key);

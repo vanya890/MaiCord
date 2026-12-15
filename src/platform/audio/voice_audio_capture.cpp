@@ -24,8 +24,7 @@ struct Runtime {
     volatile LONG state, native_error;
     wchar_t device[kVoiceDeviceIdCharacters];
     bool processing;
-    u8 channels;
-    i16 silence[480 * 2]; // Zero (VirtualAlloc): mono or interleaved stereo silence.
+    i16 silence[480]; // Zero (VirtualAlloc): fed in place of buffers the engine flags silent.
 };
 struct Engine {
     IMMDeviceEnumerator* enumerator;
@@ -72,8 +71,8 @@ inline IMMDevice* endpoint(Runtime& r, Engine& e) noexcept {
     e.enumerator->GetDefaultAudioEndpoint(eCapture, eCommunications, &device);
     return device;
 }
-HRESULT initialize(Engine& e, bool processing, bool raw, u8 channels) noexcept {
-    // IAudioClient2 adds SetClientProperties. Some endpoint implementations may not expose it.
+HRESULT initialize(Engine& e, bool processing, bool raw) noexcept {
+    // IAudioClient2 (Windows 8, below the floor) adds SetClientProperties; held for this call only.
     IAudioClient2* client2 = nullptr;
     e.client->QueryInterface(__uuidof(IAudioClient2), reinterpret_cast<void**>(&client2));
     AudioClientProperties properties{};
@@ -100,18 +99,6 @@ HRESULT open_stream(Runtime& r, Engine& e) noexcept {
     // Raw bypasses the endpoint's processing; drivers without raw support
     // reject it, so retry with default processing on a fresh client.
     const bool raw = !r.processing;
-    bool stereo_layout_rejected = false;
-    if (SUCCEEDED(h) && r.channels == 2) {
-        WAVEFORMATEX* mix = nullptr;
-        h = e.client->GetMixFormat(&mix);
-        if (FAILED(h) || !mix || mix->nChannels < 2) {
-            if (SUCCEEDED(h))
-                h = E_INVALIDARG;
-            stereo_layout_rejected = true;
-        }
-        if (mix)
-            CoTaskMemFree(mix);
-    }
     if (SUCCEEDED(h)) {
         h = initialize(e, r.processing, raw);
         if (FAILED(h) && raw && SUCCEEDED(activate(e, device))) h = initialize(e, false, false);

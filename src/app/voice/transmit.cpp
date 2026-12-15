@@ -81,18 +81,8 @@ MAICORD_HASWELL void voice_apply_gain(Slice<i16> pcm, u32 gain_percent) noexcept
     }
 }
 
-void voice_framer_push(VoiceFramer* framer, ConstSlice<i16> interleaved, u8 channels) noexcept {
-    if (!interleaved.data || !interleaved.count || (channels != 1 && channels != 2) ||
-        interleaved.count % channels)
-        return;
-    if (framer->channels != channels) {
-        // A source can change layout only after its old buffered frames are discarded.
-        framer->read = framer->count = 0;
-        framer->next_due_us = 0;
-        framer->channels = channels;
-    }
-    const u32 input_frames = interleaved.count / channels;
-    for (u32 at = 0; at < input_frames;) {
+void voice_framer_push(VoiceFramer* framer, ConstSlice<i16> mono) noexcept {
+    for (u32 at = 0; at < mono.count;) {
         if (framer->count == kFramerSamples) {
             // Stalled consumer: drop the oldest frame and keep time moving.
             framer->read = (framer->read + kVoiceFrameSamples) % kFramerSamples;
@@ -100,10 +90,8 @@ void voice_framer_push(VoiceFramer* framer, ConstSlice<i16> interleaved, u8 chan
             ++framer->index;
         }
         const u32 write = (framer->read + framer->count) % kFramerSamples;
-        const u32 take = minimum(minimum(input_frames - at, kFramerSamples - framer->count),
-                                 kFramerSamples - write);
-        copy_bytes(framer->samples + write * channels, interleaved.data + at * channels,
-                   take * channels * static_cast<u32>(sizeof(i16)));
+        const u32 take = minimum(minimum(mono.count - at, kFramerSamples - framer->count), kFramerSamples - write);
+        copy_bytes(framer->samples + write, mono.data + at, take * static_cast<u32>(sizeof(i16)));
         framer->count += take;
         at += take;
     }
