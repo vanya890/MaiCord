@@ -20,7 +20,7 @@ namespace {
 
 inline constexpr u32 kEncryptedInputBytes = 128 * 1024;
 // TLS tokens (cbMaxToken, 24 KiB) and one record (header + 16 KiB + trailer) are all these hold.
-inline constexpr u32 kHandshakeOutputBytes = 64 * 1024;
+inline constexpr u32 kHandshakeOutputBytes = 32 * 1024;
 inline constexpr u32 kRecordOutputBytes = 20 * 1024;
 // Must hold one complete TLS plaintext record plus a partial HTTP head/chunk
 // line; the 16 KiB header limit is too small for split responses.
@@ -51,7 +51,7 @@ struct CdnClientCommand {
 };
 
 struct CdnClientRuntime {
-    wchar_t provider_host[254]; // Stable TLS peer name; never mutated while connected.
+    wchar_t server_name[254]; // Stable TLS peer name; never mutated while connected.
     TlsStream transport;
     NetworkSignal request_signal;
     NetworkSignal cancel_signal;
@@ -87,6 +87,8 @@ struct CdnClientRuntime {
     u8 redirects;
     bool transport_initialized;
     bool transport_ready;
+    // The request went on a reused keep-alive connection and no byte of its answer has arrived yet.
+    bool resendable;
     bool response_callback_failed;
     bool logical_reused_connection;
     bool attempt_reused_connection;
@@ -137,7 +139,7 @@ inline CdnClientError load_error(const CdnClient* client) noexcept {
 }
 
 void publish_phase(CdnClient* client, CdnClientPhase phase) noexcept {
-    InterlockedExchange(&client->phase, static_cast<LONG>(phase));
+    write_release(&client->phase, static_cast<LONG>(phase));
 }
 
 CdnClientResult client_result(const CdnClient* client) noexcept {
@@ -152,54 +154,10 @@ void publish_client_failure(CdnClient* client, CdnClientError error,
                             u32 native_error) noexcept {
     if (InterlockedCompareExchange(&client->error, static_cast<LONG>(error),
                                    static_cast<LONG>(CdnClientError::none)) ==
-        static_cast<LONG>(CdnClientError::none)) {
+        static_cast<LONG>(CdnClientError::none))
         InterlockedExchange(&client->native_error, static_cast<LONG>(native_error));
-    }
     publish_phase(client, CdnClientPhase::failed);
     event_set(client->response_event);
-}
-
-const wchar_t* host_wide(CdnHost host) noexcept {
-    switch (host) {
-    case CdnHost::cdn: return L"cdn.discordapp.com";
-    case CdnHost::media: return L"media.discordapp.net";
-    case CdnHost::images_ext_1: return L"images-ext-1.discordapp.net";
-    case CdnHost::images_ext_2: return L"images-ext-2.discordapp.net";
-    case CdnHost::catalog_klipy: return L"static.klipy.com";
-    case CdnHost::catalog_klipy2: return L"static2.klipy.com";
-    case CdnHost::catalog_tenor: return L"media.tenor.com";
-    case CdnHost::catalog_giphy: return L"media.giphy.com";
-    case CdnHost::activity_art: return L"i.scdn.co";
-    case CdnHost::web_asset: return L"discord.com";
-    case CdnHost::track_art: return L"i.ytimg.com";
-    default: return nullptr;
-    }
-}
-
-bool host_keep_alive_suppressed(CdnHost host, u64 now_ms) noexcept {
-    const u32 index = static_cast<u32>(host);
-    return host_wide(host) && index < kCdnHostCooldownCount &&
-           static_cast<u64>(InterlockedCompareExchange64(&g_keep_alive_suppressed_until[index], 0, 0)) > now_ms;
-}
-
-void suppress_host_keep_alive(CdnHost host, u64 now_ms) noexcept {
-    const u32 index = static_cast<u32>(host);
-    if (host_wide(host) && index < kCdnHostCooldownCount) {
-        const LONG64 desired = static_cast<LONG64>(deadline_after(now_ms, kCdnKeepAliveCooldownMs));
-        LONG64 observed = InterlockedCompareExchange64(&g_keep_alive_suppressed_until[index], 0, 0);
-        // Concurrent lane failures may arrive out of order. Never let an older
-        // observation shorten a newer host-wide cooldown.
-        while (observed < desired) {
-            const LONG64 previous =
-                InterlockedCompareExchange64(&g_keep_alive_suppressed_until[index], desired, observed);
-            if (previous == observed) break;
-            observed = previous;
-        }
-        LogEvent("cdn_keep_alive_cooldown")
-            .field("host_id", static_cast<u64>(index))
-            .field("duration_ms", static_cast<u64>(kCdnKeepAliveCooldownMs))
-            .write(LogLevel::warning, "media");
-    }
 }
 
 void erase_command(CdnClientRuntime* runtime) noexcept {
@@ -223,30 +181,17 @@ void trim_consumed_response(CdnClientRuntime* runtime) noexcept {
         runtime->storage_committed_bytes = keep;
 }
 
-void erase_response(CdnClientRuntime* runtime) noexcept {
-    // The buffers hold only public request metadata and image bytes and the next decoder
-    // initialization overwrites the lengths, so they are not cleared per response. Shutdown
-    // still erases the whole allocation because it also holds TLS state.
-    reset_value<HttpResponseDecoder>(&runtime->response);
-    reset_value<HttpResponseDecoderStep>(&runtime->response_step);
-    reset_value<CdnResponseResult>(&runtime->policy);
-}
-
-// Hands the request slot back after the caller has taken (or consumed) the response.
 void recycle_request(CdnClient* client, CdnClientRuntime* runtime) noexcept {
-    erase_response(runtime);
     reset_value<CdnClientResponse>(&runtime->completed);
     runtime->redirects = 0;
     event_reset(client->response_event);
-    InterlockedExchange64(&client->current_request_id, 0);
-    InterlockedExchange(&client->request_state, request_state_empty);
+    write_release(&client->current_request_id, 0);
+    write_release(&client->request_state, request_state_empty);
     publish_phase(client, CdnClientPhase::idle);
 }
 
 void close_transport(CdnClientRuntime* runtime) noexcept {
-    if (runtime->transport_initialized) {
-        tls_stream_close(&runtime->transport);
-    }
+    if (runtime->transport_initialized) tls_stream_close(&runtime->transport);
     runtime->transport_ready = false;
 }
 
@@ -263,15 +208,8 @@ bool transport_drained(CdnClientRuntime* runtime) noexcept {
 }
 
 u32 next_wait(const CdnClientRuntime* runtime, u64 now_ms) noexcept {
-    if (runtime->stopping || runtime->draining) return INFINITE;
-    u64 next_deadline = runtime->deadline_ms;
-    if (runtime->retry_at_ms != 0 &&
-        (next_deadline == 0 || runtime->retry_at_ms < next_deadline))
-        next_deadline = runtime->retry_at_ms;
-    if (runtime->idle_deadline_ms != 0 &&
-        (next_deadline == 0 || runtime->idle_deadline_ms < next_deadline))
-        next_deadline = runtime->idle_deadline_ms;
-    return next_deadline == 0 ? INFINITE : wait_milliseconds_until(now_ms, next_deadline);
+    if (runtime->stopping || runtime->draining || runtime->deadline_ms == 0) return INFINITE;
+    return wait_milliseconds_until(now_ms, runtime->deadline_ms);
 }
 
 void copy_policy_metadata(CdnClientRuntime* runtime, CdnClientResponse* response) noexcept {
@@ -294,12 +232,9 @@ void copy_policy_metadata(CdnClientRuntime* runtime, CdnClientResponse* response
 void publish_completed(CdnClient* client, CdnClientRuntime* runtime, CdnClientError error,
                        CdnHttpError http_error, u32 native_error) noexcept {
     bool cancelled = false;
-    if (!network_client_begin_publish(client, &cancelled)) {
-        return;
-    }
+    if (!network_client_begin_publish(client, &cancelled)) return;
     CdnClientResponse& response = runtime->completed;
     if (cancelled) {
-        erase_response(runtime);
         error = CdnClientError::cancelled;
         http_error = CdnHttpError::none;
         native_error = ERROR_OPERATION_ABORTED;
@@ -319,40 +254,15 @@ void publish_completed(CdnClient* client, CdnClientRuntime* runtime, CdnClientEr
     runtime->attempt_reused_connection = false;
     runtime->force_close_connection = false;
     erase_command(runtime);
-    InterlockedExchange(&client->request_state, request_state_ready);
+    write_release(&client->connected_host, runtime->transport_ready ? static_cast<LONG>(runtime->transport_host) : 0);
+    write_release(&client->request_state, request_state_ready);
     publish_phase(client, CdnClientPhase::response_ready);
     event_set(client->response_event);
 }
 
-void publish_request_error(CdnClient* client, CdnClientRuntime* runtime,
-                           CdnClientError error, CdnHttpError http_error,
-                           u32 native_error) noexcept {
-    erase_response(runtime);
-    publish_completed(client, runtime, error, http_error, native_error);
-}
-
-bool retryable_transport_error(CdnClientError error) noexcept;
-bool transport_retry_allowed(const CdnClient* client, const CdnClientRuntime* runtime) noexcept;
-u32 transport_retry_delay_ms(u32 attempt, u64 request_id) noexcept;
-
-u64 pending_socket_operation(const TlsStream& transport) noexcept {
-    const u32 pending = static_cast<u32>(transport.connection.connect_pending) +
-                        static_cast<u32>(transport.connection.send_pending) +
-                        static_cast<u32>(transport.connection.receive_pending);
-    if (pending > 1) return 4; // Multiple operations.
-    if (transport.connection.connect_pending) return 1;
-    if (transport.connection.send_pending) return 2;
-    if (transport.connection.receive_pending) return 3;
-    return 0;
-}
-
 void begin_drain(CdnClient* client, CdnClientRuntime* runtime, CdnClientError error,
                  CdnHttpError http_error, u32 native_error) noexcept {
-    if (runtime->draining || runtime->stopping) {
-        return;
-    }
-    runtime->retry_at_ms = 0;
-    runtime->idle_deadline_ms = 0;
+    if (runtime->draining || runtime->stopping) return;
     runtime->pending_error = error;
     runtime->pending_http_error = http_error;
     runtime->pending_native_error = native_error;
@@ -409,52 +319,6 @@ void begin_drain(CdnClient* client, CdnClientRuntime* runtime, CdnClientError er
     secure_clear_bytes(runtime->request_head, kRequestHeadBytes);
 }
 
-NetworkWorkerStep finish_drain(CdnClient* client, CdnClientRuntime* runtime,
-                               u64 now_ms) noexcept {
-    if (!transport_drained(runtime)) return NetworkWorkerStep{INFINITE, false};
-    if (runtime->stopping) return NetworkWorkerStep{INFINITE, true};
-    // GET requests are safe to replay. Discard a partial response and retry on a
-    // fresh TLS connection, without extending the original request deadline.
-    if (transport_retry_allowed(client, runtime)) {
-        const u32 attempt = runtime->retry_attempts + 1;
-        const u32 delay_ms = transport_retry_delay_ms(attempt, runtime->command.request_id);
-        const u64 retry_at = deadline_after(now_ms, delay_ms);
-        if (runtime->deadline_ms != 0 && retry_at < runtime->deadline_ms) {
-            LogEvent("cdn_transport_retry")
-                .field("attempt", static_cast<u64>(attempt))
-                .field("reason", static_cast<u64>(runtime->pending_error))
-                .error("native_error", runtime->pending_native_error)
-                .field("delay_ms", static_cast<u64>(delay_ms))
-                .field("remaining_ms", runtime->deadline_ms - now_ms)
-                .field("reused_connection", runtime->attempt_reused_connection ? 1u : 0u)
-                .write(LogLevel::warning, "media");
-            ++runtime->retry_attempts;
-            runtime->attempt_reused_connection = false;
-            runtime->retry_at_ms = retry_at;
-            runtime->idle_deadline_ms = 0;
-            runtime->pending_error = CdnClientError::none;
-            runtime->pending_http_error = CdnHttpError::none;
-            runtime->pending_native_error = 0;
-            runtime->draining = false;
-            runtime->request_bytes = 0;
-            runtime->committed_bytes = 0;
-            erase_response(runtime);
-            publish_phase(client, CdnClientPhase::queued);
-            return NetworkWorkerStep{wait_milliseconds_until(now_ms, retry_at), false};
-        }
-    }
-    const CdnClientError error = runtime->pending_error;
-    const CdnHttpError http_error = runtime->pending_http_error;
-    const u32 native_error = runtime->pending_native_error;
-    runtime->pending_error = CdnClientError::none;
-    runtime->pending_http_error = CdnHttpError::none;
-    runtime->pending_native_error = 0;
-    runtime->retry_at_ms = 0;
-    runtime->draining = false;
-    publish_request_error(client, runtime, error, http_error, native_error);
-    return NetworkWorkerStep{INFINITE, false};
-}
-
 // The TLS stream commits the request head once, record by record: the counts sum to request_bytes.
 void request_committed(void* opaque, ConstSlice<u8> committed) noexcept {
     auto* runtime = static_cast<CdnClientRuntime*>(opaque);
@@ -464,6 +328,7 @@ void request_committed(void* opaque, ConstSlice<u8> committed) noexcept {
 
 TlsStreamReadAction response_plaintext(void* opaque, ConstSlice<u8> plaintext, bool peer_closed) noexcept {
     auto* runtime = static_cast<CdnClientRuntime*>(opaque);
+    if (plaintext.count) runtime->resendable = false;
     // Reserve the maximum once; commit only the pages this response can write.
     // Include staged framing bytes. No realloc/copy and no full-body commitment per
     // mostly-idle avatar worker. Growth is rounded to 64 KiB, outside render work.
@@ -481,21 +346,13 @@ TlsStreamReadAction response_plaintext(void* opaque, ConstSlice<u8> plaintext, b
         runtime->storage_committed_bytes = required;
     }
     runtime->response_step = http_response_decoder_feed(&runtime->response, plaintext, peer_closed);
-    if (peer_closed && runtime->response_step.error == HttpResponseDecoderError::unexpected_close) {
-        // The decoder distinguishes a truncated message from malformed HTTP. Let tls_stream
-        // report this premature EOF as TlsStreamError::receive so the bounded GET retry can run.
-        return TlsStreamReadAction::continue_read;
-    }
-    if (!runtime->response_step.ok() ||
-        (runtime->response_step.state == HttpResponseDecoderState::complete &&
-         runtime->response_step.extra_bytes != 0)) {
+    const bool complete = runtime->response_step.state == HttpResponseDecoderState::complete;
+    // A step that failed, bytes past a complete answer or a peer close before it end the response.
+    if (!runtime->response_step.ok() || (complete ? runtime->response_step.extra_bytes != 0 : peer_closed)) {
         runtime->response_callback_failed = true;
         return TlsStreamReadAction::reject;
     }
-    if (runtime->response_step.state == HttpResponseDecoderState::complete) {
-        return TlsStreamReadAction::complete;
-    }
-    return TlsStreamReadAction::continue_read;
+    return complete ? TlsStreamReadAction::complete : TlsStreamReadAction::continue_read;
 }
 
 bool retryable_transport_error(CdnClientError error) noexcept {
@@ -560,26 +417,18 @@ u32 transport_retry_delay_ms(u32 attempt, u64 request_id) noexcept {
 CdnClientError transport_error(const CdnClientRuntime* runtime,
                                TlsStreamError error) noexcept {
     switch (error) {
-    case TlsStreamError::resolve:
-        return CdnClientError::resolve;
-    case TlsStreamError::connect:
-        return CdnClientError::connect;
-    case TlsStreamError::tls:
-        return CdnClientError::tls;
-    case TlsStreamError::send:
-        return CdnClientError::send;
-    case TlsStreamError::receive:
-        return CdnClientError::receive;
+    case TlsStreamError::resolve: return CdnClientError::resolve;
+    case TlsStreamError::connect: return CdnClientError::connect;
+    case TlsStreamError::tls: return CdnClientError::tls;
+    case TlsStreamError::send: return CdnClientError::send;
+    case TlsStreamError::receive: return CdnClientError::receive;
     case TlsStreamError::capacity:
     case TlsStreamError::unexpected_data:
         return runtime->transport.state == TlsStreamState::failed &&
                        runtime->committed_bytes == runtime->request_bytes
                    ? CdnClientError::response
                    : CdnClientError::tls;
-    case TlsStreamError::invalid_input:
-    case TlsStreamError::none:
-    default:
-        return CdnClientError::request;
+    default: return CdnClientError::request;
     }
 }
 
@@ -600,37 +449,28 @@ void publish_transport_phase(CdnClient* client, const CdnClientRuntime* runtime)
     case TlsStreamState::reading:
         publish_phase(client, CdnClientPhase::receiving);
         break;
-    default:
-        break;
+    default: break;
     }
 }
 
 bool initialize_transport(CdnClientRuntime* runtime, CdnHost host) noexcept {
-    const wchar_t* server_name = host_wide(host);
-    if (!server_name && !embed_stream_host(host)) {
-        return false;
-    }
+    EmbedStreamLocation location{cdn_host_name(host), {}};
+    if (embed_stream_host(host) &&
+        !embed_stream_location(host, {reinterpret_cast<const char*>(runtime->request_target),
+            runtime->command.target_bytes}, &location)) return false;
+    if (location.host.empty()) return false;
     if (runtime->transport_initialized) {
         close_transport(runtime);
-        if (!transport_drained(runtime)) {
-            return false;
-        }
+        if (!transport_drained(runtime)) return false;
     }
-    if (embed_stream_host(host)) {
-        EmbedStreamLocation location{};
-        if (!embed_stream_location(host, {reinterpret_cast<const char*>(runtime->request_target),
-                runtime->command.target_bytes}, &location)) return false;
-        for (u32 i = 0; i < location.host.bytes; ++i)
-            runtime->provider_host[i] = static_cast<wchar_t>(ascii_lower(location.host.data[i]));
-        runtime->provider_host[location.host.bytes] = 0;
-        server_name = runtime->provider_host;
-    }
-    if (!tls_stream_initialize(&runtime->transport, server_name,
+    for (u32 i = 0; i < location.host.bytes; ++i)
+        runtime->server_name[i] = static_cast<wchar_t>(ascii_lower(location.host.data[i]));
+    runtime->server_name[location.host.bytes] = 0;
+    if (!tls_stream_initialize(&runtime->transport, runtime->server_name,
                                TlsStreamBuffers{Slice<u8>{runtime->encrypted_storage, kEncryptedInputBytes},
                                                 Slice<u8>{runtime->handshake_output, kHandshakeOutputBytes},
-                                                Slice<u8>{runtime->record_output, kRecordOutputBytes}, true})) {
+                                                Slice<u8>{runtime->record_output, kRecordOutputBytes}, true}))
         return false;
-    }
     runtime->transport_initialized = true;
     runtime->transport_host = host;
     runtime->transport_ready = false;
@@ -657,15 +497,13 @@ TlsStreamEvent begin_http_send(CdnClient* client, CdnClientRuntime* runtime) noe
         : (embed_stream_host(runtime->command.host))
         ? minimum(runtime->response_capacity, static_cast<u32>(runtime->command.range.bytes))
         : minimum(runtime->response_capacity, cdn_encoded_body_limit(runtime->command.image_type));
-    if (!written.ok())
-        return TlsStreamEvent{0, TlsStreamEventKind::failed, TlsStreamError::invalid_input};
+    if (!written.ok()) return TlsStreamEvent{0, TlsStreamEventKind::failed, TlsStreamError::invalid_input};
     http_response_decoder_initialize(&runtime->response, Slice<u8>{runtime->response_input, kResponseInputBytes},
                                      Slice<u8>{runtime->response_head, kCdnMaximumResponseHeaderBytes},
                                      Slice<u8>{runtime->response_body, body_capacity},
                                      kCdnMaximumResponseHeaderBytes, kCdnMaximumResponseFields);
     runtime->request_bytes = written.bytes;
     runtime->committed_bytes = 0;
-    runtime->response_callback_failed = false;
     reset_value<HttpResponseDecoderStep>(&runtime->response_step);
     reset_value<CdnResponseResult>(&runtime->policy);
     publish_phase(client, CdnClientPhase::sending);
@@ -676,22 +514,24 @@ TlsStreamEvent begin_http_send(CdnClient* client, CdnClientRuntime* runtime) noe
 
 TlsStreamEvent begin_exchange(CdnClient* client, CdnClientRuntime* runtime,
                               NetworkLoop* loop) noexcept {
+    runtime->response_callback_failed = false;
     bool same_provider = true;
     if (embed_stream_host(runtime->command.host)) {
         EmbedStreamLocation location{};
         same_provider = embed_stream_location(runtime->command.host, {reinterpret_cast<const char*>(runtime->request_target),
             runtime->command.target_bytes}, &location);
         for (u32 i = 0; same_provider && i < location.host.bytes; ++i)
-            same_provider = runtime->provider_host[i] == static_cast<wchar_t>(ascii_lower(location.host.data[i]));
-        same_provider = same_provider && !runtime->provider_host[location.host.bytes];
+            same_provider = runtime->server_name[i] == static_cast<wchar_t>(ascii_lower(location.host.data[i]));
+        same_provider = same_provider && !runtime->server_name[location.host.bytes];
     }
-    if (!runtime->force_close_connection && same_provider && runtime->transport_ready &&
-        runtime->transport_host == runtime->command.host && runtime->transport.state == TlsStreamState::ready) {
+    if (same_provider && runtime->transport_ready && runtime->transport_host == runtime->command.host &&
+        runtime->transport.state == TlsStreamState::ready) {
+        runtime->resendable = true;
         return begin_http_send(client, runtime);
     }
-    if (!initialize_transport(runtime, runtime->command.host)) {
+    runtime->resendable = false;
+    if (!initialize_transport(runtime, runtime->command.host))
         return TlsStreamEvent{0, TlsStreamEventKind::failed, TlsStreamError::invalid_input};
-    }
     publish_phase(client, CdnClientPhase::resolving);
     return tls_stream_begin_connect(&runtime->transport, loop);
 }
@@ -744,16 +584,11 @@ bool finish_http_response(CdnClient* client, CdnClientRuntime* runtime, NetworkL
         runtime->force_close_connection = runtime->retry_attempts != 0 ||
             host_keep_alive_suppressed(runtime->command.host, now_ms);
         runtime->command.target_bytes = redirected.target_bytes;
-        if (!reusable || !same_host) {
-            close_transport(runtime);
-        }
-        erase_response(runtime);
+        if (!reusable || !same_host) close_transport(runtime);
         publish_phase(client, CdnClientPhase::redirecting);
         return drive_transport_event(client, runtime, loop, begin_exchange(client, runtime, loop), now_ms);
     }
-    if (!reusable) {
-        close_transport(runtime);
-    }
+    if (!reusable) close_transport(runtime);
     publish_completed(client, runtime, CdnClientError::none, CdnHttpError::none, 0);
     return true;
 }
@@ -813,13 +648,10 @@ void activate_request(CdnClient* client, CdnClientRuntime* runtime, NetworkLoop*
     const LONG prior =
         InterlockedCompareExchange(&client->request_state, request_state_active, request_state_pending);
     if (prior == request_state_cancel_pending) {
-        publish_request_error(client, runtime, CdnClientError::cancelled, CdnHttpError::none,
-                              ERROR_OPERATION_ABORTED);
+        publish_completed(client, runtime, CdnClientError::cancelled, CdnHttpError::none, ERROR_OPERATION_ABORTED);
         return;
     }
-    if (prior != request_state_pending) {
-        return;
-    }
+    if (prior != request_state_pending) return;
     runtime->deadline_ms = deadline_after(now_ms, runtime->command.timeout_ms);
     runtime->idle_deadline_ms = deadline_after(now_ms, kCdnTransportIdleTimeoutMs);
     runtime->retry_at_ms = 0;
@@ -835,11 +667,34 @@ void activate_request(CdnClient* client, CdnClientRuntime* runtime, NetworkLoop*
 }
 
 void cancel_request(CdnClient* client, CdnClientRuntime* runtime) noexcept {
-    if (read_acquire(&client->request_state) != request_state_cancel_active) {
-        return;
-    }
+    if (read_acquire(&client->request_state) != request_state_cancel_active) return;
     begin_drain(client, runtime, CdnClientError::cancelled, CdnHttpError::none,
                 ERROR_OPERATION_ABORTED);
+}
+
+NetworkWorkerStep finish_drain(CdnClient* client, CdnClientRuntime* runtime) noexcept {
+    if (!transport_drained(runtime)) return NetworkWorkerStep{INFINITE, false};
+    if (runtime->stopping) return NetworkWorkerStep{INFINITE, true};
+    const CdnClientError error = runtime->pending_error;
+    const CdnHttpError http_error = runtime->pending_http_error;
+    const u32 native_error = runtime->pending_native_error;
+    runtime->pending_error = CdnClientError::none;
+    runtime->pending_http_error = CdnHttpError::none;
+    runtime->pending_native_error = 0;
+    runtime->draining = false;
+    // A request on a reused keep-alive connection that failed before any byte of its answer: the edge had closed
+    // the idle connection. It goes once more, at once, on a new connection (as REST requests do), keeping its
+    // deadline. The new connection is not a reused one, so a request goes again only once.
+    if (runtime->resendable &&
+        (error == CdnClientError::send || error == CdnClientError::receive || error == CdnClientError::response) &&
+        read_acquire(&client->request_state) == request_state_active) {
+        NetworkLoop* const loop = &client->worker.loop;
+        const u64 now_ms = clock_monotonic_milliseconds();
+        drive_transport_event(client, runtime, loop, begin_exchange(client, runtime, loop), now_ms);
+        return runtime->draining ? finish_drain(client, runtime) : NetworkWorkerStep{next_wait(runtime, now_ms), false};
+    }
+    publish_completed(client, runtime, error, http_error, native_error);
+    return NetworkWorkerStep{INFINITE, false};
 }
 
 NetworkWorkerStep handle_completion(CdnClient* client, CdnClientRuntime* runtime,
@@ -847,13 +702,9 @@ NetworkWorkerStep handle_completion(CdnClient* client, CdnClientRuntime* runtime
     note_transport_progress(runtime, event.poll.completion, event.now_ms);
     const TlsStreamEvent transport_event =
         tls_stream_handle_completion(&runtime->transport, loop, event.poll.completion);
-    if (runtime->stopping || runtime->draining) {
-        return finish_drain(client, runtime, event.now_ms);
-    }
+    if (runtime->stopping || runtime->draining) return finish_drain(client, runtime);
     drive_transport_event(client, runtime, loop, transport_event, event.now_ms);
-    if (runtime->draining) {
-        return finish_drain(client, runtime, event.now_ms);
-    }
+    if (runtime->draining) return finish_drain(client, runtime);
     return NetworkWorkerStep{next_wait(runtime, event.now_ms), false};
 }
 
@@ -915,9 +766,7 @@ NetworkWorkerStep worker_handler(void* opaque, NetworkLoop* loop,
                    event.poll.completion.signal_value == kCancelSignalValue) {
             cancel_request(client, runtime);
         }
-        if (runtime->draining) {
-            return finish_drain(client, runtime, event.now_ms);
-        }
+        if (runtime->draining) return finish_drain(client, runtime);
         return NetworkWorkerStep{next_wait(runtime, event.now_ms), false};
     }
     return handle_completion(client, runtime, loop, event);
@@ -929,7 +778,6 @@ void destroy_client_storage(CdnClient* client) noexcept {
     if (tls_stream_restore_buffers(&runtime->transport)) {
         secure_clear_bytes(runtime, bytes);
     } else {
-        // Out of commit: the closed stream's decommitted pages hold nothing, so clear the rest around them.
         u8* const end = reinterpret_cast<u8*>(runtime) + bytes;
         secure_clear_bytes(runtime, static_cast<u32>(runtime->encrypted_storage - reinterpret_cast<u8*>(runtime)));
         secure_clear_bytes(runtime->record_output + kRecordOutputBytes,
@@ -939,7 +787,7 @@ void destroy_client_storage(CdnClient* client) noexcept {
     client->runtime = nullptr;
 }
 
-} // namespace
+}
 
 CdnResponseResult cdn_client_response_policy(
     const CdnClientResponse& response) noexcept {
@@ -967,12 +815,9 @@ CdnResponseResult cdn_client_response_policy(
 }
 
 CdnClientResult cdn_client_start(CdnClient* client, u32 response_capacity) noexcept {
-    const u32 bytes = cdn_client_runtime_bytes(response_capacity);
-    if (bytes == 0) {
-        CdnClientResult invalid{};
-        invalid.error = CdnClientError::invalid_input;
-        return invalid;
-    }
+    // The callers give kMediaMaximumEncodedVideoBytes or kSoundboardCdnResponseBytes.
+    const u32 bytes = static_cast<u32>(
+        align_up<u64>(sizeof(CdnClientRuntime) + fixed_storage_bytes() + u64{response_capacity}, 4096ull));
     reset_value<CdnClient>(client);
     client->runtime = pages_reserve(bytes);
     if (!client->runtime) {
@@ -1020,7 +865,7 @@ CdnClientSubmitResult cdn_client_submit(CdnClient* client,
                                         const CdnClientRequest& request) noexcept {
     const bool provider = embed_stream_host(request.host);
     if (!client->runtime || !client->worker.thread || request.request_id == 0 ||
-        (!host_wide(request.host) && !provider) ||
+        (cdn_host_name(request.host).empty() && !provider) ||
         (provider && (request.etag.count ||
             (embed_playlist_host(request.host)
                 ? (request.image_type != CdnImageType::hls_playlist || request.range.first || request.range.bytes)
@@ -1057,6 +902,8 @@ CdnClientSubmitResult cdn_client_submit(CdnClient* client,
          (request.image_type != CdnImageType::png || !web_asset_target_valid(request.target))) ||
         (request.host == CdnHost::track_art &&
          (request.image_type != CdnImageType::jpeg || !track_art_target_valid(request.target))) ||
+        (request.host == CdnHost::twitch_art &&
+         (request.image_type != CdnImageType::jpeg || !twitch_art_target_valid(request.target))) ||
         (cdn_catalog_provider(request.host) &&
          !catalog_provider_request_valid(request.host, request.image_type, request.target)) ||
         (!request.target.data && request.target.count != 0) ||
@@ -1068,19 +915,15 @@ CdnClientSubmitResult cdn_client_submit(CdnClient* client,
         worker_ending(client)) {
         return CdnClientSubmitResult{CdnClientSubmitError::invalid_input};
     }
-    if (request.target.count > kCdnMaximumTargetBytes) {
+    if (request.target.count > kCdnMaximumTargetBytes)
         return CdnClientSubmitResult{CdnClientSubmitError::target_capacity};
-    }
-    if (request.etag.count > kCdnMaximumEtagBytes) {
+    if (request.etag.count > kCdnMaximumEtagBytes)
         return CdnClientSubmitResult{CdnClientSubmitError::etag_capacity};
-    }
-    if ((!provider && !cdn_target_valid(request.target)) || !cdn_etag_valid(request.etag)) {
+    if ((!provider && !cdn_target_valid(request.target)) || !cdn_etag_valid(request.etag))
         return CdnClientSubmitResult{CdnClientSubmitError::invalid_input};
-    }
     if (InterlockedCompareExchange(&client->request_state, request_state_writing, request_state_empty) !=
-        request_state_empty) {
+        request_state_empty)
         return CdnClientSubmitResult{CdnClientSubmitError::busy};
-    }
     auto* runtime = static_cast<CdnClientRuntime*>(client->runtime);
     runtime->command.request_id = request.request_id;
     runtime->command.target_bytes = request.target.count;
@@ -1095,18 +938,18 @@ CdnClientSubmitResult cdn_client_submit(CdnClient* client,
         !copy_bytes(runtime->conditional_etag, kCdnMaximumEtagBytes, request.etag.data,
                     request.etag.count)) {
         erase_command(runtime);
-        InterlockedExchange(&client->request_state, request_state_empty);
+        write_release(&client->request_state, request_state_empty);
         return CdnClientSubmitResult{CdnClientSubmitError::invalid_input};
     }
-    InterlockedExchange64(&client->current_request_id, static_cast<LONG64>(request.request_id));
-    InterlockedExchange(&client->request_state, request_state_pending);
+    write_release(&client->current_request_id, static_cast<LONG64>(request.request_id));
+    write_release(&client->request_state, request_state_pending);
     publish_phase(client, CdnClientPhase::queued);
     const NetworkResult signalled =
         network_signal_post(&client->worker.loop, &runtime->request_signal, kRequestSignalValue);
     if (!signalled.ok()) {
         erase_command(runtime);
-        InterlockedExchange64(&client->current_request_id, 0);
-        InterlockedExchange(&client->request_state, request_state_empty);
+        write_release(&client->current_request_id, 0);
+        write_release(&client->request_state, request_state_empty);
         publish_phase(client, CdnClientPhase::idle);
         return CdnClientSubmitResult{CdnClientSubmitError::signal};
     }
@@ -1114,9 +957,7 @@ CdnClientSubmitResult cdn_client_submit(CdnClient* client,
 }
 
 bool cdn_client_cancel(CdnClient* client, u64 request_id) noexcept {
-    if (!client->runtime || request_id == 0) {
-        return false;
-    }
+    if (!client->runtime || request_id == 0) return false;
     auto* runtime = static_cast<CdnClientRuntime*>(client->runtime);
     return network_client_cancel(client, &runtime->cancel_signal, kCancelSignalValue, request_id);
 }
@@ -1140,28 +981,24 @@ CdnClientResult cdn_client_wait_response(CdnClient* client, u32 timeout_ms) noex
 CdnClientTakeResult cdn_client_consume_response(CdnClient* client,
                                                 CdnClientResponseConsumer consumer,
                                                 void* context) noexcept {
-    if (!client->runtime) {
-        return CdnClientTakeResult{0, CdnClientTakeError::invalid_input};
-    }
-    if (read_acquire(&client->request_state) != request_state_ready) {
+    if (!client->runtime) return CdnClientTakeResult{0, CdnClientTakeError::invalid_input};
+    if (read_acquire(&client->request_state) != request_state_ready)
         return CdnClientTakeResult{0, CdnClientTakeError::empty};
-    }
     auto* runtime = static_cast<CdnClientRuntime*>(client->runtime);
     const u32 body_bytes = runtime->completed.body_bytes;
-    if (!consumer(context, runtime->completed, ConstSlice<u8>{runtime->response_body, body_bytes})) {
+    if (!consumer(context, runtime->completed, ConstSlice<u8>{runtime->response_body, body_bytes}))
         return CdnClientTakeResult{body_bytes, CdnClientTakeError::consumer_rejected};
-    }
     trim_consumed_response(runtime);
     recycle_request(client, runtime);
     return CdnClientTakeResult{body_bytes, CdnClientTakeError::none};
 }
 
-HANDLE cdn_client_notification_handle(const CdnClient* client) noexcept {
-    return client->response_event;
-}
+HANDLE cdn_client_notification_handle(const CdnClient* client) noexcept { return client->response_event; }
 
-CdnClientResult cdn_client_status(const CdnClient* client) noexcept {
-    return client_result(client);
+CdnClientResult cdn_client_status(const CdnClient* client) noexcept { return client_result(client); }
+
+CdnHost cdn_client_connected_host(const CdnClient* client) noexcept {
+    return static_cast<CdnHost>(read_acquire(&client->connected_host));
 }
 
 CdnClientResult cdn_client_stop(CdnClient* client, u32 timeout_ms) noexcept {
@@ -1170,9 +1007,8 @@ CdnClientResult cdn_client_stop(CdnClient* client, u32 timeout_ms) noexcept {
         invalid.error = CdnClientError::invalid_input;
         return invalid;
     }
-    if (!thread_wait(static_cast<Thread*>(client->worker.thread), 0)) {
+    if (!thread_wait(static_cast<Thread*>(client->worker.thread), 0))
         network_worker_request_stop(&client->worker);
-    }
     const NetworkWorkerResult joined = network_worker_join(&client->worker, timeout_ms);
     CdnClientResult value = client_result(client);
     if (!joined.ok()) {
@@ -1180,24 +1016,11 @@ CdnClientResult cdn_client_stop(CdnClient* client, u32 timeout_ms) noexcept {
         value.native_error = joined.native_error;
         return value;
     }
-    if (client->response_event) {
-        waitable_close(client->response_event);
-    }
+    if (client->response_event) waitable_close(client->response_event);
     destroy_client_storage(client);
     reset_value<CdnClient>(client);
     value.phase = value.error == CdnClientError::none ? CdnClientPhase::stopped : CdnClientPhase::failed;
     return value;
 }
 
-u32 cdn_client_runtime_bytes(u32 response_capacity) noexcept {
-    if (response_capacity < kCdnClientMinimumResponseBytes ||
-        response_capacity > kMediaMaximumEncodedVideoBytes) {
-        return 0;
-    }
-    const u64 raw =
-        static_cast<u64>(sizeof(CdnClientRuntime)) + fixed_storage_bytes() + response_capacity;
-    const u64 rounded = (raw + 4095ull) & ~4095ull;
-    return rounded <= ~0u ? static_cast<u32>(rounded) : 0;
 }
-
-} // namespace maicord

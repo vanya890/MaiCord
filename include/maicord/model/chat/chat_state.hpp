@@ -7,6 +7,7 @@
 namespace maicord {
 struct PrivateChannelStore;
 struct ReadStateStore;
+struct StableStorage;
 struct RelationshipStore;
 struct ChatStateStore;
 
@@ -24,28 +25,20 @@ enum ChannelAction : u32 {
     channel_action_read_history = 1u << 1,
     channel_action_send_messages = 1u << 2,
     channel_action_add_reactions = 1u << 3,
-    channel_action_embed_links = 1u << 4,
-    channel_action_attach_files = 1u << 5,
-    channel_action_mention_everyone = 1u << 6,
-    channel_action_manage_messages = 1u << 7,
-    channel_action_manage_channel = 1u << 8,
-    channel_action_manage_threads = 1u << 9,
-    channel_action_create_public_threads = 1u << 10,
-    channel_action_create_private_threads = 1u << 11,
-    channel_action_connect = 1u << 12,
-    channel_action_speak = 1u << 13,
-    channel_action_stream = 1u << 14,
-    channel_action_move_members = 1u << 15,
-    channel_action_send_voice_messages = 1u << 16,
-    channel_action_pin_messages = 1u << 17,
+    channel_action_attach_files = 1u << 4,
+    channel_action_mention_everyone = 1u << 5,
+    channel_action_manage_messages = 1u << 6,
+    channel_action_manage_channel = 1u << 7,
+    channel_action_manage_threads = 1u << 8,
+    channel_action_create_public_threads = 1u << 9,
+    channel_action_connect = 1u << 10,
+    channel_action_stream = 1u << 11,
+    channel_action_move_members = 1u << 12,
+    channel_action_send_voice_messages = 1u << 13,
+    channel_action_pin_messages = 1u << 14,
 };
 
-enum class GuildMutationKind : u8 {
-    create,
-    update,
-    unavailable,
-    remove,
-};
+enum class GuildMutationKind : u8 { create, update, unavailable, remove };
 
 enum GuildSettingsField : u16 {
     guild_settings_mfa_level = 1u << 0,
@@ -67,11 +60,10 @@ enum GuildSettingsField : u16 {
 enum GuildSelfMember : u8 {
     guild_self_member_pending = 1u << 0,
     guild_self_member_onboarding_completed = 1u << 1,
-    guild_self_member_onboarding_started = 1u << 2,
     // Previewing (lurking): a live GUILD_CREATE without a join time and
     // without the current member. A later member update replaces it.
-    guild_self_member_lurking = 1u << 3,
-    guild_self_member_quarantined = 1u << 4,
+    guild_self_member_lurking = 1u << 2,
+    guild_self_member_quarantined = 1u << 3,
 };
 // Active AutoMod name and guild-tag quarantine flags. The retired bio flag
 // does not quarantine a member.
@@ -133,6 +125,8 @@ struct GuildInput {
     // "banner" key seen: the hash (empty for null) replaces the stored one.
     Utf8View banner_hash;
     bool banner_known;
+    // The current member's join time (the gateway guild's joined_at) in Unix seconds; zero keeps the stored one.
+    u32 joined_seconds;
 };
 
 struct ChannelInput {
@@ -162,7 +156,8 @@ struct ChannelInput {
     bool rate_limit_known;
     // Thread only: join time in Unix seconds; zero keeps the stored one.
     u32 thread_join_seconds;
-    // Text/announcement/forum default thread archive (channel_archive_code); zero keeps the stored one.
+    // Text/announcement/forum default thread archive, or a thread's own (channel_archive_code); zero keeps the stored
+    // one.
     u8 default_archive_code;
     // Voice and stage channels: user_limit plus one (1 is no limit); zero keeps the stored one. Other types store 0.
     u16 user_limit;
@@ -197,6 +192,8 @@ struct GuildRecord {
     u32 unread_channels;
     u32 mention_count;
     u32 icon_variant;
+    // The current member's join time in Unix seconds; zero when unknown. A channel without a read state reads from it.
+    u32 joined_seconds;
     char icon_hash[kGuildIconHashMaximumBytes];
     u8 icon_hash_bytes;
     bool occupied : 1;
@@ -231,7 +228,7 @@ struct GuildRecord {
     ChannelList channel_list;
     GuildSettings settings;
 };
-static_assert(sizeof(GuildSettings) == 32 && sizeof(GuildRecord) == 168);
+static_assert(sizeof(GuildSettings) == 32 && sizeof(GuildRecord) == 176);
 
 struct ChannelRecord {
     u64 id;
@@ -291,9 +288,9 @@ struct ChannelRecord {
     // Own post creation has already updated its forum/media parent read state.
     // Retained metadata updates preserve this receipt; deleting the thread clears it.
     bool thread_parent_creation_noted : 1;
-    // default_auto_archive_duration in two padding bits: 0 three days (the
-    // client's default when the channel names none), 1 an hour, 2 a day, 3 a
-    // week; see channel_default_archive_minutes.
+    // default_auto_archive_duration (a thread: its own auto_archive_duration) in two padding bits: 0 three days (the
+    // client's default when the channel names none), 1 an hour, 2 a day, 3 a week; see
+    // channel_default_archive_minutes.
     u8 default_archive : 2;
     // Slowmode in slowmode_encode form; fits existing padding.
     u8 slowmode_code;
@@ -303,7 +300,7 @@ struct ChannelRecord {
     u16 user_limit;
 };
 static_assert(sizeof(ChannelRecord) == 112);
-// The thread archive a new thread in the channel takes by default (minutes).
+// The thread archive a new thread in the channel takes by default (minutes); a thread's own archive time.
 constexpr u16 channel_default_archive_minutes(const ChannelRecord& channel) noexcept {
     return channel.default_archive == 1 ? 60 : channel.default_archive == 2 ? 1440
            : channel.default_archive == 3 ? 10080 : 4320;
@@ -360,9 +357,7 @@ bool chat_state_store_channel_age_restricted(const ChatStateStore& store,
 // Enhanced (gradient and holographic) role colours mark a present secondary or
 // tertiary colour with this bit, so black stays distinct from "none".
 inline constexpr u32 kRoleColorPresent = 1u << 24;
-inline constexpr bool role_color_present(u32 color) noexcept {
-    return (color & kRoleColorPresent) != 0;
-}
+inline constexpr bool role_color_present(u32 color) noexcept { return (color & kRoleColorPresent) != 0; }
 struct RoleRecord {
     u64 id;
     u64 guild_id;
@@ -377,8 +372,6 @@ struct RoleRecord {
     u8 mentionable : 1;
     // Icon or unicode emoji present; the assets themselves come from the REST role list.
     u8 has_icon : 1;
-    // Role flag bit 0: selectable in onboarding prompts.
-    u8 in_prompt : 1;
     // tags.guild_connections is present: a linked role, listed last in profile pills.
     u8 linked : 1;
     // View server as role (chat_state_store_view_as_roles): a viewed role;
@@ -413,18 +406,10 @@ struct RoleInput {
     bool managed;
     bool mentionable;
     bool has_icon;
-    bool in_prompt;
     // Enhanced role colours: RGB | kRoleColorPresent, or zero when absent.
     u32 secondary_color;
     u32 tertiary_color;
     bool linked;
-};
-
-struct PermissionOverwriteInput {
-    u64 id;
-    u64 allow;
-    u64 deny;
-    u8 type;
 };
 
 enum CustomEmojiFlag : u8 {
@@ -453,14 +438,7 @@ struct CustomEmojiInput {
     u8 reserved;
 };
 
-enum class SelfMfaState : u8 {
-    unknown,
-    disabled,
-    enabled,
-};
-
-using PermissionReserve = bool (*)(void* context, u32 required_roles,
-                                          u32 required_overwrites) noexcept;
+enum class SelfMfaState : u8 { unknown, disabled, enabled };
 
 enum class ChatStateBacking : u8 { channels, names, emojis, emoji_roles };
 // Commits storage before the store first touches it. channels: the first
@@ -488,8 +466,7 @@ struct ChatStateStore {
     u32 channel_capacity;
     u32 role_capacity;
     u32 overwrite_capacity;
-    PermissionReserve permission_reserve;
-    void* permission_reserve_context;
+    StableStorage *role_bank, *overwrite_bank;
     u32 role_backed_count;
     u32 overwrite_backed_count;
     // Without a backing reserve every channel slot and name byte is backed.
@@ -502,6 +479,7 @@ struct ChatStateStore {
     mutable u32 emoji_role_backed_count;
     u32 emoji_capacity;
     u32 emoji_role_capacity;
+    // From here to relationships: the content an account image restores (account_image.cpp adopt).
     u32 guild_count;
     u32 channel_count;
     u32 role_count;
@@ -573,26 +551,16 @@ struct ChatStateStoreResult {
     bool inserted;
     bool selection_changed;
 
-    constexpr bool ok() const noexcept {
-        return error == ChatStateStoreError::none;
-    }
+    constexpr bool ok() const noexcept { return error == ChatStateStoreError::none; }
 };
 
-enum class ChatStateSelectionError : u8 {
-    none,
-    invalid_input,
-    not_found,
-    unavailable,
-    not_selectable,
-};
+enum class ChatStateSelectionError : u8 { none, invalid_input, not_found, unavailable, not_selectable };
 
 struct ChatStateSelectionResult {
     ChatStateSelectionError error;
     bool changed;
 
-    constexpr bool ok() const noexcept {
-        return error == ChatStateSelectionError::none;
-    }
+    constexpr bool ok() const noexcept { return error == ChatStateSelectionError::none; }
 };
 
 // `zeroed` is for zero-filled (freshly committed) arrays: it leaves their
@@ -602,12 +570,11 @@ bool chat_state_store_initialize(ChatStateStore* store, Slice<GuildRecord> guild
                                  Slice<u16> guild_order, Slice<ChannelRecord> channels,
                                  Slice<u16> channel_order, Slice<u8> double_buffered_names,
                                  bool zeroed = false) noexcept;
-// Binds an empty store, once, to logical slices of at most 65,535 rows: stable reserved ranges, initially with zero
-// backed rows. Context is opaque and may be null when the callback supports it. Success of the callback
-// guarantees both requested prefixes writable/zeroed, without model mutation.
+// Binds an empty store, once, to logical slices of at most 65,535 rows: the data of two StableStorage banks with
+// zero backed rows. stable_storage_reserve backs both requested prefixes, writable and zeroed, without model mutation.
 void chat_state_store_bind_permissions_reserved(ChatStateStore* store, Slice<RoleRecord> roles,
-                                                Slice<PermissionOverwriteRecord> overwrites,
-                                                PermissionReserve reserve, void* context) noexcept;
+                                                Slice<PermissionOverwriteRecord> overwrites, StableStorage* role_bank,
+                                                StableStorage* overwrite_bank) noexcept;
 // Moves channel records, channel order and name banks (and emoji arrays bound
 // afterwards) to on-demand backing: nothing is backed until `reserve` commits
 // it, so the slices passed to initialization may be reserved address space.
@@ -694,17 +661,13 @@ Utf8View chat_state_store_role_name(const ChatStateStore& store,
                                        const RoleRecord& record) noexcept;
 bool channel_is_message_capable(u8 type) noexcept;
 // Text chat of a guild voice or stage channel ("text in voice").
-constexpr bool channel_is_voice_chat(u8 type) noexcept {
-    return type == 2 || type == 13;
-}
+constexpr bool channel_is_voice_chat(u8 type) noexcept { return type == 2 || type == 13; }
 // The official client refuses to join a voice or stage channel whose user_limit `users` have reached. Move Members
 // (with Connect, which channel_action_move_members implies) bypasses the limit.
 constexpr bool channel_voice_full(const ChannelRecord& channel, u32 users) noexcept {
     return channel.user_limit && users >= channel.user_limit && !(channel.actions & channel_action_move_members);
 }
-constexpr bool channel_is_private(u8 type) noexcept {
-    return type == 1 || type == 3;
-}
+constexpr bool channel_is_private(u8 type) noexcept { return type == 1 || type == 3; }
 bool chat_state_store_touch_private_channel(ChatStateStore* store, u64 channel_id) noexcept;
 ChatStateSelectionResult chat_state_store_select_home(ChatStateStore* store) noexcept;
 bool chat_state_store_channel_visible(const ChatStateStore& store,
@@ -724,6 +687,13 @@ ConstSlice<CustomEmojiRecord> chat_state_store_guild_emojis(const ChatStateStore
 Utf8View chat_state_store_emoji_name(const CustomEmojiRecord& record) noexcept;
 bool chat_state_store_emoji_usable(const ChatStateStore& store,
                                       const CustomEmojiRecord& record) noexcept;
+// Whether using the custom emoji in a channel of server `channel_guild_id` (0: a DM) needs Nitro: without any tier only
+// that server's static emoji go there.
+bool chat_state_store_emoji_needs_nitro(const ChatStateStore& store, const CustomEmojiRecord& record,
+                                        u64 channel_guild_id) noexcept;
+// Whether other servers' custom emoji go in `channel` (null: none, as for a DM): a server channel whose resolved
+// permissions lack Use External Emojis takes only its own server's emoji, as the official client rules.
+bool chat_state_store_external_emoji_allowed(const ChannelRecord* channel) noexcept;
 // Whether a replacement of the guild's emojis fits: none, or the full table
 // (emoji_capacity or emoji_role_capacity); invalid_input for an unbound store
 // or an out-of-range request.
@@ -777,7 +747,7 @@ bool chat_state_store_set_self_roles(ChatStateStore* store, u64 guild_id, u64 ow
                                         u64 self_user_id, ConstSlice<u64> role_ids) noexcept;
 void chat_state_store_clear_channel_overwrites(ChatStateStore* store, u64 channel_id) noexcept;
 bool chat_state_store_append_channel_overwrite(ChatStateStore* store, u64 channel_id,
-                                                  const PermissionOverwriteInput& input) noexcept;
+                                                  const PermissionOverwriteRecord& input) noexcept;
 void chat_state_store_recompute_guild_permissions(ChatStateStore* store, u64 guild_id) noexcept;
 bool chat_state_store_select_default(ChatStateStore* store) noexcept;
 // Lands on remembered_channel_id when it is still a selectable channel of the

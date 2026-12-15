@@ -25,7 +25,6 @@ cbuffer TextEffects : register(b1) {
     TextEffectMaterial effects[128];
 #endif
 };
-#define TEXT_EFFECT(index) effects[index]
 
 struct GlyphVertexInput {
     float4 rectangle : RECT;
@@ -42,17 +41,6 @@ struct GlyphVertexOutput {
     // xy: atlas scale; z: glyph-uniform flash or travel, evaluated per corner.
     nointerpolation float3 glyph_parameters : TEXCOORD2;
 };
-
-#if defined(MAICORD_GLYPH_TRIANGLE_LIST_REFERENCE)
-static const float2 kGlyphCorners[6] = {
-    float2(0.0f, 0.0f),
-    float2(1.0f, 0.0f),
-    float2(0.0f, 1.0f),
-    float2(0.0f, 1.0f),
-    float2(1.0f, 0.0f),
-    float2(1.0f, 1.0f),
-};
-#endif
 
 // Cubic-bezier easing through control points (p.x,p.y) and (p.z,p.w); Newton
 // iterations solve the curve parameter for t; Horner form reduces each step.
@@ -100,12 +88,8 @@ float3 neon_move(float cycle) {
 }
 GlyphVertexOutput glyph_vertex(GlyphVertexInput input, uint vertex_id : SV_VertexID) {
     GlyphVertexOutput output;
-#if defined(MAICORD_GLYPH_TRIANGLE_LIST_REFERENCE)
-    const float2 corner = kGlyphCorners[vertex_id];
-#else
-    // Four-corner triangle strip; the list variant above repeats the shared corners.
+    // Four-corner triangle strip.
     const float2 corner = float2(vertex_id & 1u, vertex_id >> 1);
-#endif
     float4 rectangle=input.rectangle, uv=input.texture_rectangle;
     const bool color_glyph=uv.x>=2;
     if(color_glyph)uv.xz-=2;
@@ -113,7 +97,7 @@ GlyphVertexOutput glyph_vertex(GlyphVertexInput input, uint vertex_id : SV_Verte
     output.texture_bounds=input.texture_rectangle;
     output.glyph_parameters=0;
     if(input.color.r<0 && input.texture_rectangle.x>=0 && !color_glyph) {
-        const TextEffectMaterial effect=TEXT_EFFECT(min(127u,(uint)(-input.color.r-1)));
+        const TextEffectMaterial effect=effects[min(127u,(uint)(-input.color.r-1))];
         // Neon and a moving role gradient draw a halo past the glyph: the quad grows by its radius.
         if(effect.kind==3 || (effect.kind==9 && effect.animate>0)) {
             output.glyph_parameters.xy=(uv.zw-uv.xy)/max(rectangle.zw-rectangle.xy,float2(.001,.001));
@@ -124,7 +108,7 @@ GlyphVertexOutput glyph_vertex(GlyphVertexInput input, uint vertex_id : SV_Verte
     }
     float2 position=lerp(rectangle.xy,rectangle.zw,corner);
     if(input.color.r<0 && !color_glyph) {
-        const TextEffectMaterial effect=TEXT_EFFECT(min(127u,(uint)(-input.color.r-1)));
+        const TextEffectMaterial effect=effects[min(127u,(uint)(-input.color.r-1))];
         const bool neon=effect.kind==3 && input.texture_rectangle.x>=0;
         if(neon || input.color.b<0 || effect.kind==4) {
             float3 move=0;
@@ -179,6 +163,8 @@ float3 toon_color(TextEffectMaterial effect,float t) {
     }
     return lerp(a,b,blend);
 }
+// GLYPH_PLAIN builds the shader of the glyph draws that hold no effect glyph (no negative red): without the effect
+// paths the compiler keeps fewer registers, and plain text draws faster (on Adreno 619, a quarter of its time).
 float4 glyph_pixel(GlyphVertexOutput input) : SV_Target0 {
     if(input.texture_bounds.x>=2)return color_glyph_atlas.SampleLevel(glyph_sampler,input.texture_coordinate,0)*input.color.a;
     float coverage=1;
@@ -188,13 +174,17 @@ float4 glyph_pixel(GlyphVertexOutput input) : SV_Target0 {
     } else if(input.texture_bounds.x>=0) {
         // Only a neon effect expands the quad past its allocation; a plain
         // glyph's interpolated coordinate never leaves its own rectangle.
+#if !defined(GLYPH_PLAIN)
         if(input.color.r<0)coverage=glyph_mask(input.texture_coordinate,input.texture_bounds);
-        else coverage=glyph_atlas.SampleLevel(glyph_sampler,input.texture_coordinate,0);
+        else
+#endif
+        coverage=glyph_atlas.SampleLevel(glyph_sampler,input.texture_coordinate,0);
     }
+#if !defined(GLYPH_PLAIN)
     if(input.color.r<0) {
         float3 color;
         // Published materials have palette counts in [1,8] and widths >= 1.
-        const TextEffectMaterial effect=TEXT_EFFECT(min(127u,(uint)(-input.color.r-1)));
+        const TextEffectMaterial effect=effects[min(127u,(uint)(-input.color.r-1))];
         if(effect.kind==3 && input.texture_bounds.x>=0) {
             const float2 directions[8]={float2(1,0),float2(-1,0),float2(0,1),float2(0,-1),
                 float2(.707,.707),float2(-.707,.707),float2(.707,-.707),float2(-.707,-.707)};
@@ -265,6 +255,7 @@ float4 glyph_pixel(GlyphVertexOutput input) : SV_Target0 {
         }
         return float4(color*input.color.a,input.color.a)*coverage;
     }
+#endif
     // A plain colour arrives premultiplied.
     return input.color*coverage;
 }

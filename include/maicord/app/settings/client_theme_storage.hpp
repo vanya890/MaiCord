@@ -42,9 +42,7 @@ enum class ClientThemeStorageError : u8 {
 struct ClientThemeStorageResult {
     u32 native_error, document_offset, unsupported_fields;
     ClientThemeStorageError error;
-    bool ok() const noexcept {
-        return error == ClientThemeStorageError::none;
-    }
+    bool ok() const noexcept { return error == ClientThemeStorageError::none; }
 };
 bool client_theme_storage_valid(const ClientThemeStorageSnapshot&) noexcept;
 bool client_theme_storage_capture(ClientThemeStorageSnapshot*, const ClientPreferences&,
@@ -66,9 +64,6 @@ ClientThemeStorageResult client_theme_storage_load_file(const wchar_t*,
                                                         ClientThemeStorageSnapshot*) noexcept;
 ClientThemeStorageResult client_theme_storage_save_file(const wchar_t*,
                                                         const ClientThemeStorageSnapshot&) noexcept;
-// Resolve %LOCALAPPDATA%\MaiCord\themes.bin; directory creation only when requested.
-ClientThemeStorageResult client_theme_storage_user_path(const Slice<wchar_t>&,
-                                                        bool create_directory = false) noexcept;
 
 // Installed themes: every *.json document in %LOCALAPPDATA%\MaiCord\themes.
 // Invalid, oversized or unreadable files are skipped and counted.
@@ -80,7 +75,6 @@ struct ClientThemeCatalogEntry {
     u32 name_bytes;
     wchar_t file[kClientThemeCatalogFileUnits];
     u32 file_units;
-    // What a swatch shows (client_theme_document_swatch).
     BackgroundTheme preview;
     FileSnapshot identity;
 };
@@ -93,7 +87,7 @@ struct ClientThemeCatalog {
 };
 ClientThemeStorageResult client_theme_catalog_directory(Slice<wchar_t>) noexcept;
 // Blocking worker/test boundary. Entries are sorted by file name; a missing
-// directory is an empty catalog. Output is replaced only on success.
+// directory is an empty catalog. A failure leaves the output undefined.
 ClientThemeStorageResult client_theme_catalog_scan(const wchar_t* directory, ClientThemeCatalog*) noexcept;
 // Full path of an entry inside directory; false when it does not fit.
 bool client_theme_catalog_path(const wchar_t* directory, const ClientThemeCatalogEntry&,
@@ -102,25 +96,23 @@ bool client_theme_catalog_path(const wchar_t* directory, const ClientThemeCatalo
 // Blocking: an explicit user action, never a frame or poll call.
 ClientThemeStorageResult client_theme_catalog_remove(const ClientThemeCatalogEntry&) noexcept;
 
-enum class ClientThemeIoOperation : u8 {
-    load,
-    import_document,
-    save,
-    catalog
-};
+enum class ClientThemeIoOperation : u8 { load, import_document, save, catalog };
+// The catalog of a scan goes to the caller's output (client_theme_io_submit_catalog), not here: a completion stays
+// small enough for the stack of its poll.
 struct ClientThemeIoCompletion {
     ClientThemeStorageSnapshot snapshot;
-    ClientThemeCatalog catalog;
     ClientThemeStorageResult result;
-    u64 generation{};
-    ClientThemeIoOperation operation{};
+    u64 generation;
+    ClientThemeIoOperation operation;
 };
 struct ClientThemeIo;
-// Lazy thread owner. Null storage_path selects user-global themes.bin. Creation
-// copies path and creates handles only; disk reads/writes/parser run on a
+// Lazy thread owner of the user-global themes.bin. Creation
+// creates handles only; disk reads/writes/parser run on a
 // worker that a submission starts and that exits once nothing is pending.
-bool client_theme_io_create(ClientThemeIo**, const wchar_t* storage_path = nullptr) noexcept;
-bool client_theme_io_submit_load(ClientThemeIo*, u64* generation) noexcept;
+bool client_theme_io_create(ClientThemeIo**) noexcept;
+// The load of the saved theme. It runs on the caller's thread when no worker runs (the client loads once, at startup,
+// while it waits for the GPU device), else on the worker; the completion publishes as for a submission.
+bool client_theme_io_load(ClientThemeIo*, u64* generation) noexcept;
 // install: a valid document is also copied into the installed theme directory under its file name (".json"
 // appended when missing), unless it is already there.
 bool client_theme_io_submit_import(ClientThemeIo*, ConstSlice<wchar_t> path, const FileSnapshot&,
@@ -129,8 +121,9 @@ bool client_theme_io_submit_import(ClientThemeIo*, ConstSlice<wchar_t> path, con
 // "<name>.json" (characters a file name can't hold become '-').
 bool client_theme_io_submit_save(ClientThemeIo*, const ClientThemeStorageSnapshot&, bool export_document,
                                  u64* generation) noexcept;
-// Scans the installed theme directory (beside the storage file's directory).
-bool client_theme_io_submit_catalog(ClientThemeIo*, u64* generation) noexcept;
+// Scans the installed theme directory (beside the storage file's directory) into *output, which the worker writes
+// until this generation completes (only on success); the caller reads it only after that completion.
+bool client_theme_io_submit_catalog(ClientThemeIo*, ClientThemeCatalog* output, u64* generation) noexcept;
 HANDLE client_theme_io_completion_event(const ClientThemeIo*) noexcept;
 // One active job plus replaceable latest request/completion; no growing queue.
 // True when a completion was ready: it is copied to the output, which is untouched otherwise.
@@ -143,4 +136,4 @@ void client_theme_io_cancel(ClientThemeIo*, u64 generation) noexcept;
 // Stop drains accepted work then joins. Timeout/failure retains all resources
 // and rejects future submissions; retry stop later. Joined success frees owner.
 bool client_theme_io_stop(ClientThemeIo**, u32 timeout_ms) noexcept;
-} // namespace maicord
+}

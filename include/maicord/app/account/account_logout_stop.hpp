@@ -21,7 +21,6 @@ static_assert(sizeof(AccountLogoutStopOwner) <= 512);
 
 enum class AccountLogoutStopStartError : u8 { none, active, thread_create };
 struct AccountLogoutStopStartResult {
-    u32 native_error;
     AccountLogoutStopStartError error;
     constexpr bool ok() const noexcept { return error == AccountLogoutStopStartError::none; }
 };
@@ -44,4 +43,4 @@ bool account_logout_stop_take(AccountLogoutStopOwner* owner, AccountHostStopResu
 bool account_logout_stop_join_for_shutdown(AccountLogoutStopOwner* owner, u32 timeout_ms,
                                            AccountHostStopResult* result = nullptr) noexcept;
 
-} // namespace maicord
+}

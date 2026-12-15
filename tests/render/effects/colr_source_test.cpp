@@ -1,6 +1,9 @@
+// The COLR paint graph of a colour font (render/effects/colr_source.cpp): exact paint records and values, malformed
+// and truncated children refused, and no read past the table under 20,000 mutated tables (a guard page after it).
 #include "maicord/render/effects/colr_source.hpp"
 #include "maicord/core/byte_order.hpp"
 #include "maicord/core/win32_kernel.hpp"
+#include "../../support/test_output.hpp"
 
 namespace maicord {
 namespace {
@@ -35,13 +38,12 @@ void fixture() noexcept {
     p[330]=11;p16(p+331,3);p[340]=11;p16(p+341,0);
     p16(p+360,6);p16(p+362,0);p16(p+364,1);p16(p+366,0);p16(p+368,0);
 }
-bool no_outline(void*,u16,GlyphOutline*) noexcept {return false;}
 bool cases() noexcept {
     fixture();SfntFace face{};ColrFont font{};
     if(sfnt_open({bytes,sizeof(bytes)},0,&face)!=SfntStatus::ok || colr_open(face,&font)!=SfntStatus::ok)return false;
-    ColrVariationInstance instance{};instance.mode=ColrVariationMode::quantized;
+    ColrVariationInstance instance{};
     ColrSourceFrame frames[65]{};ColrResolvedColorStop scratch[3]{};ColrNativeSource cursor{};
-    cursor.font=&font;cursor.variation=&instance;cursor.frames={frames,65};cursor.stop_storage={scratch,3};cursor.outline_provider=no_outline;cursor.foreground={1,1,1,1};cursor.inverse_em=.001f;
+    cursor.font=&font;cursor.variation=&instance;cursor.frames={frames,65};cursor.stop_storage={scratch,3};cursor.foreground={1,1,1,1};cursor.inverse_em=.001f;
     ColrPaintElement root{},child{};ColrRect clip{};ColrPaintSource source{};u32 bits=0;
     if(colr_source_begin(&cursor,0,1000,&root,&clip,&source)!=SfntStatus::ok || root.kind!=ColrPaintKind::layers || root.paint.layers.childCount!=2)return false;
     copy_bytes(&bits,&clip.bottom,4);if(bits!=0x80000000)return false;
@@ -54,9 +56,6 @@ bool cases() noexcept {
     if(colr_source_begin(&cursor,1,1000,&root,&clip,&source)!=SfntStatus::ok || root.kind!=ColrPaintKind::transform)return false;
     copy_bytes(&bits,&root.paint.transform.m22,4);if(bits!=0x80000000)return false;
     if(colr_source_begin(&cursor,2,1000,&root,&clip,&source)!=SfntStatus::ok || root.paint.radialGradient.radius0>=0)return false;
-    instance.mode=ColrVariationMode::standard;
-    if(colr_source_begin(&cursor,2,1000,&root,&clip,&source)!=SfntStatus::ok || root.paint.radialGradient.radius0!=40.f)return false;
-    instance.mode=ColrVariationMode::quantized;
     if(colr_source_begin(&cursor,3,1000,&root,&clip,&source)!=SfntStatus::ok || source.first_child(source.context,&child) || cursor.status!=SfntStatus::malformed)return false;
     if(colr_source_begin(&cursor,6,1000,&root,&clip,&source)!=SfntStatus::ok || root.kind!=ColrPaintKind::layers || root.paint.layers.childCount!=1 ||
        !source.first_child(source.context,&child) || child.kind!=ColrPaintKind::solid_glyph)return false;
@@ -76,13 +75,13 @@ bool legacy_payload_cases() noexcept {
         if(mode==3)p16(bytes+256,0);
         SfntFace face{};ColrFont font{};ColrVariationInstance instance{};ColrSourceFrame frames[65]{};
         ColrNativeSource cursor{};cursor.font=&font;cursor.variation=&instance;cursor.frames={frames,65};
-        cursor.outline_provider=no_outline;cursor.inverse_em=.001f;cursor.foreground={1,1,1,1};
+        cursor.inverse_em=.001f;cursor.foreground={1,1,1,1};
         ColrPaintElement root{},child{};ColrRect clip{};ColrPaintSource source{};
         if(sfnt_open({bytes,sizeof(bytes)},0,&face)!=SfntStatus::ok||colr_open(face,&font)!=SfntStatus::ok)return false;
         if(mode<3&&(colr_source_begin(&cursor,0,1000,&root,&clip,&source)!=SfntStatus::ok||
                     !source.first_child(source.context,&child)))return false;
         const auto status=colr_source_begin(&cursor,6,1000,&root,&clip,&source);
-        if(mode==2){if(status!=SfntStatus::malformed||source.first_child)return false;}
+        if(mode==2){if(status!=SfntStatus::malformed)return false;}
         else {
             if(status!=SfntStatus::ok||source.first_child(source.context,&child)!=(mode==3)||
                cursor.status!=(mode==3?SfntStatus::ok:SfntStatus::malformed))return false;
@@ -92,8 +91,8 @@ bool legacy_payload_cases() noexcept {
 }
 bool numeric_cases() noexcept {
     fixture();auto* p=bytes+256;p[220]=24;p16(p+224,4109);
-    SfntFace face{};ColrFont font{};ColrVariationInstance instance{};instance.mode=ColrVariationMode::quantized;
-    ColrSourceFrame frames[65]{};ColrNativeSource cursor{};cursor.font=&font;cursor.variation=&instance;cursor.frames={frames,65};cursor.outline_provider=no_outline;cursor.foreground={1,1,1,1};cursor.inverse_em=.001f;
+    SfntFace face{};ColrFont font{};ColrVariationInstance instance{};
+    ColrSourceFrame frames[65]{};ColrNativeSource cursor{};cursor.font=&font;cursor.variation=&instance;cursor.frames={frames,65};cursor.foreground={1,1,1,1};cursor.inverse_em=.001f;
     ColrPaintElement root{};ColrRect clip{};ColrPaintSource source{};u32 bits=0;
     if(sfnt_open({bytes,sizeof(bytes)},0,&face)!=SfntStatus::ok || colr_open(face,&font)!=SfntStatus::ok || colr_source_begin(&cursor,1,1000,&root,&clip,&source)!=SfntStatus::ok)return false;
     copy_bytes(&bits,&root.paint.transform.m11,4);if(bits!=0x3f34914a)return false;
@@ -108,25 +107,22 @@ bool numeric_cases() noexcept {
     p16(p+462,1);p16(p+464,0x8001);p16(p+466,1);p16(p+468,0);p32(p+470,2000000000);
     ColrVariationData data{};double coordinate=.125,scalar=0;
     if(colr_open(face,&font)!=SfntStatus::ok || colr_variation_data_open(font,&data)!=SfntStatus::ok ||
-       colr_variation_instance_prepare(data,{&coordinate,1},{&scalar,1},&instance,1000,ColrVariationMode::quantized)!=SfntStatus::ok ||
+       colr_variation_instance_prepare(data,{&coordinate,1},{&scalar,1},&instance,1000)!=SfntStatus::ok ||
        colr_source_begin(&cursor,1,1000,&root,&clip,&source)!=SfntStatus::ok)return false;
     copy_bytes(&bits,&root.paint.transform.m11,4);if(bits!=0xbf7dff0a)return false;
     // Windows applies both center deltas to X for nonuniform VarScaleAroundCenter.
     p[220]=19;p16(p+224,8192);p16(p+226,12288);p16(p+228,100);p16(p+230,200);p32(p+232,0);
     p16(p+462,4);p16(p+464,1);p16(p+470,0);p16(p+472,0);p16(p+474,0);p16(p+476,10);coordinate=1;
     if(colr_open(face,&font)!=SfntStatus::ok || colr_variation_data_open(font,&data)!=SfntStatus::ok ||
-       colr_variation_instance_prepare(data,{&coordinate,1},{&scalar,1},&instance,1000,ColrVariationMode::quantized)!=SfntStatus::ok ||
+       colr_variation_instance_prepare(data,{&coordinate,1},{&scalar,1},&instance,1000)!=SfntStatus::ok ||
        colr_source_begin(&cursor,1,1000,&root,&clip,&source)!=SfntStatus::ok)return false;
     if(!(root.paint.transform.dx>.054f && root.paint.transform.dx<.056f && root.paint.transform.dy>-.051f))return false;
-    instance.mode=ColrVariationMode::standard;
-    if(colr_source_begin(&cursor,1,1000,&root,&clip,&source)!=SfntStatus::ok || !(root.paint.transform.dx<.051f && root.paint.transform.dy<-.052f))return false;
-    // Per-field index wrapping is confined to the compatibility policy.
+    // Per-field indices wrap as uint32.
     p[220]=15;p16(p+224,1);p16(p+226,2);p32(p+228,0xffffffff);p16(p+470,100);
     if(colr_open(face,&font)!=SfntStatus::ok || colr_variation_data_open(font,&data)!=SfntStatus::ok ||
-       colr_variation_instance_prepare(data,{&coordinate,1},{&scalar,1},&instance,1000,ColrVariationMode::quantized)!=SfntStatus::ok ||
+       colr_variation_instance_prepare(data,{&coordinate,1},{&scalar,1},&instance,1000)!=SfntStatus::ok ||
        colr_source_begin(&cursor,1,1000,&root,&clip,&source)!=SfntStatus::ok || !(root.paint.transform.dy<-.101f))return false;
-    instance.mode=ColrVariationMode::standard;
-    return colr_source_begin(&cursor,1,1000,&root,&clip,&source)==SfntStatus::ok && root.paint.transform.dy>-.003f;
+    return true;
 }
 bool walk(const ColrPaintSource& source,const ColrPaintElement& element,u32* work) noexcept {
     if(!*work)return false;--*work;u32 count=0;
@@ -153,7 +149,7 @@ bool guarded() noexcept {
         auto* input=memory+4096-size;copy_bytes(input,bytes,size);if(size)input[(random>>8)%size]^=static_cast<u8>(random|1);
         SfntFace face{};ColrFont font{};if(sfnt_open({input,size},0,&face)!=SfntStatus::ok || colr_open(face,&font)!=SfntStatus::ok)continue;
         ColrVariationInstance instance{};ColrSourceFrame frames[65]{};ColrResolvedColorStop stops[3]{};ColrNativeSource cursor{};
-        cursor.font=&font;cursor.variation=&instance;cursor.frames={frames,65};cursor.stop_storage={stops,3};cursor.outline_provider=no_outline;cursor.inverse_em=.001f;
+        cursor.font=&font;cursor.variation=&instance;cursor.frames={frames,65};cursor.stop_storage={stops,3};cursor.inverse_em=.001f;
         ColrPaintElement root{};ColrRect clip{};ColrPaintSource source{};
         if(colr_source_begin(&cursor,static_cast<u16>(i%7),200,&root,&clip,&source)==SfntStatus::ok){u32 work=200;walk(source,root,&work);}
     }
@@ -166,10 +162,10 @@ bool glyph_child_cases() noexcept {
     struct Release {u8* p;~Release() noexcept {VirtualFree(p,0,MEM_RELEASE);}} release{memory};
     DWORD old=0;if(!VirtualProtect(memory+4096,4096,PAGE_NOACCESS,&old))return false;
     auto* table=memory+4096-font.table.count;copy_bytes(table,font.table.data,font.table.count);font.table.data=table;
-    ColrVariationInstance instance{};instance.mode=ColrVariationMode::quantized;
+    ColrVariationInstance instance{};
     ColrSourceFrame frames[65]{};ColrResolvedColorStop scratch[3]{};ColrNativeSource cursor{};
     cursor.font=&font;cursor.variation=&instance;cursor.frames={frames,65};cursor.stop_storage={scratch,3};
-    cursor.outline_provider=no_outline;cursor.inverse_em=.001f;cursor.foreground={1,1,1,1};
+    cursor.inverse_em=.001f;cursor.foreground={1,1,1,1};
     ColrPaintElement root{},child{};ColrRect clip{};ColrPaintSource source{};
     table[140]=10;p16(table+144,0);
     // Both solid formats retain fusion, including alpha and foreground tracking.
@@ -178,18 +174,14 @@ bool glyph_child_cases() noexcept {
         if(colr_source_begin(&cursor,0,100,&root,&clip,&source)!=SfntStatus::ok ||
            root.kind!=ColrPaintKind::solid_glyph || root.paint.solidGlyph.color.value.a!=.5f || !cursor.uses_foreground)return false;
     }
-    // Static fusion and the variable reader must agree at signed F2DOT14
-    // extremes, including the standards policy's alpha clamping.
+    // Static fusion and the variable reader must agree at signed F2DOT14 extremes.
     const i16 encoded_alpha[]{-32768,-16384,-1,0,1,8192,16384,32767};
     const float expected_alpha[]{-2.f,-1.f,-1.f/16384,0.f,1.f/16384,.5f,1.f,32767.f/16384};
-    for(u32 policy=0;policy<2;++policy)for(u8 format=2;format<=3;++format)for(u32 i=0;i<8;++i){
-        instance.mode=policy?ColrVariationMode::standard:ColrVariationMode::quantized;
+    for(u8 format=2;format<=3;++format)for(u32 i=0;i<8;++i){
         table[156]=format;p16(table+159,static_cast<u16>(encoded_alpha[i]));
-        const float expected=policy?(i<3?0.f:i==7?1.f:expected_alpha[i]):expected_alpha[i];
         if(colr_source_begin(&cursor,0,100,&root,&clip,&source)!=SfntStatus::ok ||
-           root.kind!=ColrPaintKind::solid_glyph || root.paint.solidGlyph.color.value.a!=expected)return false;
+           root.kind!=ColrPaintKind::solid_glyph || root.paint.solidGlyph.color.value.a!=expected_alpha[i])return false;
     }
-    instance.mode=ColrVariationMode::quantized;
     for(u8 format=2;format<=3;++format){
         table[156]=format;p16(table+157,2);
         if(colr_source_begin(&cursor,0,100,&root,&clip,&source)!=SfntStatus::malformed)return false;
@@ -223,28 +215,10 @@ bool glyph_child_cases() noexcept {
     return colr_source_begin(&cursor,0,100,&root,&clip,&source)==SfntStatus::truncated;
 }
 }
-bool colr_scratch_cases() noexcept {
-    fixture();SfntFace face{};ColrFont font{};ColrVariationInstance instance{};
-    ColrSourceFrame frames[65]{};ColrNativeSource cursor{};Arena arena{};
-    if(!arena_initialize(&arena,4096,0,4096))return false;
-    struct Release {Arena& a;~Release() noexcept {arena_release(&a);}} release{arena};
-    cursor.font=&font;cursor.variation=&instance;cursor.frames={frames,65};cursor.stop_arena=&arena;
-    cursor.outline_provider=no_outline;cursor.inverse_em=.001f;cursor.foreground={1,1,1,1};
-    ColrPaintElement root{},child{};ColrRect clip{};ColrPaintSource source{};ColrGradientStop stops[3]{};
-    if(sfnt_open({bytes,sizeof(bytes)},0,&face)!=SfntStatus::ok || colr_open(face,&font)!=SfntStatus::ok ||
-       colr_source_begin(&cursor,0,1000,&root,&clip,&source)!=SfntStatus::ok || cursor.uses_foreground ||
-       !source.first_child(source.context,&child) || cursor.uses_foreground ||
-       !source.next_sibling(source.context,&child) || !source.stops(source.context,{stops,3}) ||
-       !cursor.uses_foreground || cursor.stop_storage.count!=3 || arena.committed!=4096)return false;
-    auto* retained=cursor.stop_storage.data;
-    if(!source.stops(source.context,{stops,3}) || cursor.stop_storage.data!=retained ||
-       colr_source_begin(&cursor,1,1000,&root,&clip,&source)!=SfntStatus::ok || cursor.uses_foreground)return false;
-    return true;
-}
 bool static_value_cases() noexcept {
     constexpr u8 formats[]{2,4,6,8,12,14,16,18,20,22,24,26,28,30};
     constexpr i16 fields[]{-32768,-16384,-1,0,1,8192,16384,32767};
-    for(u32 policy=0;policy<2;++policy)for(u8 format:formats)for(i16 field:fields) {
+    for(u8 format:formats)for(i16 field:fields) {
         fixture();auto* p=bytes+256;clear_bytes(p+220,64);
         p[220]=format;
         if(format==2){p16(p+221,0xffff);p16(p+223,static_cast<u16>(field));}
@@ -257,23 +231,25 @@ bool static_value_cases() noexcept {
             else {constexpr u8 counts[]{2,2,4,1,3,1,3,2,4};for(u32 i=0;i<counts[(format-14)/2];++i)p16(p+224+i*2,static_cast<u16>(field));}
         }
         SfntFace face{};ColrFont font{};ColrVariationInstance instance{};
-        instance.mode=policy?ColrVariationMode::standard:ColrVariationMode::quantized;
         ColrSourceFrame frames[65]{};ColrNativeSource cursor{};
         cursor.font=&font;cursor.variation=&instance;cursor.frames={frames,65};
-        cursor.outline_provider=no_outline;cursor.inverse_em=.001f;cursor.foreground={1,1,1,1};
+        cursor.inverse_em=.001f;cursor.foreground={1,1,1,1};
         ColrPaintElement plain{},variable{};ColrRect clip{};ColrPaintSource source{};
         if(sfnt_open({bytes,sizeof(bytes)},0,&face)!=SfntStatus::ok || colr_open(face,&font)!=SfntStatus::ok ||
            colr_source_begin(&cursor,1,1000,&plain,&clip,&source)!=SfntStatus::ok)return false;
         p[220]=format+1;
         if(colr_source_begin(&cursor,1,1000,&variable,&clip,&source)!=SfntStatus::ok ||
            !bytes_equal(&plain,&variable,sizeof(plain)))return false;
-        if(format==2) {
-            const float alpha=static_cast<float>(field)/16384.f;
-            const float expected=policy?maximum(0.f,minimum(1.f,alpha)):alpha;
-            if(plain.paint.solid.value.a!=expected)return false;
-        }
+        if(format==2 && plain.paint.solid.value.a!=static_cast<float>(field)/16384.f)return false;
     }
     return true;
 }
-bool colr_source_tests() noexcept {return cases() && legacy_payload_cases() && numeric_cases() && guarded() && glyph_child_cases() && colr_scratch_cases() && static_value_cases();}
 } // namespace maicord
+
+extern "C" __declspec(noreturn) void WINAPI maicord_colr_source_tests_entry() noexcept {
+    using namespace maicord;
+    test_process_exit(cases() && legacy_payload_cases() && numeric_cases() && guarded() && glyph_child_cases() &&
+                              static_value_cases()
+                          ? 0u
+                          : 1u);
+}

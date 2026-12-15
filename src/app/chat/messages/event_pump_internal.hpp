@@ -6,7 +6,7 @@
 #include "maicord/model/chat/chat_state.hpp"
 #include "maicord/app/gateway/client_dispatch.hpp"
 #include "maicord/model/voice/state_store.hpp"
-#include "maicord/app/chat/messages/send_tracker.hpp"
+#include "maicord/app/chat/composer/message_composer_controller.hpp"
 #include "maicord/app/chat/messages/event_scratch.hpp"
 
 namespace maicord {
@@ -14,7 +14,6 @@ namespace event_pump_detail {}
 using namespace event_pump_detail;
 namespace event_pump_detail {
 
-ReadStateEntry read_model_entry(const GatewayClientReadStateMutation& record) noexcept;
 bool preflight_read_snapshot(const MessageEventPump& pump, const GatewayClientEvent& event,
                              ConstSlice<u8> payload, u32* required) noexcept;
 u32 cached_mentions(const MessageEventPump& pump, u64 channel_id, u64 cursor) noexcept;
@@ -51,11 +50,9 @@ bool observe_message_users(MessageEventPump* pump, const GatewayClientEvent& eve
                            ConstSlice<u8> payload) noexcept;
 __declspec(noinline) bool observe_message_member(MessageEventPump* pump, const GatewayClientEvent& event,
                                                  ConstSlice<u8> payload) noexcept;
-void observe_sequence(MessageEventPump* pump, const GatewayClientEvent& event) noexcept;
 void merge_invalidation(MessageTimelineInvalidation* destination,
                         const MessageTimelineInvalidation& source) noexcept;
-MessageEventPumpConsumeResult consume_error(MessageEventPumpError error,
-                                            MessageEventPumpRejectReason reason = {}) noexcept;
+MessageEventPumpConsumeResult consume_error(MessageEventPumpRejectReason reason) noexcept;
 bool invalidate_rejected_thread_authority(MessageEventPump* pump, const GatewayClientEvent& event) noexcept;
 void ignore(MessageEventPumpConsumeResult* result) noexcept;
 void reject(MessageEventPumpConsumeResult* result, MessageEventPumpRejectReason reason, u8 detail = 0) noexcept;
@@ -78,7 +75,7 @@ consume_with_message_source(MessageEventPump* pump, const GatewayClientEvent& ev
                             Consume consume) noexcept {
     // The observer and canonical mutation borrow one decoded body, which lives in the shared message scratch until
     // the consumer returns.
-    const GatewayMessageRichScratch scratch = g_message_event_scratch.view(true);
+    const GatewayMessageRichScratch scratch = g_message_event_scratch.view();
     GatewayMessageEvent message;
     GatewayMessageNamedUser system_target;
     bool valid = gateway_client_event_as_message(event, payload, scratch, &message) &&
@@ -95,12 +92,12 @@ consume_with_message_source(MessageEventPump* pump, const GatewayClientEvent& ev
     }
     if (!valid) {
         pump->resync_required = true;
-        auto result = consume_error(MessageEventPumpError::apply, MessageEventPumpRejectReason::message_decode);
+        auto result = consume_error(MessageEventPumpRejectReason::message_decode);
         result.kind = MessageEventPumpConsumeKind::rejected;
         return result;
     }
     return consume(&message);
 }
 
-} // namespace event_pump_detail
-} // namespace maicord
+}
+}

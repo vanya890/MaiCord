@@ -13,7 +13,7 @@ u32 item_slot(const MessageScene& scene, u32 slot, bool snapshot) noexcept {
 
 // Every member is a float: eight for each step, and the last step reads the last eight again (this runs for every
 // measured row).
-bool items_zero(const MessageSceneRichItemLayout& items) noexcept {
+bool items_zero(const MessageRichItemLayout& items) noexcept {
     constexpr u32 count = sizeof(items) / sizeof(float);
     const auto* bytes = reinterpret_cast<const u8*>(&items);
     __v8su any{};
@@ -29,13 +29,11 @@ bool initialize_measurements(MessageScene* scene, bool deferred) noexcept {
     scene->measured_slots = scene->measured_snapshot_slots = 0;
     const u32 reserved = 2u * scene->timeline->store->capacity;
     if (!stable_storage_initialize(&scene->owned_measurements, reserved,
-                                   deferred ? 0u : scene->timeline->store->capacity, sizeof(Measurement),
-                                   alignof(Measurement)))
+                                   deferred ? 0u : scene->timeline->store->capacity, sizeof(Measurement)))
         return false;
     // The item bank belongs to the measurements: a fresh reservation starts it fresh too.
     stable_storage_release(&scene->owned_item_layouts);
-    if (!stable_storage_initialize(&scene->owned_item_layouts, reserved, 0, sizeof(MessageSceneRichItemLayout),
-                                   alignof(MessageSceneRichItemLayout))) {
+    if (!stable_storage_initialize(&scene->owned_item_layouts, reserved, 0, sizeof(MessageRichItemLayout))) {
         stable_storage_release(&scene->owned_measurements);
         return false;
     }
@@ -68,20 +66,22 @@ void restore_measurement(const MessageScene& scene, MessageSceneRowWidget* row, 
     copy_value(&row->rich_layout, value.rich);
     if (value.has_items)
         copy_value(&row->rich_item_layout,
-                   stable_storage_data<MessageSceneRichItemLayout>(scene.owned_item_layouts)
+                   stable_storage_data<MessageRichItemLayout>(scene.owned_item_layouts)
                        [item_slot(scene, row->message.slot, row->forwarded_snapshot)]);
-    else
-        reset_value(&row->rich_item_layout);
+    else reset_value(&row->rich_item_layout);
     row->measured_reply_height = value.reply_height;
     row->measured_content_height = value.content_height;
     row->grouped = value.grouped;
+#if defined(MAICORD_TOUCH_SHELL)
+    row->day_start = value.day_start;
+#endif
     row->text_measured = value.measured;
     row->rich_layout_measured = value.rich_measured;
     for (u32 i = 0; i < kGatewayMessageReactionMaximum; ++i) row->reaction_widths[i] = value.reactions[i];
 }
 
 void store_items(MessageScene* scene, u32 slot, bool snapshot, Measurement* value,
-                 const MessageSceneRichItemLayout& items) noexcept {
+                 const MessageRichItemLayout& items) noexcept {
     value->has_items = false;
     if (items_zero(items)) return;
     const u32 at = item_slot(*scene, slot, snapshot);
@@ -90,7 +90,7 @@ void store_items(MessageScene* scene, u32 slot, bool snapshot, Measurement* valu
         value->measured = value->rich_measured = false;
         return;
     }
-    copy_value(stable_storage_data<MessageSceneRichItemLayout>(scene->owned_item_layouts) + at, items);
+    copy_value(stable_storage_data<MessageRichItemLayout>(scene->owned_item_layouts) + at, items);
     value->has_items = true;
 }
 
@@ -101,6 +101,9 @@ void retain_measurement(MessageScene* scene, const MessageSceneRowWidget& row) n
     value->reply_height = row.measured_reply_height;
     value->content_height = row.measured_content_height;
     value->grouped = row.grouped;
+#if defined(MAICORD_TOUCH_SHELL)
+    value->day_start = row.day_start;
+#endif
     value->measured = row.text_measured;
     value->rich_measured = row.rich_layout_measured;
     for (u32 i = 0; i < kGatewayMessageReactionMaximum; ++i) value->reactions[i] = row.reaction_widths[i];

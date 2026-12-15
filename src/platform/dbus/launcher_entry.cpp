@@ -7,7 +7,7 @@ namespace maicord::dbus {
 namespace {
 
 constexpr char kScheme[] = "application://";
-// The application's desktop file (packaging/linux), which the dock matches the entry to.
+// The application's desktop file (assets/desktop/applications), which the dock matches the entry to.
 constexpr char kDesktopUri[] = "application://io.github.maj113.MaiCord.desktop";
 constexpr char kPathBase[] = "/com/canonical/unity/launcherentry/";
 
@@ -47,8 +47,7 @@ bool send(Connection* c) noexcept {
 }
 
 void on_session(Connection* c) noexcept {
-    if (g.known)
-        send(c);
+    if (g.known) send(c);
 }
 
 } // namespace
@@ -60,8 +59,7 @@ bool launcher_entry_update(const LauncherEntryState& state) noexcept {
         g.hook_added = true;
         session_bus_add_hook(on_session);
     }
-    if (!session_bus_open())
-        return false;
+    if (!session_bus_open()) return false;
     Connection* c = session_bus();
     return c && send(c);
 }

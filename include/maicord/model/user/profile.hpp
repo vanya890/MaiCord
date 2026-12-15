@@ -3,14 +3,13 @@
 #include "maicord/core/json_reader.hpp"
 
 namespace maicord {
+struct UserActivitySet;
 inline constexpr u32 kProfileBioMaximumCodepoints = 300;
 inline constexpr u32 kProfileBioMaximumUtf8Bytes = kProfileBioMaximumCodepoints * 4;
 template <u32 N> struct ProfileString {
     char data[N];
     u16 bytes;
-    Utf8View view() const noexcept {
-        return {data, bytes};
-    }
+    Utf8View view() const noexcept { return {data, bytes}; }
 };
 struct NameStyle {
     u32 colors[8];
@@ -37,7 +36,7 @@ inline constexpr u32 kAppearanceStatusEmojiBytes = 64;
 struct UserAppearance {
     u64 user_id, guild_id;
     u64 public_flags, primary_guild_id, status_emoji_id, nameplate_sku;
-    u32 fields, last_seen;
+    u32 fields;
     NameStyle name;
     ProfileString<64> decoration;
     ProfileString<128> nameplate;
@@ -52,9 +51,7 @@ struct UserAppearance {
 // field, so a record is one contiguous allocation whose strings follow it.
 struct AppearanceText {
     u16 offset, bytes;
-    Utf8View view() const noexcept {
-        return {reinterpret_cast<const char*>(this) + offset, bytes};
-    }
+    Utf8View view() const noexcept { return {reinterpret_cast<const char*>(this) + offset, bytes}; }
 };
 // The cached form of a UserAppearance: fixed fields, then only the string
 // bytes in use (a typical record is about a fifth of the decoded size).
@@ -97,8 +94,9 @@ void user_appearance_release(UserAppearanceStore* store) noexcept;
 // All strings are copied into bounded owned fields before the Gateway/REST buffer is reused.
 bool user_appearance_decode(const JsonIndexedDocument& doc, JsonValue user, u64 user_id, u64 guild_id,
                                UserAppearance* output) noexcept;
-bool activity_decode(const JsonIndexedDocument& doc, JsonValue presence,
-                             UserAppearance* output) noexcept;
+// The `activities` member of a presence object: presence_activities_decode (protocol/user/appearance_members.hpp).
+bool activity_decode(const JsonIndexedDocument& doc, JsonValue presence, UserAppearance* output,
+                     UserActivitySet* rich = nullptr, bool* rich_decoded = nullptr) noexcept;
 
 // A profile badge: the tooltip and accessible name (description), the
 // /badge-icons/ hash and the https link a click opens (empty when none).
@@ -123,8 +121,6 @@ struct ProfilePeer {
     u64 id;
     ProfileString<128> name;
     ProfileString<34> icon;
-    // A mutual server's member nickname (mutual_guilds[].nick); empty for friends.
-    ProfileString<128> nick;
 };
 // The profile's game widgets (Userdoccers, Widgets: game widget objects), the
 // tiles on a profile's Board. Other widget types are left out.
@@ -193,12 +189,17 @@ struct UserProfile {
     ProfileString<40> joined_at;
     u32 theme_colors[2], guild_theme_colors[2], accent_color;
     u64 effect_sku_id, guild_effect_sku_id;
+    // has_accent: user_profile.accent_color is set (0 is black). A member profile's accent is not used.
+    // guild_theme_reset: the member profile lists theme colours with a null ([null, null]), which hides the
+    // user's theme in that server. Every field above roles is a fixed one; the lists and their counts follow.
+    bool has_theme, has_guild_theme, guild_theme_reset, has_accent, private_profile;
     // guild_member.roles; guilds allow 250 roles.
     u64 roles[256];
     // User badges, then the guild member's (guild_badges).
     ProfileBadge badges[24];
     ProfileConnection connections[16];
     ProfilePeer mutual_guilds[100], mutual_friends[100];
+    ProfileString<128> mutual_guild_nicks[100]; // the member nickname in each mutual server (mutual_guilds[].nick)
     u32 mutual_friend_count;
     u16 role_count, badge_count, connection_count, mutual_guild_count, mutual_friends_count;
     // The legacy "#1234" discriminator bots keep; zero for unique usernames.
@@ -207,16 +208,14 @@ struct UserProfile {
     // most used commands (at most five), most popular first.
     u64 application_id, popular_commands[5];
     u8 popular_command_count;
-    // The profile's game widgets in order, and their games.
     ProfileWidget widgets[kProfileWidgetMaximum];
     ProfileWidgetGame widget_games[kProfileWidgetGameMaximum];
     u8 widget_count, widget_game_count;
     u8 premium_type;
-    // has_accent: user_profile.accent_color is set (0 is black). A member profile's accent is not used.
-    // guild_theme_reset: the member profile lists theme colours with a null ([null, null]), which hides the
-    // user's theme in that server.
-    bool has_theme, has_guild_theme, guild_theme_reset, has_accent, private_profile;
 };
+// Clears the scalars, strings and counts, not the array slots: readers stop at the counts, and writers write each
+// slot below its count whole, so the unwritten array pages stay untouched.
+void user_profile_reset(UserProfile* profile) noexcept;
 bool user_profile_decode(Utf8View json, Slice<u32> scratch, u64 expected_user, u64 guild,
                             UserProfile* output) noexcept;
 // The games of the profile's game-list widgets, each once, in widget order (what the Game Collection shows).

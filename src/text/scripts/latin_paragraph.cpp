@@ -45,7 +45,7 @@ SfntStatus native_script_paragraph_shape(const SfntFontLayoutMetrics& metrics,Ut
     reset_value(output);if(input.bytes>65535)return SfntStatus::resource_limit;
     if((input.bytes&&!input.data)||(s.source_glyphs.count&&!s.source_glyphs.data)||(s.clusters.count&&!s.clusters.data)||
        (s.glyphs.count&&!s.glyphs.data)||(s.placements.count&&!s.placements.data))return SfntStatus::invalid_input;
-    NativeParagraphShape shaped{};if(!source.shape)return SfntStatus::invalid_input;
+    NativeParagraphShape shaped{};if(!source.shape)return SfntStatus::invalid_input;auto work=s.work;
     auto status=sfnt_single_font_line(metrics,em,&shaped.vertical);if(status!=SfntStatus::ok)return status;
     bool start=paragraph_start;
     for(u32 at=0;at<input.bytes;){const auto cp=utf8_decode_one(input.data+at,input.bytes-at);if(!cp.valid)return SfntStatus::invalid_input;
@@ -57,7 +57,8 @@ SfntStatus native_script_paragraph_shape(const SfntFontLayoutMetrics& metrics,Ut
         }
         // Printable ASCII is not a control and is visible: it needs no decode.
         u32 end=at+cp.width;while(end<input.bytes){if(static_cast<u8>(input.data[end])-0x20u<0x5fu){++end;continue;}const auto next=utf8_decode_one(input.data+end,input.bytes-end);if(!next.valid)return SfntStatus::invalid_input;if(control(next.codepoint)||nonvisual(next.codepoint))break;end+=next.width;}
-        NativeAsciiLineResult line{};status=source.shape(source.context,{input.data+at,end-at},em,s.work,&line,start);if(status!=SfntStatus::ok)return status;
+        native_paragraph_line_outputs(s,shaped,work.run);
+        NativeAsciiLineResult line{};status=source.shape(source.context,{input.data+at,end-at},em,work,&line,start);if(status!=SfntStatus::ok)return status;
         status=native_paragraph_append_line(s,line,shaped);if(status!=SfntStatus::ok)return status;
         at=end;start=false;
     }
@@ -70,7 +71,7 @@ SfntStatus native_latin_paragraph_shape(const NativeRunPlanStore& store,NativeRu
     const auto* metrics=native_run_plan_metrics(store,plan);if(!metrics)return SfntStatus::invalid_input;
     struct Source {const NativeRunPlanStore& store;NativeRunPlanHandle plan;const NativeAlphabeticPlan* profile;float spacing;bool independent,force,rtl;} source{store,plan,profile,trailing_spacing,independent,force_shaping,rtl};
     const auto shape=[](void* opaque,Utf8View text,float size,const NativeAsciiLineStorage& storage,NativeAsciiLineResult* result,bool start) noexcept {
-        const auto& c=*static_cast<Source*>(opaque);return native_latin_line(c.store,c.plan,text,c.independent,size,storage,result,{},c.spacing,c.profile,c.force,c.rtl,true,start);
+        const auto& c=*static_cast<Source*>(opaque);return native_latin_line(c.store,c.plan,text,c.independent,size,storage,result,c.spacing,c.profile,c.force,c.rtl,true,start);
     };
     return native_script_paragraph_shape(*metrics,input,em,s,boundaries,output,{&source,shape},paragraph_start);
 }

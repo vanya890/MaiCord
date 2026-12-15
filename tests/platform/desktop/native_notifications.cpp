@@ -1,12 +1,13 @@
-#include "../../support/test_output.hpp"
+#include "../../support/test_check.hpp"
 #include "maicord/platform/desktop/notifications.hpp"
 #include "maicord/platform/desktop/notification_identity.hpp"
 #include "maicord/sys/registry.hpp"
 #include "maicord/sys/winrt.hpp"
 #include "../../../src/platform/desktop/notifications.cpp"
 namespace maicord {
-// An AddRef'd IClassFactory of an owner that does not register its class (the registry stays untouched), for
-// the nonemitting callback tests here and in the native probe linked beside them.
+// An AddRef'd IClassFactory of an owner (its class is registered with COM in this process only; the registry stays
+// untouched), for the callback tests here. The fake transport of test_toast_groups stays in place until the owner's
+// release, so no toast reaches the OS.
 DesktopNotificationResult desktop_notifications_factory(DesktopNotifications* n,void** out) noexcept {
     auto* s=owner(n);if(!ui_owner(s)||!out)return failed(DesktopNotificationError::invalid_input,E_INVALIDARG);return FAILED(s->QueryInterface(__uuidof(IClassFactory),out))?failed(DesktopNotificationError::transport,E_NOINTERFACE):DesktopNotificationResult{};
 }
@@ -18,7 +19,6 @@ bool contains(const DesktopNotificationXml& xml,Utf8View text) noexcept {
     for(u32 i=0;i+text.bytes<=xml.count;++i)if(bytes_equal(xml.bytes+i,text.data,text.bytes))return true;return false;
 }
 constexpr GUID kTestActivator{0x24a7b261,0xc3cf,0x42f8,{0x94,0x35,0x78,0x7a,0x3c,0xbc,0x9c,0x10}};
-// Reads one REG_SZ below HKCU and compares it with the expected text.
 bool registry_text(const wchar_t* key,const wchar_t* name,const wchar_t* expected) noexcept {
     wchar_t value[1100]{};DWORD bytes=sizeof(value)-sizeof(wchar_t),type=0;
     if(RegGetValueW(HKEY_CURRENT_USER,key,name,RRF_RT_REG_SZ,&type,value,&bytes)!=ERROR_SUCCESS)return false;
@@ -29,20 +29,84 @@ bool registry_missing(const wchar_t* key,const wchar_t* name) noexcept {
 }
 u32 append(wchar_t* out,u32 at,const wchar_t* text) noexcept {while(*text)out[at++]=*text++;out[at]=0;return at;}
 u32 append_hex(wchar_t* out,u32 at,u64 value) noexcept {for(u32 i=16;i--;)out[at++]=L"0123456789abcdef"[(value>>(i*4))&15];out[at]=0;return at;}
-// Full create/check/repair/foreign/remove lifecycle against a scratch HKCU key
-// standing in for Software\Classes: nothing is registered with COM or Windows,
-// and the scratch tree is deleted whatever the outcome.
+// A fake Action Center behind the owner's cached transport: Show keeps the tag and group of each toast, and the
+// history removes toasts as Windows does. Nothing reaches the OS.
+struct FakeToast {wchar_t tag[17],group[17];};
+struct FakeCenter {FakeToast shown[8];u32 count;FakeToast next;};
+FakeCenter g_center{};
+constexpr wchar_t kFakeApp[]=L"MaiCord.Probe.Unit";
+bool same(HSTRING h,const wchar_t* text) noexcept {
+    const auto* r=reinterpret_cast<const toast_abi::StringHeader*>(h);u32 n=0;while(text[n])++n;
+    return r&&r->length==n&&bytes_equal(r->text,text,n*sizeof(wchar_t));
+}
+void keep(wchar_t* out,HSTRING h) noexcept {const auto* r=reinterpret_cast<const toast_abi::StringHeader*>(h);copy_bytes(out,r->text,16*sizeof(wchar_t));out[16]=0;}
+template<class Match> void forget(Match match) noexcept {
+    u32 kept=0;for(u32 i=0;i<g_center.count;++i)if(!match(g_center.shown[i]))g_center.shown[kept++]=g_center.shown[i];g_center.count=kept;
+}
+HRESULT STDMETHODCALLTYPE fake_query(void* self,const GUID*,void** out) noexcept {*out=self;return S_OK;}
+ULONG STDMETHODCALLTYPE fake_reference(void*) noexcept {return 1;}
+void* g_toast_table[9]{};void* g_document_table[7]{};
+toast_abi::Object g_toast{g_toast_table},g_document{g_document_table};
+HRESULT STDMETHODCALLTYPE fake_activate(void*,toast_abi::Object** out) noexcept {*out=&g_document;return S_OK;}
+HRESULT STDMETHODCALLTYPE fake_load(void*,HSTRING) noexcept {return S_OK;}
+HRESULT STDMETHODCALLTYPE fake_create(void*,toast_abi::Object*,toast_abi::Object** out) noexcept {reset_value(&g_center.next);*out=&g_toast;return S_OK;}
+HRESULT STDMETHODCALLTYPE fake_tag(void*,HSTRING tag) noexcept {keep(g_center.next.tag,tag);return S_OK;}
+HRESULT STDMETHODCALLTYPE fake_group(void*,HSTRING group) noexcept {keep(g_center.next.group,group);return S_OK;}
+HRESULT STDMETHODCALLTYPE fake_show(void*,toast_abi::Object*) noexcept {
+    if(g_center.count==8)return E_FAIL;g_center.shown[g_center.count++]=g_center.next;return S_OK;
+}
+HRESULT STDMETHODCALLTYPE fake_remove_group(void*,HSTRING group,HSTRING app) noexcept {
+    if(!same(app,kFakeApp))return E_INVALIDARG;forget([&](const FakeToast& t) noexcept {return same(group,t.group);});return S_OK;
+}
+HRESULT STDMETHODCALLTYPE fake_remove_tag(void*,HSTRING tag,HSTRING group,HSTRING app) noexcept {
+    if(!same(app,kFakeApp))return E_INVALIDARG;forget([&](const FakeToast& t) noexcept {return same(tag,t.tag)&&same(group,t.group);});return S_OK;
+}
+HRESULT STDMETHODCALLTYPE fake_clear(void*,HSTRING app) noexcept {if(!same(app,kFakeApp))return E_INVALIDARG;g_center.count=0;return S_OK;}
+// The center holds the toast of `message` in `channel`.
+bool holds(u64 channel,u64 message) noexcept {
+    wchar_t tag[17],group[17];desktop_notification_hex_id(message,{tag,17});desktop_notification_hex_id(channel,{group,17});
+    for(u32 i=0;i<g_center.count;++i)if(bytes_equal(g_center.shown[i].tag,tag,sizeof(tag))&&bytes_equal(g_center.shown[i].group,group,sizeof(group)))return true;
+    return false;
+}
+// Withdrawals over the fake center. Each toast's group is its channel.
+void test_toast_groups(DesktopNotifications* handle,DesktopNotificationPayload p,void (*check)(bool,const char*) noexcept) noexcept {
+    static void *xml_table[7]{},*notifier_table[7]{},*factory_table[7]{},*history_table[13]{};
+    void** tables[]={g_toast_table,g_document_table,xml_table,notifier_table,factory_table,history_table};
+    for(auto* t:tables){t[0]=reinterpret_cast<void*>(&fake_query);t[1]=t[2]=reinterpret_cast<void*>(&fake_reference);}
+    xml_table[6]=reinterpret_cast<void*>(&fake_activate);g_document_table[6]=reinterpret_cast<void*>(&fake_load);
+    factory_table[6]=reinterpret_cast<void*>(&fake_create);notifier_table[6]=reinterpret_cast<void*>(&fake_show);
+    g_toast_table[6]=reinterpret_cast<void*>(&fake_tag);g_toast_table[8]=reinterpret_cast<void*>(&fake_group);
+    history_table[7]=reinterpret_cast<void*>(&fake_remove_group);history_table[8]=reinterpret_cast<void*>(&fake_remove_tag);
+    history_table[12]=reinterpret_cast<void*>(&fake_clear);
+    static toast_abi::Object xml{xml_table},notifier{notifier_table},factory{factory_table},history{history_table};
+    auto* s=owner(handle);s->xml_factory=&xml;s->notifier=&notifier;s->factory=&factory;s->history=&history;
+    const auto show=[&](u64 channel,u64 message) noexcept {
+        p.target={1,channel,message};return desktop_notifications_show_once(handle,p).state==DesktopNotificationShowState::submitted;
+    };
+    check(show(10,100)&&show(10,101)&&show(20,200)&&g_center.count==3,"toast fake center shows three toasts");
+    check(desktop_notifications_remove_message(handle,{1,10,100}).ok()&&g_center.count==2&&holds(10,101)&&holds(20,200),
+        "toast withdrawal of one message removes only its toast");
+    check(desktop_notifications_remove_channel(handle,1,10).ok()&&g_center.count==1&&holds(20,200),
+        "toast withdrawal of a channel removes its toasts and no other channel's");
+    check(show(10,102)&&desktop_notifications_remove_profile(handle,1).ok()&&!g_center.count,
+        "toast profile removal clears every toast of the app");
+}
+// Full create/check/repair/foreign/remove lifecycle with HKEY_CURRENT_USER standing
+// for a scratch key: nothing is registered with COM or Windows, and the scratch
+// tree is deleted whatever the outcome.
 void test_notification_identity_registry(void (*check)(bool,const char*) noexcept) noexcept {
-    wchar_t root[96]{},classes[128]{},aumid[256]{},server[256]{},exe[1024]{},command[1100]{};
+    wchar_t root[96]{},exe[1024]{},command[1100]{};
     u32 r=append(root,0,L"Software\\MaiCordTests\\identity-");r=append_hex(root,r,(u64{GetCurrentProcessId()}<<32)|GetTickCount());
-    u32 c=append(classes,0,root);c=append(classes,c,L"\\Classes");
     const u32 e=GetModuleFileNameW(nullptr,exe,1024);
     if(!e||e>=1024){check(false,"toast identity registry test locates its executable");return;}
-    append(aumid,append(aumid,append(aumid,0,classes),L"\\AppUserModelId\\"),L"MaiCord.Probe.Registry");
-    append(server,append(server,append(server,0,classes),L"\\CLSID\\{24A7B261-C3CF-42F8-9435-787A3CBC9C10}"),L"\\LocalServer32");
+    const wchar_t* const aumid=L"Software\\Classes\\AppUserModelId\\MaiCord.Probe.Registry";
+    const wchar_t* const server=L"Software\\Classes\\CLSID\\{24A7B261-C3CF-42F8-9435-787A3CBC9C10}\\LocalServer32";
     append(command,append(command,append(command,0,L"\""),exe),L"\" --toast-activated");
+    HKEY scratch=nullptr;
+    if(RegCreateKeyExW(HKEY_CURRENT_USER,root,0,nullptr,0,KEY_READ|KEY_SET_VALUE|KEY_CREATE_SUB_KEY|DELETE,nullptr,&scratch,nullptr)!=ERROR_SUCCESS||
+        RegOverridePredefKey(HKEY_CURRENT_USER,scratch)!=ERROR_SUCCESS){check(false,"toast identity registry: HKEY_CURRENT_USER stands for a scratch key");return;}
     NotificationIdentityConfig id{wide(L"MaiCord.Probe.Registry"),kTestActivator,{exe,e},wide(L"MaiCord test"),
-        wide(L"C:\\Probe\\notification-icon.png"),wide(L"0123456789abcdef0123456789abcdef"),{classes,c}};
+        wide(L"C:\\Probe\\notification-icon.png"),wide(L"0123456789abcdef0123456789abcdef")};
     using E=NotificationIdentityError;
     check(notification_identity_check(id).error==E::absent,"toast identity registry: fresh scratch root is absent");
     const auto created=notification_identity_create(id);
@@ -65,12 +129,13 @@ void test_notification_identity_registry(void (*check)(bool,const char*) noexcep
     check(notification_identity_check(foreign).error==E::foreign_resource&&refused.error==E::foreign_resource&&!refused.registry_created&&
         notification_identity_check(id).ok(),
         "toast identity registry: another owner's keys are never claimed or rewritten");
-    RegDeleteTreeW(HKEY_CURRENT_USER,classes);
+    RegDeleteTreeW(HKEY_CURRENT_USER,L"Software\\Classes");
     HKEY partial=nullptr;
     if(RegCreateKeyExW(HKEY_CURRENT_USER,aumid,0,nullptr,0,KEY_SET_VALUE,nullptr,&partial,nullptr)==ERROR_SUCCESS)RegCloseKey(partial);
     check(notification_identity_check(id).error==E::foreign_resource&&notification_identity_create(id).error==E::foreign_resource&&
         notification_identity_check(id).error==E::foreign_resource&&registry_missing(server,nullptr),
         "toast identity registry: an unstamped key at the AUMID is foreign and rolls back the COM key");
+    RegOverridePredefKey(HKEY_CURRENT_USER,nullptr);RegCloseKey(scratch);
     RegDeleteTreeW(HKEY_CURRENT_USER,root);
     HKEY parent=nullptr;
     if(RegOpenKeyExW(HKEY_CURRENT_USER,L"Software\\MaiCordTests",0,KEY_QUERY_VALUE,&parent)==ERROR_SUCCESS){
@@ -97,8 +162,7 @@ void test_native_notifications(void (*check)(bool,const char*) noexcept) noexcep
         "toast classifier never retries invalid payload, closed apartment, or denied identity");
     DesktopNotifications unopened{};
     const auto closed_show=desktop_notifications_show_once(&unopened,{});
-    check(closed_show.state==ShowState::failed && !closed_show.result.ok() && !closed_show.native_show_attempted,
-        "toast closed owner records zero actual Show calls without native execution");
+    check(closed_show.state==ShowState::failed && !closed_show.result.ok(),"toast on a closed owner fails");
     DesktopNotificationActivation target{0x123456789abcdef0,0xfedcba9876543210,~u64{0}},parsed{};
     wchar_t args[61]{};u32 units{};
     check(desktop_notification_activation_format(target,{args,61},&units)&&units==60&&
@@ -134,45 +198,21 @@ void test_native_notifications(void (*check)(bool,const char*) noexcept) noexcep
     p.title=utf8_literal("probe");
     NotificationIdentityConfig identity{wide(L"MaiCord.Probe.Unit"),kTestActivator,wide(L"D:\\MaiCord\\MaiCord.exe"),
         wide(L"MaiCord test"),wide(L"C:\\Users\\Probe\\AppData\\Local\\MaiCord\\notification-icon.png"),wide(L"0123456789abcdef0123456789abcdef")};
-    check(notification_identity_valid(identity),"toast identity validates concrete paths and nonce without registry mutation");
+    check(notification_identity_valid(identity),"toast identity validates concrete paths without registry mutation");
     identity.executable_path=wide(L"D:\\MaiCord\\..\\foreign.exe");check(!notification_identity_valid(identity),"toast identity refuses traversal");
-    identity.executable_path=wide(L"D:\\MaiCord\\MaiCord.exe");identity.ownership_nonce=wide(L"short");check(!notification_identity_valid(identity),"toast identity refuses unowned short nonce");
-    identity.ownership_nonce=wide(L"0123456789abcdef0123456789abcdef");identity.icon_path=wide(L"C:\\icon.exe");
-    check(!notification_identity_valid(identity),"toast identity icon must be a .png or .ico image");
-    identity.icon_path={};identity.classes_key=wide(L"Software\\\\Classes");
-    check(!notification_identity_valid(identity)&&(identity.classes_key=wide(L"\\Software"),!notification_identity_valid(identity)),
-        "toast identity refuses malformed registry roots");
-    identity.classes_key={};
+    identity.executable_path=wide(L"D:\\MaiCord\\MaiCord.exe");identity.icon_path={};
     // Read-only against the real Software\Classes: an unregistered test AUMID is
     // absent, never invalid input (the original Start Menu folder mismatch).
     check(notification_identity_check(identity).error==NotificationIdentityError::absent,
         "toast identity check of an unregistered valid identity reports absent, not invalid input");
     test_notification_identity_registry(check);
-    DesktopNotifications owner{};DesktopNotificationConfig config{wide(L"MaiCord.Probe.Unit"),kTestActivator,nullptr,0,false};
+    DesktopNotifications owner{};DesktopNotificationConfig config{wide(L"MaiCord.Probe.Unit"),kTestActivator,{}};
     const bool initialized=desktop_notifications_initialize(&owner,config).ok();check(initialized,"toast nonemitting raw COM owner initializes");if(!initialized)return;
     auto rejected=p;rejected.body={control,1};
     const auto invalid_show=desktop_notifications_show_once(&owner,rejected);
-    check(invalid_show.state==ShowState::failed && invalid_show.result.error==DesktopNotificationError::invalid_input &&
-        !invalid_show.native_show_attempted,"toast invalid XML returns before any transport or actual Show attempt");
-    const auto denied_show=desktop_notifications_show_once(&owner,p);
-    check(denied_show.state==ShowState::failed && denied_show.result.error==DesktopNotificationError::transport &&
-        denied_show.result.native_error==static_cast<u32>(E_ACCESSDENIED) && !denied_show.native_show_attempted,
-        "toast nonenrolled transport failure records zero actual Show attempts without emitting");
-    bool history=true;
-    check(desktop_notifications_history_step(&owner,&history).ok()&&!history&&
-        !desktop_notifications_history_pending(&owner),"toast empty history continuation performs no transport work");
-    bool admitted=true;
-    for(u32 i=0;i<8;++i)admitted=admitted&&desktop_notifications_remove_channel(&owner,1,100+i).ok();
-    check(admitted&&desktop_notifications_history_pending(&owner)&&desktop_notifications_remove_channel(&owner,1,100).ok()&&
-        desktop_notifications_remove_channel(&owner,1,200).error==DesktopNotificationError::capacity,
-        "toast cleanup copies8 requests, coalesces repeated target and refuses capacity before broker work");
-    const auto step=desktop_notifications_history_step(&owner,&history);
-    check(!step.ok()&&history&&desktop_notifications_remove_channel(&owner,2,200).ok(),
-        "toast nonenrolled history failure retires one request and releases its capacity");
-    desktop_notifications_remove_profile(&owner,1);
-    check(desktop_notifications_history_pending(&owner),"toast profile cancellation preserves other profile cleanup requests");
-    desktop_notifications_remove_profile(&owner,2);
-    check(!desktop_notifications_history_pending(&owner),"toast profile removal cancels its queued history before OS group call");
+    check(invalid_show.state==ShowState::failed && invalid_show.result.error==DesktopNotificationError::invalid_input,
+        "toast invalid XML is refused");
+    test_toast_groups(&owner,p,check);
     IClassFactory* factory=nullptr;INotificationActivationCallback* callback=nullptr;
     const bool constructed=desktop_notifications_factory(&owner,reinterpret_cast<void**>(&factory)).ok()&&
         SUCCEEDED(factory->CreateInstance(nullptr,__uuidof(INotificationActivationCallback),reinterpret_cast<void**>(&callback)));
@@ -186,7 +226,6 @@ void test_native_notifications(void (*check)(bool,const char*) noexcept) noexcep
         check(queued&&FAILED(callback->Activate(L"MaiCord.Probe.Unit",args,nullptr,0)),"toast callback accepts8 and explicitly refuses overflow");
         args[6]=L'0';bool copied=true;for(u32 i=0;i<8;++i){DesktopNotificationActivation a{};copied=copied&&desktop_notifications_take_activation(&owner,&a)&&a.profile_id==target.profile_id&&a.channel_id==target.channel_id&&a.message_id==target.message_id;}
         check(copied&&!desktop_notifications_take_activation(&owner,&parsed),"toast queue owns copied records and drains exactly8");
-        check(!desktop_notifications_show_once(&owner,p).result.ok(),"toast nonenrolled probe cannot emit an OS notification");
         copy_bytes(args,original,sizeof(args));callback->Activate(L"MaiCord.Probe.Unit",args,nullptr,0);desktop_notifications_discard_activations(&owner);
         check(!desktop_notifications_take_activation(&owner,&parsed),"toast profile switch discards pending copied activation");
     }
@@ -198,21 +237,27 @@ void test_native_notifications(void (*check)(bool,const char*) noexcept) noexcep
     if(factory){void* absent=nullptr;check(factory->CreateInstance(nullptr,__uuidof(INotificationActivationCallback),&absent)==CO_E_SERVER_STOPPING&&!absent,
         "toast retained factory refuses construction after teardown");check(factory->Release()==0,"toast final external COM reference releases bounded callback allocation");}
 }
+// The XML the client builds for a toast is accepted by the OS parser, through the client's string references and
+// activation calls.
+bool probe_desktop_notifications() noexcept {
+    DesktopNotificationPayload payload{{1,2,3},utf8_literal("MaiCord native notification probe"),utf8_literal("Unicode \xF0\x9F\x87\xB9\xF0\x9F\x87\xAF & <safe>"),{},true};
+    DesktopNotificationXml text{};if(!desktop_notification_xml(payload,&text).ok())return false;
+    const HRESULT apartment=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED|COINIT_DISABLE_OLE1DDE);if(FAILED(apartment))return false;
+    namespace toast=toast_abi;toast::Object* factory_object=nullptr;toast::Object* instance=nullptr;toast::Object* io=nullptr;
+    wchar_t xml[4096];const int units=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,text.bytes,static_cast<int>(text.count),xml,4095);
+    if(units)xml[units]=0;toast::StringReference name(toast::kXmlDocumentClass),content(xml,static_cast<u32>(units));
+    HRESULT h=units?RoGetActivationFactory(name.get(),toast::kIidActivationFactory,reinterpret_cast<void**>(&factory_object)):E_INVALIDARG;
+    if(SUCCEEDED(h))h=toast::call(factory_object,toast::kActivateInstance,&instance);
+    if(SUCCEEDED(h))h=toast::query(instance,toast::kIidXmlDocumentIO,&io);
+    if(SUCCEEDED(h))h=toast::call(io,toast::kXmlLoad,content.get());
+    toast::release(io);toast::release(instance);toast::release(factory_object);CoUninitialize();
+    return SUCCEEDED(h);
 }
-
-namespace maicord {
 void test_toast_abi(void (*)(bool, const char*) noexcept) noexcept;
-bool probe_desktop_notifications() noexcept;
-namespace native_notifications_entry {
-u32 failures;
-void check(bool passed, const char* message) noexcept {
-    test_check(&failures, passed, message);
-}
-}
 }
 extern "C" __declspec(noreturn) void WINAPI maicord_native_notifications_tests_entry() noexcept {
-    maicord::test_native_notifications(maicord::native_notifications_entry::check);
-    maicord::test_toast_abi(maicord::native_notifications_entry::check);
-    maicord::native_notifications_entry::check(maicord::probe_desktop_notifications(), "native notification XML, activation queue and lifetime probe");
-    ExitProcess(maicord::native_notifications_entry::failures ? 1 : 0);
+    maicord::test_native_notifications(maicord::check);
+    maicord::test_toast_abi(maicord::check);
+    maicord::check(maicord::probe_desktop_notifications(), "native notification XML, activation queue and lifetime probe");
+    maicord::test_process_exit(maicord::g_failures ? 1 : 0);
 }

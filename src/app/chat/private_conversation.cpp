@@ -20,7 +20,6 @@ u64 private_conversation_cached(const ChatStateStore& state, u64 user_id) noexce
             found = found || recipients[j] == user_id;
             compatible = compatible && recipients[j] == user_id;
         }
-        // Only a matching conversation needs its channel record.
         if (!found || !compatible) continue;
         const auto* channel = chat_state_store_find_channel(state, metadata.id);
         if (channel && channel->type == 1) return channel->id;
@@ -88,9 +87,9 @@ bool private_conversation_accept(PrivateConversationRequest* request, ChatStateS
         u32 cursor = event.state.name_bytes + event.state.icon_bytes;
         bool target_found = false;
         for (u32 i = 0; i < event.state.recipient_count; ++i) {
-            GatewayClientUserMutation user{};
-            Utf8View name{}, avatar{};
-            if (!gateway_client_user_record(payload, &cursor, &user, &name, &avatar) ||
+            GatewayClientUserRecord record;
+            const auto& user = record.user;
+            if (!gateway_client_user_record(payload, &cursor, &record) ||
                 (user.id != request->target_id && user.id != state->self_user_id)) return fail(PrivateConversationError::response);
             target_found = target_found || user.id == request->target_id;
         }

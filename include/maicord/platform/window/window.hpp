@@ -13,17 +13,11 @@ enum class UiCursor : u8;
 struct WindowObject;
 using Window = WindowObject*;
 
-// What the backend can do; portable code branches on these, never on the operating system.
-struct WindowCaps {
-    bool csd;                     // the app draws the frame
-    bool native_caption_buttons;  // caption buttons need non-client hit-test answers (snap layouts)
-    bool fractional_scale;
-    bool window_menu;             // window_show_system_menu works
-    bool maximize, minimize, fullscreen;
-};
-const WindowCaps& window_caps() noexcept;
+// The window's caption buttons need non-client hit-test answers (Windows' snap layouts); portable code asks this,
+// never the operating system.
+bool window_native_caption_buttons() noexcept;
 
-enum class ShowMode : u8 { hide, show, show_default, minimize_no_activate, restore };
+enum class ShowMode : u8 { hide, show, show_default, minimize_no_activate };
 enum class Attention : u8 { stop, flash };
 
 // Straight-alpha BGRA, top-down, extent x extent.
@@ -42,7 +36,7 @@ struct WindowCreateInfo {
     const WindowPlacement* placement;
 };
 
-bool window_create(const WindowCreateInfo& info, WindowSink sink, void* context, Window* out) noexcept;
+bool window_create(const WindowCreateInfo& info, WindowSink sink, Window* out) noexcept;
 void window_destroy(Window window) noexcept;
 NativeWindow window_surface_native(Window window) noexcept;
 void window_show(Window window, ShowMode mode) noexcept;
@@ -56,7 +50,6 @@ void window_request_close(Window window) noexcept;
 // Asynchronous where the compositor decides: the outcome arrives as state_changed.
 bool window_set_fullscreen(Window window, bool fullscreen) noexcept;
 void window_show_system_menu(Window window, float x, float y) noexcept;
-void window_set_min_size(Window window, u32 width_px, u32 height_px) noexcept;
 void window_request_attention(Window window, Attention attention) noexcept;
 void window_set_drop_target(Window window, bool accept_files) noexcept;
 // Keeps the window out of screen captures and recordings (Streamer Mode). False where the system cannot (Wayland: the
@@ -75,7 +68,6 @@ bool window_frame_inset(Window window, u32* pixels) noexcept;
 // full screen. False where the backend has none.
 bool window_placement(Window window, WindowPlacement* placement) noexcept;
 
-// Input.
 void window_set_cursor(Window window, UiCursor cursor) noexcept;
 void window_request_cursor_refresh(Window window) noexcept;
 bool window_pointer_position(Window window, float* x_px, float* y_px) noexcept;
@@ -98,12 +90,6 @@ WindowMetrics window_metrics(Window window) noexcept;
 // The displays the system has (Wayland: the outputs the compositor announced), for diagnostics; 0 when unknown.
 u32 window_display_count() noexcept;
 
-// Presentation. Wayland: queues one frame callback on the surface (answered through the frame listener when the compositor
-// wants the next frame); it rides the next commit, which the GPU backend's buffer swap makes. False while the window is
-// hidden: the caller must not present, because no buffer may reach the unmapped surface. True on Windows.
-bool window_frame_callback_request(Window window) noexcept;
-using FrameListener = void (*)(void* context, u32 time_ms) noexcept;
-void window_set_frame_listener(Window window, FrameListener listener, void* context) noexcept;
 // Any thread.
 void window_wake(Window window) noexcept;
 // Hands an event to the window's sink as the backend would, synchronously and marked ev_synthetic: accessibility

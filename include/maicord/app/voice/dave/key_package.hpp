@@ -8,7 +8,6 @@ namespace maicord {
 inline constexpr u32 dave_key_package_capacity = 394;
 enum class DavePackageError : u8 {
     none,
-    invalid_input,
     key_failure,
     key_reuse,
     encode_failure,
@@ -16,12 +15,8 @@ enum class DavePackageError : u8 {
     hash_failure
 };
 struct DavePackageResult {
-    u32 bytes;
-    i32 native_status;
     DavePackageError error;
-    constexpr bool ok() const noexcept {
-        return error == DavePackageError::none;
-    }
+    constexpr bool ok() const noexcept { return error == DavePackageError::none; }
 };
 // Zero-initialize, worker-exclusive, no copies. Owns two CNG private keys needed
 // to consume a Welcome; the session signing key has a separate lifetime.
@@ -43,4 +38,4 @@ void dave_key_package_release(DaveKeyPackage* package) noexcept;
 // No private scalars are exported; no network state is changed here.
 DavePackageResult dave_key_package_create(KdfSha256Workspace& workspace, const P256Key& signing_key,
                                           u64 user_id, DaveKeyPackage* output) noexcept;
-} // namespace maicord
+}

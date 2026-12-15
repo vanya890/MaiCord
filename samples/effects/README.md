@@ -8,10 +8,10 @@ consent a plugin needs.
 | Sample | Blend | Default | Inputs |
 |---|---|---|---|
 | `ascii-rain` | screen | 75 %, 30 fps | glyph grid |
-| `aurora` | normal | 50 %, 24 fps | blue noise |
+| `aurora` | normal | 50 %, 15 fps | blue noise |
 | `starfield` | add | 50 %, 24 fps | none |
 | `plasma` | normal | 50 %, 24 fps | blue noise |
-| `bokeh` | screen | 35 %, 24 fps | none |
+| `bokeh` | screen | 35 %, 15 fps | none |
 | `wave-lines` | screen | 50 %, 24 fps | none |
 | `film-grain` | normal | 100 %, 15 fps | noise |
 | `day-night` | normal | 50 %, 15 fps | blue noise, clock, appearance |
@@ -62,7 +62,7 @@ An effect is one function; `background.hlsli` supplies `main`, which premultipli
 float4 background(float2 pixel);   // pixel: effect-target pixels, top-left origin, centres at .5
 ```
 
-What the header gives you (read it: it is the whole interface, about 125 lines):
+What the header gives you (read it: it is the whole interface, about 160 lines):
 
 | Name | What |
 |---|---|
@@ -395,16 +395,15 @@ fxc /nologo /T vs_5_0 /E spark_vs /O3 /Ges /WX /I include /Fo spark_vs.cso sampl
 
 or copy a sample's folder somewhere, run `maicord-plugin effect build` in it (it writes `build\` and rewrites the sidecar), and copy the `.mcfx` into the dev folder.
 
-The tests compile every sample, draw it at 1440p to time it on the GPU, and draw it at 640x360 for a preview:
-`tools/build.ps1 -Test -TestNames maicord_background_theme_probe [-ProbeCaptureDirectory <empty folder>]`.
+An opt-in probe, which is not part of the test suite, compiles every sample, draws it at 1440p, and draws it at 640x360
+for a preview: `tools\build.cmd -Test -TestNames maicord_background_theme_probe [-ProbeCaptureDirectory <empty folder>]`.
 The captures are `effect-<name>-still.bmp` and 48 `effect-<name>-loop-NN.bmp` frames at 20 fps (`day-night` at 19:15 on
 21 June in the dark appearance). The probe also drives `day-night`'s inputs as MaiCord eases them, with the effect's
 clock held: `effect-day-night-hour-NN.bmp` is each hour of 21 June in the light appearance, and
 `effect-day-night-transition-NN.bmp` is Windows turning dark at noon, one frame every 50 ms (30 frames move, then the
 picture holds). It checks the graph pass against `tests/shaders/background_effect_graph.hlsl`, a graph of every
 feature with known pixels (`effect-graph-test-frame-03.bmp`), and `maicord_packages` parses `spark-ribbon` as
-`maicord-plugin` packs it. For light themes it checks the composite against its model for each blend, then draws every
-sample on Light and on a light custom theme with the light row Off and Auto (`effect-<name>-light-before.bmp`,
-`-light-after.bmp`, `-custom-before.bmp`, `-custom-after.bmp`) and logs what the adapted composite costs.
+`maicord-plugin` packs it. It draws every sample on Light and on a light custom theme with the light row Off and Auto
+(`effect-<name>-light-before.bmp`, `-light-after.bmp`, `-custom-before.bmp`, `-custom-after.bmp`).
 
 `ascii-rain` is an original rewrite of the matrix-rain idea and is MPL-2.0 like the rest of the samples.

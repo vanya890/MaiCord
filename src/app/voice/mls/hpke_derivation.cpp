@@ -2,13 +2,11 @@
 #include "maicord/core/memory.hpp"
 #include "../../shell/byte_views.hpp"
 
-
 namespace maicord {
 namespace {
 constexpr u8 version[]{'H', 'P', 'K', 'E', '-', 'v', '1'};
 constexpr u8 kem_suite[]{'K', 'E', 'M', 0, 0x10};
 constexpr u8 hpke_suite[]{'H', 'P', 'K', 'E', 0, 0x10, 0, 1, 0, 1};
-// The KDF and key steps report through the same two fields.
 template <typename Result> HpkeDerivationResult from(const Result& result) noexcept {
     return {result.bytes, result.native_status,
             result.ok() ? HpkeDerivationError::none : HpkeDerivationError::failed};
@@ -39,7 +37,7 @@ inline HpkeDerivationResult kem_secret(KdfSha256Workspace& workspace, const Cons
     secure_clear_bytes(prk, sizeof(prk));
     return from(result);
 }
-} // namespace
+}
 HpkeDerivationResult hpke_derive_key_pair(KdfSha256Workspace& workspace, ConstSlice<u8> ikm,
                                           P256Key* output) noexcept {
     u8 prk[32], scalar[32];
@@ -53,8 +51,7 @@ HpkeDerivationResult hpke_derive_key_pair(KdfSha256Workspace& workspace, ConstSl
         result = i == 256 ? HpkeDerivationResult{0, 0, HpkeDerivationError::failed}
                           : from(expand(workspace, {kem_suite, sizeof(kem_suite)}, {prk, 32},
                                         text_bytes("candidate"), {&counter, 1}, {}, {scalar, 32}));
-        if (!result.ok())
-            break;
+        if (!result.ok()) break;
         const auto imported = p256_import_private(&candidate, P256Kind::ecdh, {scalar, 32});
         if (!imported.ok() && (imported.error != P256Error::invalid_key || imported.native_status))
             result = from(imported);
@@ -76,10 +73,8 @@ HpkeDerivationResult dh_kem(KdfSha256Workspace& workspace, const P256Key& own, C
     P256Key peer{};
     u8 dh[32];
     auto result = from(p256_import_public(&peer, P256Kind::ecdh, peer_point));
-    if (result.ok())
-        result = from(p256_export_public(own, own_point));
-    if (result.ok())
-        result = from(p256_ecdh(own, peer, {dh, 32}));
+    if (result.ok()) result = from(p256_export_public(own, own_point));
+    if (result.ok()) result = from(p256_ecdh(own, peer, {dh, 32}));
     if (result.ok()) {
         const ConstSlice<u8> mine{own_point.data, 65};
         result = kem_secret(workspace, {dh, 32}, own_ephemeral ? mine : peer_point, own_ephemeral ? peer_point : mine,
@@ -89,7 +84,7 @@ HpkeDerivationResult dh_kem(KdfSha256Workspace& workspace, const P256Key& own, C
     secure_clear_bytes(dh, 32);
     return result;
 }
-} // namespace
+}
 HpkeDerivationResult hpke_encap(KdfSha256Workspace& workspace, const P256Key& ephemeral,
                                 ConstSlice<u8> recipient_point, Slice<u8> encapsulated,
                                 Slice<u8> shared_secret) noexcept {
@@ -113,27 +108,23 @@ HpkeDerivationResult hpke_base_key_schedule_hashed_info(KdfSha256Workspace& work
                                                         ConstSlice<u8> shared_secret,
                                                         ConstSlice<u8> info_hash,
                                                         HpkeBaseSecrets* output) noexcept {
-    // LabeledExtract("", "psk_id_hash", "") is constant for this Base suite.
-    // Independently checked against RFC 9180's key_schedule_context vector.
-    static constexpr u8 psk_id_hash[]{0xb8, 0x8d, 0x4e, 0x6d, 0x91, 0x75, 0x9e, 0x65, 0xe8, 0x7c, 0x47,
-                               0x0e, 0x8b, 0x91, 0x41, 0x11, 0x3e, 0x9a, 0xd5, 0xf0, 0xc8, 0xce,
-                               0xef, 0xc1, 0xe0, 0x88, 0xc8, 0x2e, 0x69, 0x80, 0x50, 0x07};
-    u8 context[65], secret[32];
-    context[0] = 0; // mode: Base
-    copy_bytes(context + 1, psk_id_hash, 32);
-    copy_bytes(context + 33, info_hash.data, 32);
+    // key_schedule_context: mode Base (0), psk_id_hash = LabeledExtract("", "psk_id_hash", ""), constant for this
+    // Base suite (independently checked against RFC 9180's key_schedule_context vector), then info_hash.
+    static constexpr u8 mode_psk_id_hash[]{0,    0xb8, 0x8d, 0x4e, 0x6d, 0x91, 0x75, 0x9e, 0x65, 0xe8, 0x7c,
+                                           0x47, 0x0e, 0x8b, 0x91, 0x41, 0x11, 0x3e, 0x9a, 0xd5, 0xf0, 0xc8,
+                                           0xce, 0xef, 0xc1, 0xe0, 0x88, 0xc8, 0x2e, 0x69, 0x80, 0x50, 0x07};
+    const ConstSlice<u8> prefix{mode_psk_id_hash, sizeof(mode_psk_id_hash)};
+    u8 secret[32];
     auto result = from(extract(workspace, {hpke_suite, sizeof(hpke_suite)}, shared_secret, text_bytes("secret"),
                                {}, {}, {secret, 32}));
     if (result.ok())
-        result = from(expand(workspace, {hpke_suite, sizeof(hpke_suite)}, {secret, 32}, text_bytes("key"),
-                             {context, 65}, {}, {output->key, 16}));
+        result = from(expand(workspace, {hpke_suite, sizeof(hpke_suite)}, {secret, 32}, text_bytes("key"), prefix,
+                             info_hash, {output->key, 16}));
     if (result.ok())
         result = from(expand(workspace, {hpke_suite, sizeof(hpke_suite)}, {secret, 32}, text_bytes("base_nonce"),
-                             {context, 65}, {}, {output->base_nonce, 12}));
-    if (!result.ok())
-        hpke_base_secrets_clear(output);
-    secure_clear_bytes(context, sizeof(context));
+                             prefix, info_hash, {output->base_nonce, 12}));
+    if (!result.ok()) hpke_base_secrets_clear(output);
     secure_clear_bytes(secret, sizeof(secret));
     return result;
 }
-} // namespace maicord
+}

@@ -10,9 +10,7 @@ struct MediaAtlasHandle {
     u16 generation;
 };
 
-enum MediaAtlasEntryFlags : u8 {
-    media_atlas_entry_decoded_animation = 1u << 0,
-};
+enum MediaAtlasEntryFlags : u8 { media_atlas_entry_decoded_animation = 1u << 0 };
 
 struct MediaAtlasEntry {
     MediaAssetKey key;
@@ -83,14 +81,7 @@ consteval bool media_atlas_profile_pools_fit() {
 }
 static_assert(media_atlas_profile_pools_fit(), "a profile pool slot no longer fits a page with its padding");
 
-enum class MediaAtlasError : u8 {
-    none,
-    invalid_input,
-    not_found,
-    too_large,
-    no_capacity,
-    corrupt_state,
-};
+enum class MediaAtlasError : u8 { none, invalid_input, not_found, too_large, no_capacity, corrupt_state };
 
 struct MediaAtlasResult {
     MediaAtlasHandle handle;
@@ -103,19 +94,16 @@ struct MediaAtlasResult {
     bool cached;
     bool atlas_reset;
 
-    constexpr bool ok() const noexcept {
-        return error == MediaAtlasError::none;
-    }
+    constexpr bool ok() const noexcept { return error == MediaAtlasError::none; }
 };
 
-// zeroed: every array is freshly committed zero pages and is left untouched.
-// The atlas is then a fixed one of `height` rows (tests);
-// media_atlas_configure_surface makes it one of the client's virtual surfaces.
+// Every array is freshly committed zero pages (kSlotIndexEmpty is zero) and is left untouched. The atlas is then
+// a fixed one of `height` rows; media_atlas_configure_surface makes it one of the client's virtual surfaces.
 bool media_atlas_initialize(MediaAtlas* atlas, u16 width, u16 height,
                             u16 padding, Slice<MediaAtlasEntry> entries,
                             Slice<u32> buckets,
                             Slice<GlyphAtlasEntry> allocations,
-                            Slice<GlyphAtlasRow> rows, bool zeroed = false) noexcept;
+                            Slice<GlyphAtlasRow> rows) noexcept;
 // Right after initialization, on an atlas initialized at the surface's width:
 // its pages, the backend's commit unit, its budget and (identity) the pools.
 bool media_atlas_configure_surface(MediaAtlas* atlas, MediaAtlasSurface surface) noexcept;

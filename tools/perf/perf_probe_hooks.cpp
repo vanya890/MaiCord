@@ -47,10 +47,16 @@ void* g_context_original[kContextSlots]{};
 template <class F> F context_original(u32 slot) noexcept {
     return reinterpret_cast<F>(g_context_original[slot]);
 }
+// The runtime keeps the context's table in the context object and rewrites some of its slots each time its state
+// changes (a flush, then the first draw, clear or copy after it): the dispatch, copy, update and clear slots lose their
+// hooks and take the variant for the new state. Every hook puts them back after its call, taking that variant as
+// the original (defined after the hooks).
+void rearm(ID3D11DeviceContext* c) noexcept;
 #define MC_CTX_BIND(slot, counter, ...)                                                                            \
     void STDMETHODCALLTYPE hook_slot_##slot(ID3D11DeviceContext* c, UINT a, UINT b, __VA_ARGS__ p) noexcept {      \
         InterlockedIncrement64(&g_gpu_api.counter);                                                                \
         context_original<void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT, __VA_ARGS__)>(slot)(c, a, b, p); \
+        rearm(c);                                                                                                  \
     }
 
 MC_CTX_BIND(7, constant_binds, ID3D11Buffer* const*)
@@ -65,19 +71,19 @@ void STDMETHODCALLTYPE hook_shader(ID3D11DeviceContext* c, Shader* s, ID3D11Clas
     InterlockedIncrement64(Slot == 69 ? &g_gpu_api.compute_binds : &g_gpu_api.shader_binds);
     context_original<void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, Shader*, ID3D11ClassInstance* const*, UINT)>(
         Slot)(c, s, i, n);
+    rearm(c);
 }
 HRESULT STDMETHODCALLTYPE hook_map(ID3D11DeviceContext* c, ID3D11Resource* r, UINT s, D3D11_MAP type, UINT flags,
                                    D3D11_MAPPED_SUBRESOURCE* mapped) noexcept {
     InterlockedIncrement64(&g_gpu_api.maps);
-    if (type == D3D11_MAP_WRITE_DISCARD)
-        InterlockedIncrement64(&g_gpu_api.map_discards);
-    else if (type == D3D11_MAP_WRITE_NO_OVERWRITE)
-        InterlockedIncrement64(&g_gpu_api.map_no_overwrites);
+    if (type == D3D11_MAP_WRITE_DISCARD) InterlockedIncrement64(&g_gpu_api.map_discards);
+    else if (type == D3D11_MAP_WRITE_NO_OVERWRITE) InterlockedIncrement64(&g_gpu_api.map_no_overwrites);
     owners_set_tag(kStartupTagMap);
     const HRESULT result =
         context_original<HRESULT(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Resource*, UINT, D3D11_MAP, UINT,
                                                      D3D11_MAPPED_SUBRESOURCE*)>(14)(c, r, s, type, flags, mapped);
     owners_set_tag(0);
+    rearm(c);
     return result;
 }
 void STDMETHODCALLTYPE hook_update(ID3D11DeviceContext* c, ID3D11Resource* r, UINT s, const D3D11_BOX* box,
@@ -86,44 +92,53 @@ void STDMETHODCALLTYPE hook_update(ID3D11DeviceContext* c, ID3D11Resource* r, UI
     context_original<void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Resource*, UINT, const D3D11_BOX*,
                                               const void*, UINT, UINT)>(48)(c, r, s, box, data, row, depth);
     owners_set_tag(0);
+    rearm(c);
 }
 void STDMETHODCALLTYPE hook_input_layout(ID3D11DeviceContext* c, ID3D11InputLayout* layout) noexcept {
     InterlockedIncrement64(&g_gpu_api.input_binds);
     context_original<void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11InputLayout*)>(17)(c, layout);
+    rearm(c);
 }
 void STDMETHODCALLTYPE hook_vertex_buffers(ID3D11DeviceContext* c, UINT a, UINT n, ID3D11Buffer* const* b,
                                            const UINT* strides, const UINT* offsets) noexcept {
     InterlockedIncrement64(&g_gpu_api.input_binds);
     context_original<void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT, ID3D11Buffer* const*, const UINT*,
                                               const UINT*)>(18)(c, a, n, b, strides, offsets);
+    rearm(c);
 }
 void STDMETHODCALLTYPE hook_topology(ID3D11DeviceContext* c, D3D11_PRIMITIVE_TOPOLOGY topology) noexcept {
     InterlockedIncrement64(&g_gpu_api.input_binds);
     context_original<void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, D3D11_PRIMITIVE_TOPOLOGY)>(24)(c, topology);
+    rearm(c);
 }
 void STDMETHODCALLTYPE hook_targets(ID3D11DeviceContext* c, UINT n, ID3D11RenderTargetView* const* t,
                                     ID3D11DepthStencilView* d) noexcept {
     InterlockedIncrement64(&g_gpu_api.output_binds);
     context_original<void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, ID3D11RenderTargetView* const*,
                                               ID3D11DepthStencilView*)>(33)(c, n, t, d);
+    rearm(c);
 }
 void STDMETHODCALLTYPE hook_blend(ID3D11DeviceContext* c, ID3D11BlendState* s, const FLOAT f[4], UINT m) noexcept {
     InterlockedIncrement64(&g_gpu_api.output_binds);
     context_original<void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11BlendState*, const FLOAT*, UINT)>(35)(
         c, s, f, m);
+    rearm(c);
 }
 void STDMETHODCALLTYPE hook_dispatch(ID3D11DeviceContext* c, UINT x, UINT y, UINT z) noexcept {
     InterlockedIncrement64(&g_gpu_api.dispatches);
     InterlockedAdd64(&g_gpu_api.dispatch_groups, static_cast<LONG64>(x) * y * z);
     context_original<void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT, UINT)>(41)(c, x, y, z);
+    rearm(c);
 }
 void STDMETHODCALLTYPE hook_raster_state(ID3D11DeviceContext* c, ID3D11RasterizerState* s) noexcept {
     InterlockedIncrement64(&g_gpu_api.raster_binds);
     context_original<void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11RasterizerState*)>(43)(c, s);
+    rearm(c);
 }
 void STDMETHODCALLTYPE hook_viewports(ID3D11DeviceContext* c, UINT n, const D3D11_VIEWPORT* v) noexcept {
     InterlockedIncrement64(&g_gpu_api.raster_binds);
     context_original<void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, const D3D11_VIEWPORT*)>(44)(c, n, v);
+    rearm(c);
 }
 void STDMETHODCALLTYPE hook_scissors(ID3D11DeviceContext* c, UINT n, const D3D11_RECT* r) noexcept {
     InterlockedIncrement64(&g_gpu_api.scissors);
@@ -134,6 +149,7 @@ void STDMETHODCALLTYPE hook_scissors(ID3D11DeviceContext* c, UINT n, const D3D11
         g_last_scissor = *r;
     }
     context_original<void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, const D3D11_RECT*)>(45)(c, n, r);
+    rearm(c);
 }
 void STDMETHODCALLTYPE hook_copy_region(ID3D11DeviceContext* c, ID3D11Resource* d, UINT ds, UINT x, UINT y, UINT z,
                                         ID3D11Resource* s, UINT ss, const D3D11_BOX* box) noexcept {
@@ -143,33 +159,59 @@ void STDMETHODCALLTYPE hook_copy_region(ID3D11DeviceContext* c, ID3D11Resource* 
     context_original<void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Resource*, UINT, UINT, UINT, UINT,
                                               ID3D11Resource*, UINT, const D3D11_BOX*)>(46)(c, d, ds, x, y, z, s, ss,
                                                                                             box);
+    rearm(c);
 }
 void STDMETHODCALLTYPE hook_copy_resource(ID3D11DeviceContext* c, ID3D11Resource* d, ID3D11Resource* s) noexcept {
     InterlockedIncrement64(&g_gpu_api.copies);
     context_original<void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Resource*, ID3D11Resource*)>(47)(c, d, s);
+    rearm(c);
 }
 void STDMETHODCALLTYPE hook_clear_target(ID3D11DeviceContext* c, ID3D11RenderTargetView* t, const FLOAT f[4]) noexcept {
     InterlockedIncrement64(&g_gpu_api.clears);
     context_original<void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11RenderTargetView*, const FLOAT*)>(50)(c, t,
                                                                                                                f);
+    rearm(c);
 }
 void STDMETHODCALLTYPE hook_uavs(ID3D11DeviceContext* c, UINT a, UINT n, ID3D11UnorderedAccessView* const* u,
                                  const UINT* counts) noexcept {
     InterlockedIncrement64(&g_gpu_api.compute_binds);
     context_original<void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT, ID3D11UnorderedAccessView* const*,
                                               const UINT*)>(68)(c, a, n, u, counts);
+    rearm(c);
 }
 void STDMETHODCALLTYPE hook_flush(ID3D11DeviceContext* c) noexcept {
     InterlockedIncrement64(&g_gpu_api.flushes);
     owners_set_tag(kStartupTagFlush);
     context_original<void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*)>(111)(c);
     owners_set_tag(0);
+    rearm(c);
 }
 void STDMETHODCALLTYPE hook_clear_view(ID3D11DeviceContext* c, ID3D11View* v, const FLOAT f[4], const D3D11_RECT* r,
                                        UINT n) noexcept {
     InterlockedIncrement64(&g_gpu_api.clears);
     context_original<void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11View*, const FLOAT*, const D3D11_RECT*,
                                               UINT)>(132)(c, v, f, r, n);
+    rearm(c);
+}
+
+void rearm(ID3D11DeviceContext* c) noexcept {
+    struct Volatile {
+        u32 slot;
+        void* hook;
+    };
+    static const Volatile kVolatile[]{{41, reinterpret_cast<void*>(hook_dispatch)},
+                                      {46, reinterpret_cast<void*>(hook_copy_region)},
+                                      {47, reinterpret_cast<void*>(hook_copy_resource)},
+                                      {48, reinterpret_cast<void*>(hook_update)},
+                                      {50, reinterpret_cast<void*>(hook_clear_target)},
+                                      {132, reinterpret_cast<void*>(hook_clear_view)}};
+    void** table = *reinterpret_cast<void***>(c);
+    for (const Volatile& slot : kVolatile) {
+        if (table[slot.slot] != slot.hook) {
+            g_context_original[slot.slot] = table[slot.slot];
+            table[slot.slot] = slot.hook;
+        }
+    }
 }
 
 } // namespace
@@ -178,8 +220,7 @@ namespace perf_probe_detail {
 
 // Patches one context vtable; a slot already holding a hook stays as is.
 u32 install_context_hooks(void* context, bool context1) noexcept {
-    if (!context)
-        return 0;
+    if (!context) return 0;
     struct Slot {
         u32 index;
         void* replacement;
@@ -215,11 +256,9 @@ u32 install_context_hooks(void* context, bool context1) noexcept {
     void** table = *static_cast<void***>(context);
     u32 installed = 0;
     for (const Slot& slot : slots) {
-        if ((slot.index >= 112 && !context1) || table[slot.index] == slot.replacement)
-            continue;
+        if ((slot.index >= 112 && !context1) || table[slot.index] == slot.replacement) continue;
         DWORD old = 0;
-        if (!VirtualProtect(&table[slot.index], sizeof(void*), PAGE_READWRITE, &old))
-            continue;
+        if (!VirtualProtect(&table[slot.index], sizeof(void*), PAGE_READWRITE, &old)) continue;
         g_context_original[slot.index] = table[slot.index];
         table[slot.index] = slot.replacement;
         VirtualProtect(&table[slot.index], sizeof(void*), old, &old);
@@ -237,10 +276,8 @@ namespace {
 bool gpu_replay_target(D3D11Renderer& renderer) noexcept {
     if (g_replay.target && g_replay.width == renderer.width && g_replay.height == renderer.height)
         return true;
-    if (g_replay.target)
-        g_replay.target->Release();
-    if (g_replay.texture)
-        g_replay.texture->Release();
+    if (g_replay.target) g_replay.target->Release();
+    if (g_replay.texture) g_replay.texture->Release();
     g_replay.target = nullptr;
     g_replay.texture = nullptr;
     ID3D11Resource* source = nullptr;
@@ -251,10 +288,8 @@ bool gpu_replay_target(D3D11Renderer& renderer) noexcept {
         back_buffer->GetDesc(&description);
         back_buffer->Release();
     }
-    if (source)
-        source->Release();
-    if (!description.Width)
-        return false;
+    if (source) source->Release();
+    if (!description.Width) return false;
     description.Width = renderer.width;
     description.Height = renderer.height;
     description.MipLevels = description.ArraySize = 1;
@@ -333,10 +368,8 @@ u32 tracked_lower_bound(u64 base) noexcept {
     u32 low = 0, high = g_tracked_count;
     while (low < high) {
         const u32 mid = (low + high) / 2;
-        if (g_tracked[mid].base < base)
-            low = mid + 1;
-        else
-            high = mid;
+        if (g_tracked[mid].base < base) low = mid + 1;
+        else high = mid;
     }
     return low;
 }
@@ -346,8 +379,7 @@ u32 tracked_lower_bound(u64 base) noexcept {
 namespace {
 
 void track_reserve(void* address, u64 bytes, void* const* frames) noexcept {
-    if (!g_tracked || !address)
-        return;
+    if (!g_tracked || !address) return;
     AcquireSRWLockExclusive(&g_tracked_lock);
     if (g_tracked_count == kTrackedCapacity) {
         ++g_tracked_overflow;
@@ -361,8 +393,7 @@ void track_reserve(void* address, u64 bytes, void* const* frames) noexcept {
             TrackedRegion& region = g_tracked[at];
             region.base = base;
             region.bytes = bytes;
-            for (u32 i = 0; i < kSiteFrames; ++i)
-                region.frames[i] = reinterpret_cast<u64>(frames[i]);
+            for (u32 i = 0; i < kSiteFrames; ++i) region.frames[i] = reinterpret_cast<u64>(frames[i]);
             ++g_tracked_count;
         }
     }
@@ -370,8 +401,7 @@ void track_reserve(void* address, u64 bytes, void* const* frames) noexcept {
 }
 
 void track_release(void* address) noexcept {
-    if (!g_tracked || !address)
-        return;
+    if (!g_tracked || !address) return;
     AcquireSRWLockExclusive(&g_tracked_lock);
     const u64 base = reinterpret_cast<u64>(address);
     const u32 at = tracked_lower_bound(base);
@@ -467,8 +497,7 @@ u32 install_import_hooks() noexcept {
         false, [&](u32 i, IMAGE_THUNK_DATA64* slot) noexcept {
             Hook& hook = hooks[i];
             DWORD old = 0;
-            if (!VirtualProtect(&slot->u1.Function, sizeof(u64), PAGE_READWRITE, &old))
-                return false;
+            if (!VirtualProtect(&slot->u1.Function, sizeof(u64), PAGE_READWRITE, &old)) return false;
             *hook.original = reinterpret_cast<void*>(slot->u1.Function);
             slot->u1.Function = reinterpret_cast<u64>(hook.replacement);
             VirtualProtect(&slot->u1.Function, sizeof(u64), old, &old);
@@ -531,13 +560,11 @@ bool sample_process(ProcessSample* out, bool phase_begin) noexcept {
                     out->user_100ns = static_cast<u64>(process->user_time.QuadPart);
                     out->kernel_100ns = static_cast<u64>(process->kernel_time.QuadPart);
                     const auto* threads = reinterpret_cast<const SpiThread*>(process + 1);
-                    if (phase_begin)
-                        g_phase_thread_count = 0;
+                    if (phase_begin) g_phase_thread_count = 0;
                     for (u32 t = 0; t < process->threads; ++t) {
                         const u64 id = reinterpret_cast<u64>(threads[t].thread_id);
                         const u32 switches = threads[t].context_switches;
-                        if (id == g_main_thread_id)
-                            out->main_context_switches = switches;
+                        if (id == g_main_thread_id) out->main_context_switches = switches;
                         if (phase_begin) {
                             if (g_phase_thread_count < kThreadCapacity)
                                 g_phase_threads[g_phase_thread_count++] = {id, switches};
@@ -555,8 +582,7 @@ bool sample_process(ProcessSample* out, bool phase_begin) noexcept {
                     }
                     break;
                 }
-                if (!process->next)
-                    break;
+                if (!process->next) break;
                 at += process->next;
             }
         }
@@ -578,20 +604,17 @@ void sample_thread_stack(HANDLE thread, ThreadRow& row) noexcept {
         ULONG_PTR affinity;
         LONG priority, base_priority;
     } basic{};
-    if (g_query_thread(thread, 0, &basic, sizeof(basic), nullptr) < 0 || !basic.teb)
-        return;
+    if (g_query_thread(thread, 0, &basic, sizeof(basic), nullptr) < 0 || !basic.teb) return;
     const u64 base = reinterpret_cast<u64>(static_cast<const NT_TIB*>(basic.teb)->StackBase);
     const u64 deallocation = *reinterpret_cast<const u64*>(static_cast<const u8*>(basic.teb) + 0x1478);
-    if (base <= deallocation)
-        return;
+    if (base <= deallocation) return;
     u64 committed = 0;
     for (u64 at = deallocation; at < base;) {
         MEMORY_BASIC_INFORMATION info{};
         if (!VirtualQuery(reinterpret_cast<const void*>(at), &info, sizeof(info)) || !info.RegionSize)
             break;
         const u64 end = minimum<u64>(base, reinterpret_cast<u64>(info.BaseAddress) + info.RegionSize);
-        if (info.State == MEM_COMMIT)
-            committed += end - at;
+        if (info.State == MEM_COMMIT) committed += end - at;
         at = end;
     }
     row.stack_reserved = base - deallocation;
@@ -606,11 +629,9 @@ ThreadRow g_threads[kThreadCapacity];
 u32 g_thread_count = 0;
 
 void collect_threads(bool idle_baseline) noexcept {
-    if (!g_query_system || !g_query_thread)
-        return;
+    if (!g_query_system || !g_query_thread) return;
     ULONG needed = 0;
-    if (g_query_system(5, g_spi_buffer, kSpiBytes, &needed) < 0)
-        return;
+    if (g_query_system(5, g_spi_buffer, kSpiBytes, &needed) < 0) return;
     const u64 self = GetCurrentProcessId();
     for (u8* at = g_spi_buffer;;) {
         const auto* process = reinterpret_cast<const SpiProcess*>(at);
@@ -619,11 +640,9 @@ void collect_threads(bool idle_baseline) noexcept {
             for (u32 t = 0; t < process->threads; ++t) {
                 const u64 id = reinterpret_cast<u64>(threads[t].thread_id);
                 u32 slot = 0;
-                while (slot < g_thread_count && g_threads[slot].id != id)
-                    ++slot;
+                while (slot < g_thread_count && g_threads[slot].id != id) ++slot;
                 if (slot == g_thread_count) {
-                    if (g_thread_count == kThreadCapacity)
-                        continue;
+                    if (g_thread_count == kThreadCapacity) continue;
                     g_threads[g_thread_count++] = {id};
                 }
                 ThreadRow& row = g_threads[slot];
@@ -647,21 +666,18 @@ void collect_threads(bool idle_baseline) noexcept {
                                                reinterpret_cast<LPCWSTR>(row.start), &module) &&
                             K32GetModuleBaseNameW(GetCurrentProcess(), module, path, MAX_PATH)) {
                             row.module_base = reinterpret_cast<u64>(module);
-                            for (u32 c = 0; c < 39 && path[c]; ++c)
-                                row.module[c] = path[c];
+                            for (u32 c = 0; c < 39 && path[c]; ++c) row.module[c] = path[c];
                         }
                     }
                     ULONG64 cycles = 0;
-                    if (QueryThreadCycleTime(thread, &cycles))
-                        row.cycles = cycles;
+                    if (QueryThreadCycleTime(thread, &cycles)) row.cycles = cycles;
                     sample_thread_stack(thread, row);
                     CloseHandle(thread);
                 }
             }
             break;
         }
-        if (!process->next)
-            break;
+        if (!process->next) break;
         at += process->next;
     }
 }

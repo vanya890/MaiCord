@@ -20,9 +20,7 @@ enum class AcceptanceRecordError : u8 {
     // The updater's UpdateAcceptanceError uses the same ordinals up to release.
     none, invalid_input, path, lock, missing, open, file, size, read,
     format, checksum, state, document, write, flush, commit, release,
-    version,  // a record version this client does not read
-    capacity, // no free slot or entry
-    replay,   // an offer below the persisted floor, or the floor's sequence with another digest
+    version, // a record version this client does not read
 };
 struct AcceptanceRecordResult {
     AcceptanceRecordError error;
@@ -53,4 +51,4 @@ AcceptanceRecordResult acceptance_record_write(const wchar_t* path, u32 count,
 // checks it is a regular disk file (`file`, the handle then closed).
 AcceptanceRecordResult acceptance_record_lock(const wchar_t* path, u32 count, HANDLE* lock) noexcept;
 
-} // namespace maicord
+}

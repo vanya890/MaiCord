@@ -35,7 +35,7 @@ BrowserSignInReceiverStatus browser_sign_in_receiver_start(BrowserSignInReceiver
     u64 generation, u32 timeout_ms) noexcept;
 BrowserSignInReceiverStatus browser_sign_in_receiver_status(const BrowserSignInReceiver* receiver) noexcept;
 HANDLE browser_sign_in_receiver_notification_handle(const BrowserSignInReceiver* receiver) noexcept;
-// Output must be initialized, locked, disjoint and caller-owned. UTF-8
+// Output must be initialized, disjoint and caller-owned. UTF-8
 // URL contains the random binding key; do not log it or offer arbitrary URLs.
 SecureBufferResult browser_sign_in_receiver_copy_url(const BrowserSignInReceiver* receiver,
     u64 expected_generation, SecureBuffer* output) noexcept;
@@ -46,8 +46,10 @@ SecureBufferResult browser_sign_in_receiver_take_exchange(BrowserSignInReceiver*
     u64 expected_generation, u64 expected_candidate_id, SecureBuffer* output) noexcept;
 // accepted=true is permitted only after the server validated the exchange with
 // this attempt's key. false erases the candidate and resumes the same bounded
-// wait: invalid/unbound local traffic must not destroy the waiting attempt.
-// false may also discard candidate_ready after a snapshot capacity failure.
+// wait: invalid/unbound local traffic must not destroy the waiting attempt. A
+// callback that arrived during the exchange becomes the next candidate (any page
+// can send a decoy callback first). false may also discard candidate_ready after
+// a snapshot capacity failure.
 BrowserSignInReceiverStatus browser_sign_in_receiver_finish_exchange(BrowserSignInReceiver* receiver,
     u64 expected_generation, u64 expected_candidate_id, bool accepted) noexcept;
 // Rejects new work and erases the key/token before signaling stop.
@@ -56,4 +58,4 @@ BrowserSignInReceiverStatus browser_sign_in_receiver_finish_exchange(BrowserSign
 BrowserSignInReceiverStatus browser_sign_in_receiver_stop(BrowserSignInReceiver* receiver,
     u32 timeout_ms) noexcept;
 
-} // namespace maicord
+}

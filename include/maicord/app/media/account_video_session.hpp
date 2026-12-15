@@ -14,9 +14,9 @@ namespace account_video_session_detail {
 struct AudioQueue;
 }
 struct AccountVideoIdentity {
-    u64 account_serial{}, message_id{}, content_identity{}, session_epoch{};
-    u32 message_revision{};
-    u16 cache_generation{}, reserved{};
+    u64 account_serial, message_id, content_identity, session_epoch;
+    u32 message_revision;
+    u16 cache_generation;
 };
 enum class AccountVideoError : u8 {
     none,
@@ -47,50 +47,36 @@ enum class AccountVideoCommand : u8 {
     picture_off,
     picture_on
 };
-enum class AccountPlaybackKind : u8 {
-    mp4,
-    ogg_opus,
-    mp3,
-    wave_pcm
-};
+enum class AccountPlaybackKind : u8 { mp4, ogg_opus, mp3, wave_pcm };
 struct AccountVideoResult {
-    AccountVideoError error{};
-    u32 native_error{};
-    bool admitted{}, completed{};
-    bool ok() const noexcept {
-        return error == AccountVideoError::none;
-    }
+    AccountVideoError error;
+    u32 native_error;
+    bool admitted, completed;
+    bool ok() const noexcept { return error == AccountVideoError::none; }
 };
 struct AccountVideoStatus {
-    AccountVideoIdentity identity{};
-    u64 desired_command{}, observed_command{}, playback_epoch{}, frame_serial{};
-    u64 rejected_command{};
-    u32 rejected_native_error{};
-    AccountVideoError rejected_error{};
-    i64 position_100ns{}, duration_100ns{};
-    u32 native_error{};
-    AccountVideoError error{};
-    float desired_volume{1}, applied_volume{};
-    bool has_audio{}, playing{}, paused{true}, seeking{}, buffering{}, ended{}, muted{}, volume_valid{},
-        frame_pending{}, clock_valid{}, release_pending{};
-    AccountPlaybackKind kind{};
-    bool live{}; // Uses tail padding; existing status fields keep their offsets.
+    AccountVideoIdentity identity;
+    u64 desired_command, observed_command, playback_epoch, frame_serial;
+    u64 rejected_command;
+    u32 rejected_native_error;
+    AccountVideoError rejected_error;
+    i64 position_100ns, duration_100ns;
+    u32 native_error;
+    AccountVideoError error;
+    float desired_volume{1}, applied_volume;
+    bool has_audio, playing, paused{true}, seeking, buffering, ended, muted, volume_valid, clock_valid,
+        release_pending;
+    AccountPlaybackKind kind;
+    bool live;
 };
 static_assert(sizeof(AccountVideoStatus) == 136);
 struct AccountVideoService {
-    Mp4DecodedFrame frame{};
-    u64 playback_epoch{}, frame_serial{};
+    Mp4DecodedFrame frame;
+    u64 playback_epoch, frame_serial;
     u32 next_service_delay_ms{kInfiniteWaitMilliseconds};
-    bool frame_ready{}, needs_service{}, interrupted{};
-    // A progressive source has not delivered the next sample; wake on its arrival.
-    bool data_pending{};
+    bool frame_ready, needs_service, interrupted;
 };
-enum class AccountVideoFrameDue : u8 {
-    invalid,
-    expired,
-    future,
-    ready
-};
+enum class AccountVideoFrameDue : u8 { invalid, expired, future, ready };
 struct AccountVideoAudioObservation {
     bool epoch_ready{}, playing{}, paused{}, clock_valid{}, volume_valid{}, ended{};
 };
@@ -99,16 +85,6 @@ AccountVideoAudioObservation account_video_audio_observation(const MediaAudioSta
 // A copied target frame requires acknowledgement. A future picture or video
 // EOF has no copy to acknowledge and can make the audio seek ready directly.
 bool account_video_audio_should_play(bool desired_play, bool seeking, bool video_seek_ready) noexcept;
-// Native MFT may derive a block stamp by adding separately floored preceding
-// stamp and PCM duration. Accept that decomposition, at most one tick
-// below floor-of-sum; never substitute a timestamp or accumulate native drift.
-bool account_video_audio_timestamp_matches(i64 native_timestamp, i64 exact_timestamp,
-                                           i64 preceding_exact_timestamp, u32 preceding_frames,
-                                           u32 sample_rate) noexcept;
-// Native may round a fractional source time up or down. Both bounds must be
-// supplied by the demuxer's original rational mapping, not a guessed offset.
-bool account_video_audio_timestamp_within_bounds(i64 native_timestamp,
-                                                 const Mp4AudioFrameTimeBounds&) noexcept;
 AccountVideoFrameDue account_video_frame_due(i64 pts_100ns, u64 duration_100ns,
                                              i64 position_100ns) noexcept;
 bool account_video_qpc_position(i64 origin_100ns, u64 anchor, u64 now, u64 frequency,
@@ -120,48 +96,46 @@ bool account_video_qpc_position(i64 origin_100ns, u64 anchor, u64 now, u64 frequ
 // account/message/cache identity before queueing and after the status/frame
 // copy; this object rejects mismatched command/ack IDs.
 struct AccountVideoSession {
-    Mp4Decoder* video{};
+    Mp4Decoder* video;
     // Lazy: the audio transport and the decoder state of the session's codec.
-    account_video_session_detail::AudioQueue* workspace{};
-    HANDLE lane_event{};
-    Mp4AudioDemuxer audio_metadata{};
-    AccountVideoStatus status{};
-    Mp4DecodedFrame held_frame{};
-    u64 qpc_frequency{}, qpc_anchor{}, frame_counter{}, playback_epoch{1};
-    i64 qpc_origin{}, seek_target{};
-    u32 thread_id{};
-    bool initialized{}, desired_play{}, held{}, published{}, video_eof{}, video_seek_ready{}, seeking{},
-        audio_eof{};
-    AccountVideoCommand command_kind{};
-    bool video_started{}, audio_epoch_ready{};
-    const EncodedAudioMetadata* encoded_metadata{};
-    Mp4FragmentAudio* fragmented_audio{};
+    account_video_session_detail::AudioQueue* workspace;
+    HANDLE lane_event;
+    Mp4AudioDemuxer audio_metadata;
+    AccountVideoStatus status;
+    Mp4DecodedFrame held_frame;
+    u64 qpc_frequency, qpc_anchor, frame_counter, playback_epoch{1};
+    i64 qpc_origin, seek_target;
+    u32 thread_id;
+    bool initialized, desired_play, held, published, video_eof, video_seek_ready, seeking,
+        audio_eof;
+    AccountVideoCommand command_kind;
+    bool video_started, audio_epoch_ready;
+    const EncodedAudioMetadata* encoded_metadata;
+    Mp4FragmentAudio* fragmented_audio;
     // Progressive MP4: a track waits for bytes (the clock holds), or a seek
     // waits for its IDR payload before the decoder cursor moves.
-    bool video_pending{}, audio_pending{}, seek_pending{}, seek_start_pending{};
-    i64 pending_seek_us{};
+    bool video_pending, audio_pending, seek_pending, seek_start_pending;
+    i64 pending_seek_us;
     // Optional worker-stop check for demux seek scans. Context is
     // borrowed until joined release; command/service cancellation stays separate.
-    OggOpusCancelled source_cancelled{};
-    void* source_cancel_context{};
+    OggOpusCancelled source_cancelled;
+    void* source_cancel_context;
     // Picture off skips the decode loop. Picture on sets picture_seek: service seeks the decoder
     // alone to the clock (while paused, as a seek that lands one picture without touching audio).
-    bool picture_off{}, picture_seek{};
+    bool picture_off, picture_seek;
     // The provider's loudness gain for this source, at most 1. The owner sets it after initialization and before
     // the first play command. The audio transport multiplies each sample by it.
     float source_gain{1};
 };
 inline bool account_video_identity_equal(const AccountVideoIdentity& a,
                                          const AccountVideoIdentity& b) noexcept {
-    return a.account_serial && a.message_id && a.content_identity && a.session_epoch &&
-           a.cache_generation && !a.reserved && b.account_serial && b.message_id && b.content_identity &&
-           b.session_epoch && b.cache_generation && !b.reserved && a.account_serial == b.account_serial &&
-           a.message_id == b.message_id && a.content_identity == b.content_identity &&
-           a.session_epoch == b.session_epoch && a.message_revision == b.message_revision &&
-           a.cache_generation == b.cache_generation;
+    return a.account_serial && a.message_id && a.content_identity && a.session_epoch && a.cache_generation &&
+           a.account_serial == b.account_serial && a.message_id == b.message_id &&
+           a.content_identity == b.content_identity && a.session_epoch == b.session_epoch &&
+           a.message_revision == b.message_revision && a.cache_generation == b.cache_generation;
 }
 // Each initializer takes a cleared session (never initialized, or released), a resolved identity (no zero field
-// apart from message_revision; reserved zero) and a lane event; account_media_video_dispatch, the one caller, also
+// apart from message_revision) and a lane event; account_media_video_dispatch, the one caller, also
 // passes a ready decoder to the movie initializer.
 // Metadata-only: no PCM workspace/MF/device/thread. Present malformed or
 // unsupported AAC is an error, never silently classified as audio-less.
@@ -204,4 +178,4 @@ void account_video_session_source_failed(AccountVideoSession*) noexcept;
 // The producer is the caller's worker, so it is already idle during release.
 // Timeout/close failure keeps the workspace, AAC decoder and borrowed source/event.
 AccountVideoResult account_video_session_release(AccountVideoSession*, u32 timeout_ms) noexcept;
-} // namespace maicord
+}

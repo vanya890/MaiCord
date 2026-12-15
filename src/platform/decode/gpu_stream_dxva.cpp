@@ -12,15 +12,10 @@
 namespace maicord {
 namespace {
 
-constexpr HRESULT kDrawingBusy = static_cast<HRESULT>(0x8876021C); // D3DERR_WASSTILLDRAWING
-constexpr u32 kBusyRetries = 200;                                  // ~200 ms of 1 ms waits.
+constexpr u32 kBusyRetries = 200; // ~200 ms of 1 ms waits.
 constexpr u32 kGpuStreamSliceBatch = 256;
 constexpr u32 kControlBytes = kGpuStreamSliceBatch * u32{sizeof(DXVA_Slice_HEVC_Short)};
 static_assert(kAv1StreamTiles * sizeof(DXVA_Tile_AV1) <= kControlBytes);
-
-bool busy(HRESULT status) noexcept {
-    return status == E_PENDING || status == kDrawingBusy || status == DXGI_ERROR_WAS_STILL_DRAWING;
-}
 
 struct GpuStreamDecoderDesc {
     const GUID* profile;
@@ -46,8 +41,7 @@ struct GpuStreamSubmission {
 // Whether a DXVA call succeeded. A failure is counted (a removed or reset device ends decoding: stats.device_lost),
 // except that a decoder (re)creation the GPU refuses for its geometry or profile gives the stream up (*unsupported).
 bool succeeded(GpuStream* stream, HRESULT status, bool* unsupported = nullptr) noexcept {
-    if (SUCCEEDED(status))
-        return true;
+    if (SUCCEEDED(status)) return true;
     if (unsupported && (status == DXGI_ERROR_UNSUPPORTED || status == E_INVALIDARG)) {
         *unsupported = true;
         return false;
@@ -60,12 +54,10 @@ bool succeeded(GpuStream* stream, HRESULT status, bool* unsupported = nullptr) n
 }
 
 void gpu_stream_release_decoder(GpuStream* stream) noexcept {
-    if (stream->guard)
-        stream->guard->Enter();
+    if (stream->guard) stream->guard->Enter();
     gpu_decoder_surfaces_release(&stream->surfaces);
     com_release(stream->decoder);
-    if (stream->guard)
-        stream->guard->Leave();
+    if (stream->guard) stream->guard->Leave();
     reset_value(&stream->frame);
     stream->presented = 255;
     stream->slice_entries = 0;
@@ -78,7 +70,7 @@ HRESULT gpu_stream_create_decoder(GpuStream* stream, const GpuStreamDecoderDesc&
     gpu_stream_release_decoder(stream);
     HRESULT status = S_OK;
     if (!stream->video)
-        status = stream->device->QueryInterface(__uuidof(ID3D11VideoDevice),
+        status = stream->device->QueryInterface(__uuidof(ID3D11VideoDevice1),
                                                 reinterpret_cast<void**>(&stream->video));
     if (SUCCEEDED(status) && !stream->context)
         status = stream->immediate->QueryInterface(__uuidof(ID3D11VideoContext),
@@ -88,34 +80,20 @@ HRESULT gpu_stream_create_decoder(GpuStream* stream, const GpuStreamDecoderDesc&
                                                    reinterpret_cast<void**>(&stream->guard));
     D3D11_VIDEO_DECODER_DESC description{*desc.profile, desc.width, desc.height, DXGI_FORMAT_NV12};
     if (SUCCEEDED(status)) {
+        // Resolution/level support (1440p, 4K) differs per GPU; ask the driver before allocating a large DPB.
         BOOL supported = FALSE;
-        status = stream->video->CheckVideoDecoderFormat(desc.profile, DXGI_FORMAT_NV12, &supported);
-        if (SUCCEEDED(status) && !supported)
-            status = DXGI_ERROR_UNSUPPORTED;
-    }
-    if (SUCCEEDED(status)) {
-        // Resolution/level support (1440p, 4K) differs per GPU; ask the driver
-        // before allocating a large DPB. Windows 10's runtime has the query.
-        ID3D11VideoDevice1* video1 = nullptr;
-        stream->video->QueryInterface(__uuidof(ID3D11VideoDevice1), reinterpret_cast<void**>(&video1));
         DXGI_RATIONAL rate = desc.rate;
         UINT caps = 0;
-        if (SUCCEEDED(video1->GetVideoDecoderCaps(desc.profile, desc.width, desc.height, &rate, 0, nullptr, &caps)) &&
-            (caps & D3D11_VIDEO_DECODER_CAPS_UNSUPPORTED))
+        status = stream->video->CheckVideoDecoderFormat(desc.profile, DXGI_FORMAT_NV12, &supported);
+        if (SUCCEEDED(status) &&
+            (!supported || (SUCCEEDED(stream->video->GetVideoDecoderCaps(desc.profile, desc.width, desc.height, &rate,
+                                                                          0, nullptr, &caps)) &&
+                            (caps & D3D11_VIDEO_DECODER_CAPS_UNSUPPORTED))))
             status = DXGI_ERROR_UNSUPPORTED;
-        video1->Release();
     }
-    D3D11_VIDEO_DECODER_CONFIG selected{};
     if (SUCCEEDED(status))
-        status = gpu_decoder_select_config(stream->video, description, desc.bitstream_raw, &selected);
-    if (SUCCEEDED(status))
-        status = stream->video->CreateVideoDecoder(&description, &selected, &stream->decoder);
-    if (SUCCEEDED(status)) {
-        const u32 count = maximum<u32>(selected.ConfigMinRenderTargetBuffCount, desc.surfaces);
-        status =
-            gpu_decoder_surfaces_create(&stream->surfaces, stream->device, stream->video, *desc.profile,
-                                        desc.surface_width, desc.surface_height, count);
-    }
+        status = gpu_decoder_create(stream->device, stream->video, description, desc.bitstream_raw, desc.surface_width,
+                                    desc.surface_height, desc.surfaces, &stream->decoder, &stream->surfaces);
     if (FAILED(status)) {
         gpu_stream_release_decoder(stream);
         return status;
@@ -129,15 +107,13 @@ HRESULT gpu_stream_create_decoder(GpuStream* stream, const GpuStreamDecoderDesc&
 // driver's bitstream and control buffers.
 HRESULT gpu_stream_submit(GpuStream* stream, const GpuStreamSubmission& submission) noexcept {
     const u8 surface = submission.surface;
-    if (surface >= stream->surfaces.count)
-        return E_INVALIDARG;
+    if (surface >= stream->surfaces.count) return E_INVALIDARG;
     HRESULT status = S_OK;
     for (u32 attempt = 0;; ++attempt) {
         stream->guard->Enter();
         status = stream->context->DecoderBeginFrame(stream->decoder, stream->surfaces.views[surface], 0,
                                                     nullptr);
-        if (!busy(status) || attempt == kBusyRetries)
-            break;
+        if (!gpu_decoder_busy(status) || attempt == kBusyRetries) break;
         stream->guard->Leave();
         Sleep(1);
     }
@@ -150,8 +126,7 @@ HRESULT gpu_stream_submit(GpuStream* stream, const GpuStreamSubmission& submissi
                             D3D11_VIDEO_DECODER_BUFFER_DESC* description) noexcept {
         const HRESULT result = gpu_decoder_upload_buffer(stream->context, stream->decoder, type, data.data,
                                                          data.count, description);
-        if (SUCCEEDED(result))
-            uploaded += data.count;
+        if (SUCCEEDED(result)) uploaded += data.count;
         return result;
     };
     if (!stream->slice_entries) {
@@ -165,8 +140,7 @@ HRESULT gpu_stream_submit(GpuStream* stream, const GpuStreamSubmission& submissi
                                                            D3D11_VIDEO_DECODER_BUFFER_SLICE_CONTROL);
         stream->slice_entries = static_cast<u16>(
             minimum<u32>(minimum<u32>(capacity, kControlBytes) / submission.entry_bytes, submission.entry_limit));
-        if (SUCCEEDED(status) && !stream->slice_entries)
-            status = E_OUTOFMEMORY;
+        if (SUCCEEDED(status) && !stream->slice_entries) status = E_OUTOFMEMORY;
     }
     u32 next = 0;
     while (SUCCEEDED(status) && next < submission.units) {
@@ -177,14 +151,12 @@ HRESULT gpu_stream_submit(GpuStream* stream, const GpuStreamSubmission& submissi
         if (SUCCEEDED(status) && submission.matrix.count)
             status = upload(D3D11_VIDEO_DECODER_BUFFER_INVERSE_QUANTIZATION_MATRIX, submission.matrix,
                             &buffers[count++]);
-        if (FAILED(status))
-            break;
+        if (FAILED(status)) break;
         UINT bit_capacity = 0;
         void* bit_data = nullptr;
         status = stream->context->GetDecoderBuffer(stream->decoder, D3D11_VIDEO_DECODER_BUFFER_BITSTREAM,
                                                    &bit_capacity, &bit_data);
-        if (FAILED(status))
-            break;
+        if (FAILED(status)) break;
         // Control entries are built here, then copied after the bitstream
         // buffer is released: drivers may share upload memory between the two.
         alignas(8) u8 entries[kControlBytes];
@@ -197,8 +169,7 @@ HRESULT gpu_stream_submit(GpuStream* stream, const GpuStreamSubmission& submissi
         const HRESULT released =
             stream->context->ReleaseDecoderBuffer(stream->decoder, D3D11_VIDEO_DECODER_BUFFER_BITSTREAM);
         status = !batch ? E_OUTOFMEMORY : released; // One unit exceeds the driver buffer.
-        if (FAILED(status))
-            break;
+        if (FAILED(status)) break;
         buffers[count].BufferType = D3D11_VIDEO_DECODER_BUFFER_BITSTREAM;
         buffers[count++].DataSize = bytes;
         uploaded += bytes;
@@ -211,8 +182,7 @@ HRESULT gpu_stream_submit(GpuStream* stream, const GpuStreamSubmission& submissi
     const HRESULT ended = stream->context->DecoderEndFrame(stream->decoder);
     stream->guard->Leave();
     stream->stats.uploaded_bytes += uploaded;
-    if (++stream->feedback == 0)
-        ++stream->feedback;
+    if (++stream->feedback == 0) ++stream->feedback;
     return FAILED(status) ? status : ended;
 }
 
@@ -258,9 +228,7 @@ HRESULT gpu_stream_submit_slices(GpuStream* stream, u8 surface, ConstSlice<u8> p
 }
 
 // DXVA HEVC surfaces are allocated in 64-pixel units; the decoder and the conformance crop keep the coded size.
-inline u32 surface_extent(u32 coded) noexcept {
-    return (coded + 63u) & ~63u;
-}
+inline u32 surface_extent(u32 coded) noexcept { return (coded + 63u) & ~63u; }
 
 } // namespace
 
@@ -353,8 +321,7 @@ bool av1_gpu_stream_submit(GpuStream* stream, u8 surface, ConstSlice<u8> unit) n
         for (; batch < limit; ++batch) {
             const Av1Tile& tile = from.tiles[first + batch];
             const u64 tile_end = u64{tile.offset} + tile.size;
-            if (tile.offset < start || ((tile_end - start + 128u) & ~127ull) > capacity)
-                break;
+            if (tile.offset < start || ((tile_end - start + 128u) & ~127ull) > capacity) break;
             entries[batch] = {tile.offset - start, tile.size, tile.row, tile.column, 0, 0xff, 0};
             end = maximum(end, static_cast<u32>(tile_end));
         }

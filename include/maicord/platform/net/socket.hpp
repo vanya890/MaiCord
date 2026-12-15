@@ -17,14 +17,11 @@ struct Socket {
     u64 token;
 };
 
-inline bool socket_valid(const Socket& socket) noexcept {
-    return socket.token != 0;
-}
+inline bool socket_valid(const Socket& socket) noexcept { return socket.token != 0; }
 
-// Winsock needs WSAStartup before the first socket and WSACleanup after the last; Linux needs nothing. Startup
-// returns 0, or the error code.
+// Winsock needs WSAStartup before the first socket: the first successful call takes one reference that the process
+// keeps (a network loop's start calls it too); Linux needs nothing. Returns 0, or the error code.
 i32 socket_startup() noexcept;
-void socket_cleanup() noexcept;
 
 enum class SocketListenError : u8 {
     none,
@@ -39,9 +36,7 @@ struct SocketListenResult {
     // The port that was bound (the one of the range, or the one the system picked for port 0).
     u16 port;
 
-    constexpr bool ok() const noexcept {
-        return error == SocketListenError::none;
-    }
+    constexpr bool ok() const noexcept { return error == SocketListenError::none; }
 };
 
 // A listening TCP socket on 127.0.0.1 that no other process can share the port with (Windows
@@ -84,9 +79,7 @@ bool socket_watch_open(SocketWatch* watch) noexcept;
 // selection makes it on Windows. Linux may also report events that were not in `mask`; callers act on the ones they
 // asked for.
 bool socket_watch_attach(SocketWatch* watch, Socket* socket, u32 mask) noexcept;
-inline Waitable socket_watch_waitable(const SocketWatch& watch) noexcept {
-    return watch.waitable;
-}
+inline Waitable socket_watch_waitable(const SocketWatch& watch) noexcept { return watch.waitable; }
 // The events that happened since the last call; false when the system cannot say (treat the socket as lost). It
 // consumes them: the waitable is signaled again only by new events.
 bool socket_watch_poll(SocketWatch* watch, const Socket& socket, u32* events) noexcept;

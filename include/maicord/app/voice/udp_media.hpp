@@ -8,19 +8,13 @@ struct VoicePacketResult;
 
 inline constexpr u32 kVoiceUdpMediaReceiveSlots = kNetworkDatagramReceiveSlots;
 inline constexpr u32 kVoiceUdpMediaKernelReceiveBytes = 2u << 20;
-enum class VoiceUdpMediaError : u8 {
-    none,
-    receive,
-    send,
-    generation,
-    consumer,
-    crypto
-};
+enum class VoiceUdpMediaError : u8 { none, receive, send, generation, consumer, crypto };
 enum class VoiceUdpMediaSend : u8 {
     accepted,
     busy,
     invalid,
-    failed
+    dropped, // The network refused the datagram: one lost packet, the transport stays.
+    failed   // A local key fault stopped the transport.
 };
 // Transport authentication only: the consumer MUST enforce replay/participant
 // policy and DAVE before decoding. Packet and result are borrowed until return.
@@ -33,7 +27,7 @@ struct VoiceUdpMedia {
     Slice<u8> receive_buffer, send_buffer;
     VoiceUdpMediaReceive receive;
     void* context;
-    u64 generation, received_packets, rejected_packets, sent_packets;
+    u64 generation, rejected_packets;
     u32 socket_generation, send_bytes, native_error;
     u32 receive_slots, slot_bytes; // receive_buffer is split into equal per-read slots.
     VoiceUdpMediaError error;
@@ -57,4 +51,4 @@ VoiceUdpMediaSend voice_udp_media_send(VoiceUdpMedia* media, u64 generation,
 void voice_udp_media_completion(VoiceUdpMedia* media, const NetworkCompletion& completion) noexcept;
 void voice_udp_media_stop(VoiceUdpMedia* media) noexcept;
 bool voice_udp_media_drained(const VoiceUdpMedia& media) noexcept;
-} // namespace maicord
+}

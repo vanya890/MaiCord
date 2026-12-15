@@ -65,10 +65,20 @@ struct StreamSurfaces {
 struct SoftwareDecoder;
 struct SoftwareStreamState {
     SoftwareDecoder* decoder;
-    u32 decoded, dropped, damaged, gaps;
+    u32 decoded, damaged, gaps;
     u32 next_surface;
     bool waiting, unsupported;
 };
+#if defined(__ANDROID__)
+// The Android backend's state (android/stream.cpp): the stream's wait for a keyframe, and the units the decoder has
+// taken and the pictures it gave back, whose difference beyond `delay` (pictures it holds back to reorder, learned)
+// the backend waits for.
+struct CodecStreamState {
+    u32 decoded, damaged, queued, shown;
+    u8 delay;
+    bool waiting, unsupported;
+};
+#endif
 #endif
 
 struct GpuStream {
@@ -76,7 +86,7 @@ struct GpuStream {
     const StreamBackend* backend;
 #if defined(_WIN32)
     ID3D11DeviceContext* immediate;
-    ID3D11VideoDevice* video;
+    ID3D11VideoDevice1* video;
     ID3D11VideoContext* context;
     ID3D11Multithread* guard;
     ID3D11VideoDecoder* decoder;
@@ -100,10 +110,11 @@ struct GpuStream {
 #endif
     volatile LONG hold; // Reader-held slot + 1, 0 when none.
     GpuStreamDecoderOptions options;
-    // The decode thread's counters (the pushing thread's for a synchronous stream); `received` is in `published`.
+    // The decode thread's counters; `received` is in `published`.
     GpuStreamDecoderStats stats;
-    // What gpu_stream_decoder_stats returns, under `lock`: the pusher counts `received` here, and publish_stats copies
-    // the rest of `stats` after every decode. gpu_stream_decoder_unsupported reads `unsupported` without the lock.
+    // What gpu_stream_decoder_stats returns, under `lock`: the pusher counts `received` here, and the decode
+    // thread copies the rest of `stats` after every decode, in the lock that takes the next unit.
+    // gpu_stream_decoder_unsupported reads `unsupported` without the lock.
     GpuStreamDecoderStats published;
     u64 last_request_ms;
     SRWLOCK lock;
@@ -120,15 +131,15 @@ struct GpuStream {
 #if !defined(_WIN32)
         SoftwareStreamState software;
 #endif
+#if defined(__ANDROID__)
+        CodecStreamState codec;
+#endif
     };
 };
-
-// ---- What every backend calls ---------------------------------------------------------------------------------
 
 // Display format at a keyframe: crop and visible size in coded pixels.
 void stream_set_format(GpuStream* stream, u32 crop_x, u32 crop_y, u32 width, u32 height, u8 matrix, bool full_range,
                        u32 sar_width, u32 sar_height) noexcept;
-// Publishes the decoded picture in slot to the sink.
 void stream_present(GpuStream* stream, u8 slot, u32 rtp_timestamp, bool keyframe) noexcept;
 // Slots a new picture must not be decoded into (presented and held), as a bit set.
 u32 stream_held(const GpuStream& stream) noexcept;

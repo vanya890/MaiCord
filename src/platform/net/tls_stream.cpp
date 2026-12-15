@@ -1,70 +1,37 @@
 #include "maicord/platform/net/tls_stream.hpp"
 #include "maicord/core/memory.hpp"
-#include "maicord/core/byte_range.hpp"
 #include "maicord/core/decimal.hpp"
 #include "maicord/core/virtual_memory.hpp"
 #include "maicord/core/win32_error.hpp"
-#include "maicord/core/win32_kernel.hpp"
 #include <stddef.h>
 
 namespace maicord {
 namespace {
 
-enum class SendPurpose : u8 {
-    handshake,
-    application,
-};
+enum class SendPurpose : u8 { handshake, application };
 
+// Every caller gives a host array or constant of its own.
 bool valid_server_name(const wchar_t* value) noexcept {
-    if (!value) {
-        return false;
-    }
     u32 length = 0;
     bool ipv6 = false;
-    while (length <= 253 && value[length]) {
-        ipv6 |= value[length++] == L':';
-    }
-    if (!length || length > 253) {
-        return false;
-    }
-    if (ipv6) {
-        return network_address_is_ipv6_literal(value);
-    }
-    u32 bytes = 0;
+    while (length <= 253 && value[length]) ipv6 |= value[length++] == L':';
+    if (!length || length > 253) return false;
+    if (ipv6) return network_address_is_ipv6_literal(value);
     u32 label_bytes = 0;
-    while (value[bytes] != 0) {
-        const wchar_t current = value[bytes];
+    for (u32 at = 0; at < length; ++at) {
+        const wchar_t current = value[at];
         const bool alpha = (current >= L'a' && current <= L'z') || (current >= L'A' && current <= L'Z');
         const bool digit = current >= L'0' && current <= L'9';
         if (current == L'.') {
-            if (label_bytes == 0 || value[bytes - 1] == L'-') {
-                return false;
-            }
+            if (label_bytes == 0 || value[at - 1] == L'-') return false;
             label_bytes = 0;
         } else if (alpha || digit || current == L'-') {
-            if ((current == L'-' && label_bytes == 0) || ++label_bytes > 63) {
-                return false;
-            }
+            if ((current == L'-' && label_bytes == 0) || ++label_bytes > 63) return false;
         } else {
             return false;
         }
-        if (++bytes > 253) {
-            return false;
-        }
     }
-    return bytes != 0 && label_bytes != 0 && value[bytes - 1] != L'-';
-}
-
-inline bool valid_slice(Slice<u8> value) noexcept {
-    return value.data && value.count != 0;
-}
-
-inline bool ranges_overlap(Slice<u8> left, Slice<u8> right) noexcept {
-    return byte_ranges_conflict(left.data, left.count, right.data, right.count);
-}
-
-void wipe(Slice<u8> bytes) noexcept {
-    SecureZeroMemory(bytes.data, bytes.count);
+    return label_bytes != 0 && value[length - 1] != L'-';
 }
 
 struct PageRange {
@@ -75,25 +42,25 @@ struct PageRange {
 // The whole pages inside a buffer; bytes is 0 when it holds none.
 inline PageRange interior_pages(Slice<u8> bytes) noexcept {
     const usize begin = reinterpret_cast<usize>(bytes.data);
-    const usize first = (begin + 4095) & ~usize{4095};
+    const usize first = align_up(begin, usize{4096});
     const usize last = (begin + bytes.count) & ~usize{4095};
     return last > first ? PageRange{reinterpret_cast<u8*>(first), last - first} : PageRange{nullptr, 0};
 }
 
-// Erases a closed stream's buffer. With release_pages its whole pages are decommitted instead
-// of written, so a retired connection leaves no resident plaintext and no new resident pages.
-void retire_buffer(TlsStream* stream, Slice<u8> bytes) noexcept {
-    if (!bytes.data)
-        return;
+// Retires a closed stream's buffer, whose first `written` bytes can hold plaintext: erases them. With release_pages
+// the buffer's whole pages are decommitted instead of written, so a retired connection leaves no resident plaintext
+// and no new resident pages.
+void retire_buffer(TlsStream* stream, Slice<u8> bytes, u32 written) noexcept {
     const PageRange pages = stream->buffers.release_pages ? interior_pages(bytes) : PageRange{nullptr, 0};
-    if (pages.bytes == 0 || !pages_decommit(pages.first, pages.bytes)) {
-        wipe(bytes);
-        return;
+    u8* end = bytes.data + written;
+    if (pages.bytes != 0 && pages_decommit(pages.first, pages.bytes)) {
+        stream->buffers_released = true;
+        // The decommitted pages hold nothing: erase the written bytes on each side of them.
+        u8* const tail = pages.first + pages.bytes;
+        if (end > tail) secure_clear_bytes(tail, static_cast<usize>(end - tail));
+        end = minimum(end, pages.first);
     }
-    wipe({bytes.data, static_cast<u32>(pages.first - bytes.data)});
-    u8* const tail = pages.first + pages.bytes;
-    wipe({tail, static_cast<u32>(bytes.data + bytes.count - tail)});
-    stream->buffers_released = true;
+    secure_clear_bytes(bytes.data, static_cast<usize>(end - bytes.data));
 }
 
 bool commit_buffer(Slice<u8> bytes) noexcept {
@@ -118,12 +85,8 @@ TlsStreamEvent failure(TlsStream* stream, TlsStreamError error, u32 native_error
 }
 
 bool release_resolver(TlsStream* stream) noexcept {
-    if (!stream->resolver_started) {
-        return true;
-    }
-    if (stream->resolver.pending || !network_resolver_release(&stream->resolver)) {
-        return false;
-    }
+    if (!stream->resolver_started) return true;
+    if (!network_resolver_release(&stream->resolver)) return false;
     stream->resolver_started = false;
     stream->next_address = 0;
     return true;
@@ -138,23 +101,9 @@ void release_tls(TlsStream* stream) noexcept {
 
 bool start_receive(TlsStream* stream) noexcept {
     const Slice<u8> writable = byte_queue_writable(&stream->encrypted_input);
-    if (!writable.data || writable.count == 0 ||
-        !network_connection_receive(&stream->connection, writable).ok()) {
+    if (writable.count == 0 ||
+        !network_connection_receive(&stream->connection, writable).ok())
         return false;
-    }
-    ++stream->outstanding_operations;
-    return true;
-}
-
-bool start_send(TlsStream* stream, ConstSlice<u8> bytes, SendPurpose purpose) noexcept {
-    if (!bytes.data || bytes.count == 0 || stream->send_data ||
-        !network_connection_send(&stream->connection, bytes).ok()) {
-        return false;
-    }
-    stream->send_data = bytes.data;
-    stream->send_bytes = bytes.count;
-    stream->send_offset = 0;
-    stream->handshake_send = purpose == SendPurpose::handshake;
     ++stream->outstanding_operations;
     return true;
 }
@@ -162,11 +111,19 @@ bool start_send(TlsStream* stream, ConstSlice<u8> bytes, SendPurpose purpose) no
 bool continue_send(TlsStream* stream) noexcept {
     const ConstSlice<u8> remaining{stream->send_data + stream->send_offset,
                                    stream->send_bytes - stream->send_offset};
-    if (!network_connection_send(&stream->connection, remaining).ok()) {
-        return false;
-    }
+    if (!network_connection_send(&stream->connection, remaining).ok()) return false;
     ++stream->outstanding_operations;
     return true;
+}
+
+// Callers give the nonempty bytes they produced, after the last send's completion cleared send_data. A send that
+// fails here fails the stream, which then reads no send member until begin_connect resets them.
+bool start_send(TlsStream* stream, ConstSlice<u8> bytes, SendPurpose purpose) noexcept {
+    stream->send_data = bytes.data;
+    stream->send_bytes = bytes.count;
+    stream->send_offset = 0;
+    stream->handshake_send = purpose == SendPurpose::handshake;
+    return continue_send(stream);
 }
 
 bool start_connect_candidate(TlsStream* stream, NetworkLoop* loop) noexcept {
@@ -188,9 +145,7 @@ inline bool record_fits(const TlsStream& stream) noexcept {
 }
 
 TlsStreamEvent ready(TlsStream* stream) noexcept {
-    if (!record_fits(*stream)) {
-        return failure(stream, TlsStreamError::capacity);
-    }
+    if (!record_fits(*stream)) return failure(stream, TlsStreamError::capacity);
     stream->state = TlsStreamState::ready;
     return event(TlsStreamEventKind::ready);
 }
@@ -200,34 +155,16 @@ TlsStreamEvent drive_handshake(TlsStream* stream) noexcept {
     const bool first_step = !stream->tls.context_valid;
     const TlsHandshakeStep step =
         tls_client_handshake(&stream->tls, incoming, stream->buffers.handshake_output);
-    ++stream->handshake_steps;
-    stream->handshake_step_recorded = true;
-    stream->handshake_native_status = step.native_status;
-    stream->handshake_error = step.error;
-    stream->handshake_state = step.state;
-    stream->handshake_last_input_bytes = incoming.count;
-    stream->handshake_last_consumed = step.consumed;
-    stream->handshake_last_produced = step.produced;
-    if (first_step && step.produced != 0) {
-        // The first TLS flight generated by a client handshake is its ClientHello.
-        stream->client_hello_generated = true;
-        stream->client_hello_bytes = step.produced;
-        stream->client_hello_pending = true;
-    }
-    if (!step.ok() || !byte_queue_consume(&stream->encrypted_input, step.consumed)) {
+    if (!step.ok() || !byte_queue_consume(&stream->encrypted_input, step.consumed))
         return failure(stream, TlsStreamError::tls, 0, step.native_status);
-    }
     if (step.produced != 0) {
         stream->after_tls_send = step.state;
         if (!start_send(stream, ConstSlice<u8>{stream->buffers.handshake_output.data, step.produced},
-                        SendPurpose::handshake)) {
+                        SendPurpose::handshake))
             return failure(stream, TlsStreamError::send, static_cast<u32>(network_last_error()));
-        }
         return event(TlsStreamEventKind::waiting);
     }
-    if (step.state == TlsHandshakeState::complete) {
-        return ready(stream);
-    }
+    if (step.state == TlsHandshakeState::complete) return ready(stream);
     if (step.state != TlsHandshakeState::need_receive || !start_receive(stream)) {
         return failure(stream,
                        step.state == TlsHandshakeState::need_receive ? TlsStreamError::receive
@@ -254,9 +191,8 @@ inline bool select_write_bytes(TlsStream* stream, ConstSlice<u8> selected[kTlsSt
             ++*selected_count;
             *selected_bytes += count;
             if (*selected_bytes == static_cast<u32>(stream->tls.stream_sizes.cbMaximumMessage) ||
-                *selected_count == kTlsStreamMaximumWriteSpans) {
+                *selected_count == kTlsStreamMaximumWriteSpans)
                 return true;
-            }
         }
         ++span_index;
         span_offset = 0;
@@ -278,23 +214,19 @@ TlsStreamEvent start_next_record(TlsStream* stream) noexcept {
     const TlsResult encrypted =
         tls_client_encrypt_spans(&stream->tls, ConstSlice<ConstSlice<u8>>{plaintext, plaintext_spans},
                                  stream->buffers.record_output, &produced);
-    if (!encrypted.ok()) {
-        return failure(stream, TlsStreamError::tls, 0, encrypted.native_status);
-    }
+    if (!encrypted.ok()) return failure(stream, TlsStreamError::tls, 0, encrypted.native_status);
     stream->current_plaintext_bytes = plaintext_bytes;
     if (!start_send(stream, ConstSlice<u8>{stream->buffers.record_output.data, produced},
-                    SendPurpose::application)) {
+                    SendPurpose::application))
         return failure(stream, TlsStreamError::send, static_cast<u32>(network_last_error()));
-    }
     return event(TlsStreamEventKind::waiting);
 }
 
-bool commit_current_record(TlsStream* stream) noexcept {
+// The record's plaintext came from the spans at the write position (select_write_bytes), and no write can start while
+// its send is pending, so the spans hold every byte of it.
+void commit_current_record(TlsStream* stream) noexcept {
     u32 remaining = stream->current_plaintext_bytes;
     while (remaining != 0) {
-        if (stream->write_span_index >= stream->write_span_count) {
-            return false;
-        }
         const ConstSlice<u8> span = stream->write_spans[stream->write_span_index];
         if (stream->write_span_offset >= span.count) {
             ++stream->write_span_index;
@@ -303,9 +235,7 @@ bool commit_current_record(TlsStream* stream) noexcept {
         }
         const u32 committed_bytes = minimum(remaining, span.count - stream->write_span_offset);
         const ConstSlice<u8> committed{span.data + stream->write_span_offset, committed_bytes};
-        if (stream->commit_handler) {
-            stream->commit_handler(stream->callback_context, committed);
-        }
+        if (stream->commit_handler) stream->commit_handler(stream->callback_context, committed);
         stream->write_span_offset += committed_bytes;
         remaining -= committed_bytes;
         if (stream->write_span_offset == span.count) {
@@ -313,8 +243,6 @@ bool commit_current_record(TlsStream* stream) noexcept {
             stream->write_span_offset = 0;
         }
     }
-    stream->current_plaintext_bytes = 0;
-    return true;
 }
 
 TlsStreamEvent complete_read(TlsStream* stream, bool peer_closed) noexcept {
@@ -339,8 +267,7 @@ TlsStreamEvent finish_completed_read(TlsStream* stream, bool peer_closed) noexce
         if (peer_closed) return failure(stream, TlsStreamError::unexpected_data);
         const auto decrypted = tls_client_decrypt(&stream->tls,
             {const_cast<u8*>(readable.data), readable.count});
-        if (!decrypted.ok() || decrypted.state == TlsDecryptState::renegotiate)
-            return failure(stream, TlsStreamError::tls, 0, decrypted.native_status);
+        if (!decrypted.ok()) return failure(stream, TlsStreamError::tls, 0, decrypted.native_status);
         if (decrypted.state == TlsDecryptState::need_receive) {
             // A coalesced prefix may be a fragmented authenticated shutdown.
             // Retain the completed owner state and receive only its remainder.
@@ -360,20 +287,16 @@ TlsStreamEvent drive_read(TlsStream* stream) noexcept {
     for (;;) {
         const ConstSlice<u8> readable = byte_queue_readable(stream->encrypted_input);
         if (readable.count == 0) {
-            if (!start_receive(stream)) {
+            if (!start_receive(stream))
                 return failure(stream, TlsStreamError::receive, static_cast<u32>(network_last_error()));
-            }
             return event(TlsStreamEventKind::waiting);
         }
         const TlsDecryptResult decrypted =
             tls_client_decrypt(&stream->tls, Slice<u8>{const_cast<u8*>(readable.data), readable.count});
-        if (!decrypted.ok() || decrypted.state == TlsDecryptState::renegotiate) {
-            return failure(stream, TlsStreamError::tls, 0, decrypted.native_status);
-        }
+        if (!decrypted.ok()) return failure(stream, TlsStreamError::tls, 0, decrypted.native_status);
         if (decrypted.state == TlsDecryptState::need_receive) {
-            if (!start_receive(stream)) {
+            if (!start_receive(stream))
                 return failure(stream, TlsStreamError::receive, static_cast<u32>(network_last_error()));
-            }
             return event(TlsStreamEventKind::waiting);
         }
         if (!decrypted.consumed) return failure(stream, TlsStreamError::tls, 0, decrypted.native_status);
@@ -381,40 +304,32 @@ TlsStreamEvent drive_read(TlsStream* stream) noexcept {
         const TlsStreamReadAction action = stream->read_handler(
             stream->read_context, ConstSlice<u8>{decrypted.plaintext.data, decrypted.plaintext.count},
             peer_closed);
-        if (!byte_queue_consume(&stream->encrypted_input, decrypted.consumed)) {
+        if (!byte_queue_consume(&stream->encrypted_input, decrypted.consumed))
             return failure(stream, TlsStreamError::receive);
-        }
-        if (action == TlsStreamReadAction::reject) {
-            return failure(stream, TlsStreamError::unexpected_data);
-        }
+        if (action == TlsStreamReadAction::reject) return failure(stream, TlsStreamError::unexpected_data);
         if (action == TlsStreamReadAction::pause) {
             if (stream->duplex) return failure(stream, TlsStreamError::invalid_input);
             stream->paused_peer_closed = peer_closed;
             stream->state = TlsStreamState::read_paused;
             return event(TlsStreamEventKind::read_paused);
         }
-        if (action == TlsStreamReadAction::complete) {
-            return finish_completed_read(stream, peer_closed);
-        }
-        if (peer_closed) {
-            return failure(stream, TlsStreamError::receive);
-        }
+        if (action == TlsStreamReadAction::complete) return finish_completed_read(stream, peer_closed);
+        if (peer_closed) return failure(stream, TlsStreamError::receive);
     }
 }
 
 TlsStreamEvent finish_close(TlsStream* stream) noexcept {
-    if (stream->outstanding_operations != 0 || stream->resolver.pending) {
+    if (stream->outstanding_operations != 0 || stream->resolver.pending)
         return event(TlsStreamEventKind::waiting);
-    }
-    if (!release_resolver(stream)) {
-        return failure(stream, TlsStreamError::resolve);
-    }
-    // A cancelled receive may have written bytes that were never committed to
-    // the queue. Erase its full storage, only after the last completion drains.
-    retire_buffer(stream, stream->buffers.encrypted_input);
+    if (!release_resolver(stream)) return failure(stream, TlsStreamError::resolve);
+    // A cancelled receive may have written bytes that were never committed to the queue: ciphertext, as is every
+    // byte above the highest end the queue reached. Erase below it, only after the last completion drains. The
+    // output buffers hold only bytes for the wire (each TLS backend erases the plaintext it stages for a record), so
+    // they are only decommitted.
+    retire_buffer(stream, stream->buffers.encrypted_input, stream->input_written);
     byte_queue_clear(&stream->encrypted_input, false);
-    retire_buffer(stream, stream->buffers.handshake_output);
-    retire_buffer(stream, stream->buffers.record_output);
+    retire_buffer(stream, stream->buffers.handshake_output, 0);
+    retire_buffer(stream, stream->buffers.record_output, 0);
     stream->state = TlsStreamState::closed;
     return event(TlsStreamEventKind::drained);
 }
@@ -425,17 +340,9 @@ bool tls_stream_initialize_endpoint(TlsStream* stream, const wchar_t* server_nam
                                     TlsStreamBuffers buffers) noexcept {
     if ((stream->state != TlsStreamState::empty && stream->state != TlsStreamState::closed) ||
         stream->outstanding_operations || stream->resolver.pending || stream->tls_initialized ||
-        stream->resolver_started || !port || !valid_server_name(server_name) ||
-        !valid_slice(buffers.encrypted_input) || !valid_slice(buffers.handshake_output) ||
-        !valid_slice(buffers.record_output) ||
-        ranges_overlap(buffers.encrypted_input, buffers.handshake_output) ||
-        ranges_overlap(buffers.encrypted_input, buffers.record_output) ||
-        ranges_overlap(buffers.handshake_output, buffers.record_output)) {
+        stream->resolver_started || !port || !valid_server_name(server_name))
         return false;
-    }
-    if (!tls_stream_restore_buffers(stream)) {
-        return false;
-    }
+    if (!tls_stream_restore_buffers(stream)) return false;
     reset_value<TlsStream>(stream);
     network_connection_reset(&stream->connection);
     stream->server_name = server_name;
@@ -448,24 +355,15 @@ bool tls_stream_initialize_endpoint(TlsStream* stream, const wchar_t* server_nam
 TlsStreamEvent tls_stream_begin_connect(TlsStream* stream, NetworkLoop* loop) noexcept {
     if (!network_loop_ready(*loop) ||
         (stream->state != TlsStreamState::empty && stream->state != TlsStreamState::closed) ||
-        stream->outstanding_operations != 0 || stream->resolver.pending) {
+        stream->outstanding_operations != 0 || stream->resolver.pending)
         return invalid_event();
-    }
-    if (!tls_stream_restore_buffers(stream)) {
-        return failure(stream, TlsStreamError::capacity);
-    }
+    if (!tls_stream_restore_buffers(stream)) return failure(stream, TlsStreamError::capacity);
     // Empty the queue and keep the endpoint, buffers and state; reset everything else.
     byte_queue_clear(&stream->encrypted_input, true);
     clear_bytes(stream, static_cast<u32>(offsetof(TlsStream, encrypted_input)));
     network_connection_reset(&stream->connection);
     const TlsResult initialized = tls_client_initialize(&stream->tls, stream->server_name);
-    if (!initialized.ok() || stream->tls.maximum_token_bytes > stream->buffers.handshake_output.count) {
-        if (initialized.ok()) {
-            tls_client_release(&stream->tls);
-        }
-        return failure(stream, initialized.ok() ? TlsStreamError::capacity : TlsStreamError::tls, 0,
-                       initialized.native_status);
-    }
+    if (!initialized.ok()) return failure(stream, TlsStreamError::tls, 0, initialized.native_status);
     stream->tls_initialized = true;
     const NetworkResult resolving =
         network_resolver_start(loop, &stream->resolver, stream->server_name, stream->service);
@@ -478,23 +376,15 @@ TlsStreamEvent tls_stream_begin_connect(TlsStream* stream, NetworkLoop* loop) no
     return event(TlsStreamEventKind::waiting);
 }
 
+// Every caller writes a nonempty head, frame or file chunk.
 TlsStreamEvent tls_stream_start_write(TlsStream* stream, ConstSlice<ConstSlice<u8>> spans,
                                       TlsStreamCommitHandler commit_handler,
                                       void* callback_context) noexcept {
     if ((stream->state != TlsStreamState::ready && stream->state != TlsStreamState::duplex) ||
         stream->connection.send_pending || (!stream->duplex && stream->connection.receive_pending) ||
-        stream->send_data) {
+        stream->send_data)
         return invalid_event();
-    }
-    u32 nonempty = 0;
-    for (u32 index = 0; index < spans.count; ++index)
-        nonempty += spans[index].count != 0 ? 1u : 0u;
-    if (nonempty == 0) {
-        return invalid_event();
-    }
-    for (u32 index = 0; index < spans.count; ++index) {
-        stream->write_spans[index] = spans[index];
-    }
+    for (u32 index = 0; index < spans.count; ++index) stream->write_spans[index] = spans[index];
     stream->write_span_count = spans.count;
     stream->write_span_index = 0;
     stream->write_span_offset = 0;
@@ -508,9 +398,8 @@ TlsStreamEvent tls_stream_start_write(TlsStream* stream, ConstSlice<ConstSlice<u
 static TlsStreamEvent start_reader(TlsStream* stream, TlsStreamReadHandler read_handler, void* callback_context,
                                    bool duplex) noexcept {
     if (stream->state != TlsStreamState::ready ||
-        stream->connection.send_pending || stream->connection.receive_pending) {
+        stream->connection.send_pending || stream->connection.receive_pending)
         return invalid_event();
-    }
     stream->read_handler = read_handler;
     stream->read_context = callback_context;
     stream->duplex = duplex;
@@ -536,9 +425,8 @@ TlsStreamEvent tls_stream_resume_read(TlsStream* stream) noexcept {
     // Give the owner a chance to finish after acknowledging downstream output,
     // without waiting for another record or an HTTP keep-alive peer to close.
     const auto action = stream->read_handler(stream->read_context, {}, stream->paused_peer_closed);
-    if (action == TlsStreamReadAction::complete) {
+    if (action == TlsStreamReadAction::complete)
         return finish_completed_read(stream, stream->paused_peer_closed);
-    }
     if (action == TlsStreamReadAction::pause) {
         stream->state = TlsStreamState::read_paused;
         return event(TlsStreamEventKind::read_paused);
@@ -558,60 +446,33 @@ TlsStreamEvent tls_stream_handle_completion(TlsStream* stream, NetworkLoop* loop
                               completion.connection == &stream->connection;
     const bool owned_resolver =
         completion.kind == NetworkOperationKind::resolve && completion.resolver == &stream->resolver;
-    if (!owned_socket && !owned_resolver)
-        return event(TlsStreamEventKind::waiting);
-    if (owned_socket) {
-        stream->last_socket_recorded = true;
-        stream->last_socket_operation = completion.kind;
-        stream->last_socket_transferred = completion.transferred;
-        stream->last_socket_native_error = completion.native_error;
-        stream->last_socket_succeeded = completion.succeeded && !completion.stale;
-    }
-    if (owned_socket && stream->outstanding_operations != 0) {
-        --stream->outstanding_operations;
-    }
-    if (stream->state == TlsStreamState::closing) {
-        return finish_close(stream);
-    }
-    if (completion.kind == NetworkOperationKind::send && stream->handshake_send) {
-        stream->handshake_bytes_sent += completion.transferred;
-        if (stream->client_hello_pending)
-            stream->client_hello_bytes_sent += completion.transferred;
-    } else if (completion.kind == NetworkOperationKind::receive &&
-               stream->state == TlsStreamState::handshake) {
-        stream->handshake_bytes_received += completion.transferred;
-    }
+    if (!owned_socket && !owned_resolver) return event(TlsStreamEventKind::waiting);
+    if (owned_socket && stream->outstanding_operations != 0) --stream->outstanding_operations;
+    if (stream->state == TlsStreamState::closing) return finish_close(stream);
     if (completion.kind == NetworkOperationKind::resolve) {
         if (stream->state != TlsStreamState::resolving || completion.stale || !completion.succeeded ||
-            stream->resolver.address_count == 0) {
+            stream->resolver.address_count == 0)
             return failure(stream, TlsStreamError::resolve, static_cast<u32>(completion.native_error));
-        }
         stream->next_address = 0;
         stream->state = TlsStreamState::connecting;
-        if (!start_connect_candidate(stream, loop)) {
+        if (!start_connect_candidate(stream, loop))
             return failure(stream, TlsStreamError::connect, WSAEHOSTUNREACH);
-        }
         return event(TlsStreamEventKind::waiting);
     }
     if (completion.kind == NetworkOperationKind::connect) {
         if (stream->state != TlsStreamState::connecting || completion.stale || !completion.succeeded ||
             stream->connection.state != NetworkConnectionState::connected) {
             network_connection_close(&stream->connection);
-            if (start_connect_candidate(stream, loop)) {
-                return event(TlsStreamEventKind::waiting);
-            }
+            if (start_connect_candidate(stream, loop)) return event(TlsStreamEventKind::waiting);
             return failure(stream, TlsStreamError::connect, static_cast<u32>(completion.native_error));
         }
-        if (!release_resolver(stream)) {
-            return failure(stream, TlsStreamError::resolve);
-        }
+        if (!release_resolver(stream)) return failure(stream, TlsStreamError::resolve);
         stream->state = TlsStreamState::handshake;
         return drive_handshake(stream);
     }
     if (completion.kind == NetworkOperationKind::send) {
-        if (completion.stale || !completion.succeeded || completion.transferred == 0 || !stream->send_data) {
+        if (completion.stale || !completion.succeeded || completion.transferred == 0 || !stream->send_data)
             return failure(stream, TlsStreamError::send, static_cast<u32>(completion.native_error));
-        }
         stream->send_offset += completion.transferred;
         if (stream->handshake_send && stream->client_hello_pending &&
             stream->send_offset == stream->send_bytes) {
@@ -619,9 +480,8 @@ TlsStreamEvent tls_stream_handle_completion(TlsStream* stream, NetworkLoop* loop
             stream->client_hello_pending = false;
         }
         if (stream->send_offset < stream->send_bytes) {
-            if (!continue_send(stream)) {
+            if (!continue_send(stream))
                 return failure(stream, TlsStreamError::send, static_cast<u32>(network_last_error()));
-            }
             return event(TlsStreamEventKind::waiting);
         }
         // The buffer holds only the bytes that went on the wire: nothing to erase. start_send sets the other fields.
@@ -630,20 +490,17 @@ TlsStreamEvent tls_stream_handle_completion(TlsStream* stream, NetworkLoop* loop
             return stream->after_tls_send == TlsHandshakeState::complete_and_send ? ready(stream)
                                                                                   : drive_handshake(stream);
         }
-        if ((stream->state != TlsStreamState::writing && stream->state != TlsStreamState::duplex) ||
-            !commit_current_record(stream)) {
+        if (stream->state != TlsStreamState::writing && stream->state != TlsStreamState::duplex)
             return failure(stream, TlsStreamError::send);
-        }
+        commit_current_record(stream);
         return start_next_record(stream);
     }
-    if (completion.stale || !completion.succeeded) {
+    if (completion.stale || !completion.succeeded)
         return failure(stream, TlsStreamError::receive, static_cast<u32>(completion.native_error));
-    }
     if (completion.transferred == 0) {
         if ((stream->state != TlsStreamState::reading && stream->state != TlsStreamState::duplex) ||
-            !stream->read_handler) {
+            !stream->read_handler)
             return failure(stream, TlsStreamError::receive);
-        }
         if (stream->read_completed) {
             if (byte_queue_size(stream->encrypted_input)) return failure(stream, TlsStreamError::tls);
             return complete_read(stream, true);
@@ -657,31 +514,24 @@ TlsStreamEvent tls_stream_handle_completion(TlsStream* stream, NetworkLoop* loop
         return action == TlsStreamReadAction::complete ? complete_read(stream, true)
                                                        : failure(stream, TlsStreamError::receive);
     }
-    if (!byte_queue_produce(&stream->encrypted_input, completion.transferred)) {
+    if (!byte_queue_produce(&stream->encrypted_input, completion.transferred))
         return failure(stream, TlsStreamError::capacity);
-    }
-    if (stream->state == TlsStreamState::handshake) {
-        return drive_handshake(stream);
-    }
+    stream->input_written = maximum(stream->input_written, stream->encrypted_input.end);
+    if (stream->state == TlsStreamState::handshake) return drive_handshake(stream);
     if ((stream->state == TlsStreamState::reading || stream->state == TlsStreamState::duplex) &&
-        stream->read_handler) {
+        stream->read_handler)
         return drive_read(stream);
-    }
     return failure(stream, TlsStreamError::receive);
 }
 
 void tls_stream_close(TlsStream* stream) noexcept {
-    if (stream->state == TlsStreamState::closed) {
-        return;
-    }
+    if (stream->state == TlsStreamState::closed) return;
     if (stream->state == TlsStreamState::empty) {
         stream->state = TlsStreamState::closed;
         return;
     }
     stream->state = TlsStreamState::closing;
-    if (stream->resolver.pending) {
-        network_resolver_cancel(&stream->resolver);
-    }
+    if (stream->resolver.pending) network_resolver_cancel(&stream->resolver);
     network_connection_close(&stream->connection);
     release_tls(stream);
     // A closing or closed stream reads no write or read member: begin_connect and initialize reset them.
@@ -690,16 +540,14 @@ void tls_stream_close(TlsStream* stream) noexcept {
 
 bool tls_stream_drained(TlsStream* stream) noexcept {
     if ((stream->state != TlsStreamState::closing && stream->state != TlsStreamState::closed) ||
-        stream->outstanding_operations != 0 || stream->resolver.pending) {
+        stream->outstanding_operations != 0 || stream->resolver.pending)
         return false;
-    }
     return stream->state == TlsStreamState::closed ||
            finish_close(stream).kind == TlsStreamEventKind::drained;
 }
 
 bool tls_stream_restore_buffers(TlsStream* stream) noexcept {
-    if (!stream->buffers_released)
-        return true;
+    if (!stream->buffers_released) return true;
     if (!commit_buffer(stream->buffers.encrypted_input) || !commit_buffer(stream->buffers.handshake_output) ||
         !commit_buffer(stream->buffers.record_output))
         return false;

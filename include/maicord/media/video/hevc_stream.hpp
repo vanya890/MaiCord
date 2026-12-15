@@ -56,11 +56,7 @@ struct HevcStreamScanner {
     H264Nal pending;
     bool has_pending;
 };
-enum class HevcScanStatus : u8 {
-    end,
-    picture,
-    damaged
-};
+enum class HevcScanStatus : u8 { end, picture, damaged };
 inline HevcStreamScanner hevc_stream_scanner(ConstSlice<u8> annexb) noexcept {
     return {{annexb, 0}, {}, false};
 }
@@ -81,12 +77,11 @@ struct HevcStreamState {
     u8 max_buffering, reorder;
     u8 surfaces; // Allocated by the GPU layer; 0 before the first IRAP.
     bool active, waiting, skip_rasl, drain, unsupported;
-    u32 decoded, dropped, damaged, gaps;
+    u32 decoded, damaged, gaps;
 };
-// Waits for an IRAP without forgetting parameter sets.
+// Waits for an IRAP without forgetting parameter sets. Also the response to damaged or rejected input while
+// decoding: the picture is dropped.
 void hevc_stream_reset(HevcStreamState* state) noexcept;
-// Damaged or rejected input while decoding: drop it and wait for an IRAP.
-void hevc_stream_lost(HevcStreamState* state) noexcept;
 
 enum class HevcStreamAction : u8 {
     decode,           // Drain outputs, reinitialize if asked, submit, then commit.

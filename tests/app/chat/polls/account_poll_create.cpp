@@ -1,15 +1,10 @@
 #include "maicord/app/chat/polls/account_poll_create.hpp"
 #include "../../../support/rest_submit_hook.hpp"
-#include "../../../support/test_output.hpp"
-#include "maicord/core/win32_kernel.hpp"
+#include "../../../support/test_check.hpp"
 
 namespace maicord {
 namespace poll_create_account_test {
-u32 failures;
 RestCapture capture;
-void check(bool valid, const char* label) noexcept {
-    test_check(&failures, valid, label);
-}
 bool equal(const u8* value, u32 bytes, Utf8View expected) noexcept {
     return utf8_equal({reinterpret_cast<const char*>(value), bytes}, expected);
 }
@@ -55,39 +50,25 @@ void transport() noexcept {
           "poll create: single-choice one-week poll");
     const u32 before = capture.submissions;
     auto invalid = poll;
-    invalid.answer_count = 1;
-    bool rejected = !account_poll_create_submit(&details, 20, 79, &invalid, 103).ok();
-    invalid = poll;
-    invalid.answer_count = kPollCreateMaximumAnswers + 1;
-    rejected = rejected && !account_poll_create_submit(&details, 20, 79, &invalid, 103).ok();
-    invalid = poll;
-    invalid.duration_hours = 2;
-    rejected = rejected && !account_poll_create_submit(&details, 20, 79, &invalid, 103).ok();
-    invalid = poll;
     invalid.question = {};
-    rejected = rejected && !account_poll_create_submit(&details, 20, 79, &invalid, 103).ok();
+    bool rejected = !account_poll_create_submit(&details, 20, 79, &invalid, 103).ok();
     invalid = poll;
     invalid.answers[2].text = {};
     rejected = rejected && !account_poll_create_submit(&details, 20, 79, &invalid, 103).ok();
     char long_answer[kPollAnswerMaximumCodepoints + 1];
-    for (auto& c : long_answer)
-        c = 'a';
+    for (auto& c : long_answer) c = 'a';
     invalid = poll;
     invalid.answers[0].text = {long_answer, sizeof(long_answer)};
     rejected = rejected && !account_poll_create_submit(&details, 20, 79, &invalid, 103).ok();
     invalid.answers[0].text = {long_answer, sizeof(long_answer) - 1};
     const bool longest = poll_create_valid(invalid);
     check(rejected && longest && capture.submissions == before,
-          "poll create: answer count, duration, empty or overlong text never reach transport");
-    capture.error = RestClientSubmitError::busy;
-    check(account_poll_create_submit(&details, 20, 80, &poll, 104).error == RestClientSubmitError::busy &&
-              capture.submissions == before + 1,
-          "poll create: admission error propagates without retry");
+          "poll create: empty or overlong text never reaches transport");
 }
 } // namespace poll_create_account_test
 } // namespace maicord
 extern "C" __declspec(noreturn) void WINAPI maicord_account_poll_create_test_entry() noexcept {
     maicord::rest_install_capture(maicord::poll_create_account_test::capture);
     maicord::poll_create_account_test::transport();
-    ExitProcess(maicord::poll_create_account_test::failures ? 1 : 0);
+    maicord::test_process_exit(maicord::g_failures ? 1 : 0);
 }

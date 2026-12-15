@@ -4,7 +4,7 @@
 namespace maicord {
 // MLS SHA256 ExpandWithLabel (RFC 9420), streamed without concatenating the
 // label/context. Both lengths use canonical MLS variable integers, not TLS 1.3
-// one-byte lengths. Output.count is the requested size, at most 8160.
+// one-byte lengths. Output.count is the requested size, at most 32 (one hash block).
 KdfResult mls_expand_label(KdfSha256Workspace& workspace, ConstSlice<u8> secret, ConstSlice<u8> label,
                            ConstSlice<u8> context, Slice<u8> output) noexcept;
 // Stateless atomic ratchet step. DAVE uses only the key, so the unused MLS
@@ -20,4 +20,4 @@ KdfResult mls_expand_label(KdfSha256Workspace& workspace, ConstSlice<u8> secret,
 // initial exported seed to its sender/MLS epoch.
 KdfResult dave_ratchet_step(KdfSha256Workspace& workspace, ConstSlice<u8> seed, u32 generation, u8* key,
                             u8* next_secret) noexcept;
-} // namespace maicord
+}

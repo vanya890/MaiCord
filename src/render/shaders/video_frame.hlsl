@@ -1,19 +1,15 @@
 // One-slice array views: decoder arrays are read in place.
 Texture2DArray<float> Luma : register(t0);
 Texture2DArray<float2> Chroma : register(t1);
-#define PLANE_TEXEL(position) int4(position, 0, 0)
 RWTexture2D<unorm float4> Target : register(u0);
 
 cbuffer VideoConstants : register(b0) {
     uint2 Source;
     uint2 Size;
     uint2 Destination;
-    int YScale;
-    int YOffset;
-    int RedCr;
-    int GreenCb;
-    int GreenCr;
-    int BlueCb;
+    // The conversion's coefficients for samples and output in 0..1: YScale, Bias (the luma offset's share), RedCr,
+    // -GreenCb, -GreenCr and BlueCb (VideoConstants).
+    float YScale, Bias, RedCr, GreenCb, GreenCr, BlueCb;
     // Integer box reduction; Size is the reduced extent and Visible the
     // cropped source extent that bounds every Step x Step block.
     uint Step;
@@ -32,18 +28,15 @@ cbuffer VideoConstants : register(b0) {
     uint Lanes;
 };
 
-// The integer conversion clamp(((Y - YOffset) * YScale + terms + 128) >> 8, 0, 255) in float32: every term is an
-// integer below 2^18 and the shift a division by 256, so each step is exact. A chroma texel's share is
-// pre-divided by 256 and shared by its luma samples.
+// RGB = saturate(YScale Y + Bias + the chroma terms); the unorm target rounds. A chroma texel's share is shared by its
+// luma samples.
 float3 chroma_terms(uint2 texel) {
-    const float2 uv = round(Chroma.Load(PLANE_TEXEL(texel)) * 255.0) - 128.0;
-    const float3 terms = float3(RedCr * uv.y, -GreenCb * uv.x - GreenCr * uv.y, BlueCb * uv.x);
-    return (terms + float(128 - YOffset * YScale)) * (1.0 / 256.0);
+    const float2 uv = Chroma.Load(int4(texel, 0, 0)) - 128.0 / 255.0;
+    return float3(RedCr * uv.y, GreenCb * uv.x + GreenCr * uv.y, BlueCb * uv.x) + Bias;
 }
 
 float3 convert(uint2 position, float3 terms) {
-    const float luma = Luma.Load(PLANE_TEXEL(position));
-    return clamp(floor(round(luma * 255.0) * (YScale * (1.0 / 256.0)) + terms), 0.0, 255.0);
+    return saturate(Luma.Load(int4(position, 0, 0)) * YScale + terms);
 }
 
 // Written pixel -> unrotated (reduced) source pixel.
@@ -99,13 +92,13 @@ float3 block_quads(uint2 first, uint2 last, uint y0, uint stride) {
 
 void store_average(uint2 written, float3 sum, uint2 first, uint2 last) {
     const uint2 count = last - first;
-    Target[Destination + written] = float4(sum / (255.0 * count.x * count.y), 1.0);
+    Target[Destination + written] = float4(sum / (count.x * count.y), 1.0);
 }
 
 groupshared float3 Partial[64];
 
 // Poster thumbnails and small tiles average Step x Step blocks, clipped at the visible edge; each RGB value is
-// clamped before the sum. All sums are integers that fit in float32, so their order is free.
+// clamped before the sum.
 [numthreads(8, 8, 1)]
 void cs_main(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint index : SV_GroupIndex) {
     const uint2 written_extent = (Rotation & 1) ? Size.yx : Size;
@@ -134,7 +127,7 @@ void cs_main(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint inde
     const uint2 pixel = source_pixel(id.xy);
     if (Step <= 1) {
         const uint2 p = Source + pixel;
-        Target[Destination + id.xy] = float4(convert(p, chroma_terms(p / 2)) / 255.0, 1.0);
+        Target[Destination + id.xy] = float4(convert(p, chroma_terms(p / 2)), 1.0);
         return;
     }
     const uint2 first = pixel * Step;

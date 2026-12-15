@@ -39,10 +39,9 @@ struct SfntGsubLookupStorage {Slice<SfntGsubExecutableSubtable> subtables;Slice<
 // visited directory entries.
 SfntStatus sfnt_gsub_lookup_requirements(const SfntLayout&,u16,SfntGsubProgramRequirements*,u32 directory_limit=1000000) noexcept;
 SfntStatus sfnt_gsub_prepare_lookup(const SfntLayout&,u16,const SfntGdef&,u32 glyph_limit,
-    SfntGsubLookupStorage,SfntGsubExecutableLookup*,u32 payload_work_limit=1000000,u32 directory_limit=1000000,
-    bool ignore_empty_sequences=false,bool ignore_unreachable_single_substitutions=false) noexcept;
-// The final compatibility option accepts a type-1 subtable only if it validates
-// in the complete 16-bit glyph space and every covered input is outside the
+    SfntGsubLookupStorage,SfntGsubExecutableLookup*,u32 payload_work_limit=1000000,u32 directory_limit=1000000) noexcept;
+// A type-1 subtable that fails validation is still accepted if it validates in
+// the complete 16-bit glyph space and every covered input is outside the
 // font's actual glyph range. Its prepared coverage is empty: no valid input can
 // reach its replacements. Reachable invalid outputs and malformed/truncated
 // payloads remain errors. Both validation attempts consume the shared budget.
@@ -59,9 +58,9 @@ struct SfntGsubExecutionScratch {
 struct SfntGsubExecutionLimits {u64 operations;u32 match_work;};
 // operations is shared across scheduling, matches, copies and rebasing; match_work
 // also caps an individual match. These are work units, not CPU timings.
-struct SfntGsubExecutionResult {u64 operations,edits,moved_records;u32 input_end,max_depth;};
+struct SfntGsubExecutionResult {u64 operations,edits;u32 input_end;};
 static_assert(sizeof(SfntGsubExecutableSubtable)==64 && sizeof(SfntGsubExecutableLookup)==64 && sizeof(SfntGsubProgram)==96);
-static_assert(sizeof(SfntGsubExecutionFrame)==32 && sizeof(SfntGsubExecutionResult)==32);
+static_assert(sizeof(SfntGsubExecutionFrame)==32 && sizeof(SfntGsubExecutionResult)==24);
 // Execute one caller-selected lookup over [start,input_end), in logical order
 // (type 8 visits positions in reverse). alternate is zero-based. No heap or C++
 // recursion. Scratch arrays must be disjoint from each other, buffer storage and
@@ -89,7 +88,7 @@ static_assert(sizeof(SfntGsubExecutionFrame)==32 && sizeof(SfntGsubExecutionResu
 // run of glyphs whose sources lie between one start and the next (HarfBuzz
 // per-syllable lookups). Lookaround still crosses segments.
 SfntStatus sfnt_gsub_execute_lookup(const SfntGsubProgram& program,u16 lookup,SfntGlyphBuffer* buffer,
-                                   u32 start,u32 input_end,u32 alternate,SfntGsubExecutionScratch scratch,
+                                   u32 start,u32 input_end,u32 alternate,const SfntGsubExecutionScratch& scratch,
                                    SfntGsubExecutionLimits limits,SfntGsubExecutionResult* output,
                                    SfntClusterMap* clusters,SfntComponentForest* components,u8 feature_mask,
                                    ConstSlice<u32> segments) noexcept;

@@ -3,6 +3,7 @@
 #include "maicord/core/memory.hpp"
 #include "../../support/test_output.hpp"
 #include "maicord/protocol/voice/media_events.hpp"
+#include "maicord/protocol/voice/rtcp_sender.hpp"
 
 namespace maicord {
 namespace {
@@ -31,8 +32,7 @@ void framing(Check check) noexcept {
                     packet[base + 3] = static_cast<u8>(extension - 1);
                 }
                 const u32 bytes = clear + ext_bytes + 3 + padding;
-                if (padding)
-                    packet[bytes - 1] = static_cast<u8>(padding);
+                if (padding) packet[bytes - 1] = static_cast<u8>(padding);
                 MediaPacketLayout layout{};
                 check(media_packet_plaintext({packet, bytes}, &layout) && layout.clear_bytes == clear &&
                           layout.extension_bytes == ext_bytes &&
@@ -59,8 +59,8 @@ void framing(Check check) noexcept {
         "80c9000201020304",                         // RTCP declared length exceeds packet.
         "80c900010102030480c90002",                 // Truncated compound member.
         "a0c90002010203040000000480c9000101020304", // Non-final padding.
-        "a0c900020102030400000003",                 // Non-word RTCP padding.
-        "a0c9000100000004"                          // Padding would cover the first clear SSRC.
+        "a0c9000100000004",                         // Padding would cover the first clear SSRC.
+        "a0c9000201020304000000ff"                  // Padding beyond the packet's body.
     };
     for (const char* text : invalid) {
         const u32 bytes = test_unhex(text, packet);
@@ -69,17 +69,27 @@ void framing(Check check) noexcept {
         check(!media_packet_plaintext({packet, bytes}, &layout) && layout.ssrc == 123,
               "media framing rejects malformed RTP/RTCP without publishing metadata");
     }
+    // The stream server's transport-wide feedback to a Go Live sender, as libwebrtc writes it: the P bit, and 1 to 3
+    // padding bytes that end the last delta on a word.
+    const char* feedback[]{"afcd000500000001000000c89c400001000010072001" "04" "01",
+                           "afcd000600000001000000c89c400002000010074002" "00040004" "0002",
+                           "afcd000600000001000000c89c400003000010072003" "040404" "000003"};
+    for (u32 padding = 1; padding != 4; ++padding) {
+        const u32 bytes = test_unhex(feedback[padding - 1], packet);
+        MediaPacketLayout layout{};
+        check(media_packet_plaintext({packet, bytes}, &layout) && layout.kind == MediaPacketKind::rtcp &&
+                  layout.padded && layout.padding_bytes == padding,
+              "RTCP framing takes transport-wide feedback padded with 1 to 3 bytes");
+    }
 }
 
 void vectors(Check check, u32 mode) noexcept {
     u8 secret[32], plain[128], expected[160], output[192], opened[192];
-    for (u32 i = 0; i != 32; ++i)
-        secret[i] = static_cast<u8>(i);
+    for (u32 i = 0; i != 32; ++i) secret[i] = static_cast<u8>(i);
     VoicePacketCrypto crypto{};
     check(voice_packet_initialize(&crypto, 7, mode, {secret, 32}).ok(),
           "voice packet cipher initialization");
-    if (!crypto.generation)
-        return;
+    if (!crypto.generation) return;
     for (const auto& vector : packet_vectors) {
         const u32 plain_bytes = test_unhex(vector.plain, plain);
         const u32 wire_bytes =
@@ -87,7 +97,7 @@ void vectors(Check check, u32 mode) noexcept {
         crypto.next_nonce = vector.counter; // Public test counter ranges include final legal values.
         memset(output, 0xa5, sizeof(output));
         const auto sealed = voice_packet_seal(crypto, 7, {plain, plain_bytes}, {output, sizeof(output)});
-        check(sealed.ok() && sealed.bytes == wire_bytes && sealed.nonce == vector.counter &&
+        check(sealed.ok() && sealed.bytes == wire_bytes &&
                   sealed.layout.clear_bytes == vector.clear_bytes &&
                   bytes_equal(output, expected, wire_bytes) &&
                   test_filled(output + wire_bytes, sizeof(output) - wire_bytes, 0xa5) &&
@@ -95,7 +105,7 @@ void vectors(Check check, u32 mode) noexcept {
               "voice RTP/RTCP packet matches independent OpenSSL/libsodium wire fixture");
         memset(opened, 0xa5, sizeof(opened));
         const auto decoded = voice_packet_open(crypto, 7, {expected, wire_bytes}, {opened, sizeof(opened)});
-        check(decoded.ok() && decoded.bytes == plain_bytes && decoded.nonce == vector.counter &&
+        check(decoded.ok() && decoded.bytes == plain_bytes &&
                   decoded.layout.clear_bytes == vector.clear_bytes &&
                   bytes_equal(opened, plain, plain_bytes) &&
                   test_filled(opened + plain_bytes, sizeof(opened) - plain_bytes, 0xa5) &&
@@ -109,12 +119,11 @@ void vectors(Check check, u32 mode) noexcept {
         check(voice_packet_open(crypto, 7, {output, wire_bytes}, {output, sizeof(output)}).ok() &&
                   bytes_equal(output, plain, plain_bytes),
               "voice packet supports exact in-place decryption");
-        // Every clear-header, encrypted-body, tag and nonce byte is protected.
         for (u32 i = 0; i != wire_bytes; ++i) {
             expected[i] ^= 1;
             memset(opened, 0xa5, sizeof(opened));
             const auto bad = voice_packet_open(crypto, 7, {expected, wire_bytes}, {opened, sizeof(opened)});
-            check(!bad.ok() && !bad.bytes && !bad.nonce && !bad.layout.ssrc &&
+            check(!bad.ok() && !bad.bytes && !bad.layout.ssrc &&
                       test_filled(opened + plain_bytes, sizeof(opened) - plain_bytes, 0xa5),
                   "voice packet rejects alteration anywhere without publishing authenticated metadata");
             if (bad.error == VoicePacketError::crypto)
@@ -139,8 +148,7 @@ void lifecycle(Check check, u32 mode) noexcept {
     VoicePacketCrypto crypto{};
     check(voice_packet_initialize(&crypto, 11, mode, {secret, 32}).ok(),
           "voice lifecycle cipher initialization");
-    if (!crypto.generation)
-        return;
+    if (!crypto.generation) return;
     const u32 bytes = test_unhex(packet_vectors[1].plain, plain);
     memset(packet, 0xa5, sizeof(packet));
     check(voice_packet_seal(crypto, 10, {plain, bytes}, {packet, sizeof(packet)}).error ==
@@ -159,7 +167,7 @@ void lifecycle(Check check, u32 mode) noexcept {
     plain[0] ^= 0x40;
     copy_bytes(packet, plain, bytes);
     const auto sealed = voice_packet_seal(crypto, 11, {packet, bytes}, {packet, sizeof(packet)});
-    check(sealed.ok() && sealed.nonce == 0 && crypto.next_nonce == 1,
+    check(sealed.ok() && crypto.next_nonce == 1,
           "voice seal supports exact in-place output");
     memset(opened, 0xa5, sizeof(opened));
     check(voice_packet_open(crypto, 10, {packet, sealed.bytes}, {opened, sizeof(opened)}).error ==
@@ -172,7 +180,7 @@ void lifecycle(Check check, u32 mode) noexcept {
           "voice open short output remains untouched");
     const u32 rtcp_bytes = test_unhex(packet_vectors[4].plain, plain);
     const auto rtcp = voice_packet_seal(crypto, 11, {plain, rtcp_bytes}, {opened, sizeof(opened)});
-    check(rtcp.ok() && rtcp.nonce == 1 && crypto.next_nonce == 2,
+    check(rtcp.ok() && crypto.next_nonce == 2,
           "RTP and RTCP consume one shared per-key transport nonce sequence");
     // Force the underlying key unavailable after packet setup. Reservation must
     // still be consumed; it cannot be recycled after a failed crypto operation.
@@ -198,8 +206,7 @@ void authenticated_malformed(Check check) noexcept {
     VoicePacketCrypto crypto{};
     check(voice_packet_initialize(&crypto, 1, voice_transport_aes256_gcm_rtpsize, {secret, 32}).ok(),
           "authenticated malformed fixture initialization");
-    if (!crypto.generation)
-        return;
+    if (!crypto.generation) return;
     check(aes_gcm_encrypt(crypto.aes, {nonce, 12}, {packet, 12}, {packet + 12, bytes - 12},
                           {packet + 12, bytes - 12}, {packet + bytes, 16})
               .ok(),
@@ -215,6 +222,37 @@ void authenticated_malformed(Check check) noexcept {
           "authenticated malformed in-place packet is erased");
     voice_packet_release(&crypto);
 }
+
+void server_feedback(Check check) noexcept {
+    u8 secret[32]{}, plain[32], packet[64]{}, opened[64];
+    const u32 bytes = test_unhex("afcd000500000001000000c89c400001000010072001" "04" "01", plain);
+    VoicePacketCrypto crypto{};
+    check(voice_packet_initialize(&crypto, 1, voice_transport_aes256_gcm_rtpsize, {secret, 32}).ok(),
+          "server feedback fixture initialization");
+    if (!crypto.generation) return;
+    const auto sealed = voice_packet_seal(crypto, 1, {plain, bytes}, {packet, sizeof(packet)});
+    const auto result = voice_packet_open(crypto, 1, {packet, sealed.bytes}, {opened, sizeof(opened)});
+    struct Seen {
+        u32 count;
+        u16 sequence;
+        bool received;
+    } seen{};
+    RtcpFeedbackVisitor visitor{};
+    visitor.context = &seen;
+    visitor.transport = +[](void* context, const RtcpTransportFeedback& feedback) noexcept {
+        auto& s = *static_cast<Seen*>(context);
+        s.count += feedback.ticks.count;
+        if (feedback.ticks.count) {
+            s.sequence = feedback.base;
+            s.received = feedback.ticks[0] != kRtcpTransportLost;
+        }
+    };
+    if (result.ok()) rtcp_read_feedback({opened, result.bytes}, visitor);
+    check(result.ok() && result.bytes == bytes && result.layout.kind == MediaPacketKind::rtcp && seen.count == 1 &&
+              seen.sequence == 40000 && seen.received,
+          "the stream server's padded transport-wide feedback opens and reaches the sender's feedback reader");
+    voice_packet_release(&crypto);
+}
 } // namespace
 
 void test_voice_packet_crypto(Check check) noexcept {
@@ -224,5 +262,6 @@ void test_voice_packet_crypto(Check check) noexcept {
     vectors(check, voice_transport_xchacha20_poly1305_rtpsize);
     lifecycle(check, voice_transport_xchacha20_poly1305_rtpsize);
     authenticated_malformed(check);
+    server_feedback(check);
 }
 } // namespace maicord

@@ -45,9 +45,7 @@ namespace {
 
 // The answer without a hook: a refusal.
 template <typename Result>
-Result unavailable() noexcept {
-    return {};
-}
+Result unavailable() noexcept { return {}; }
 template <>
 RestClientSubmitResult unavailable<RestClientSubmitResult>() noexcept {
     return {RestClientSubmitError::invalid_input};
@@ -146,6 +144,17 @@ bool account_module_guild_subscribe(void* instance, const GatewayGuildSubscripti
 GatewayStateRecoveryResult account_module_gateway_refresh(void* instance) noexcept {
     return run<GatewayStateRecoveryResult>(g_account_fake.gateway_refresh, instance);
 }
+#if defined(MAICORD_ACCOUNT_IMAGE)
+bool account_module_gateway_session(void* instance, GatewayUserSessionSnapshot* session) noexcept {
+    return run<bool>(g_account_fake.gateway_session, instance, session);
+}
+bool account_module_gateway_connect_now(void* instance) noexcept {
+    return run<bool>(g_account_fake.gateway_connect_now, instance);
+}
+void account_module_gateway_park(void* instance) noexcept {
+    if (g_account_fake.gateway_park) g_account_fake.gateway_park(instance);
+}
+#endif
 RestClientSubmitResult account_module_private_conversation(void* instance, PrivateConversationOperation operation,
                                                            u64 id, u64 request_id) noexcept {
     return run<RestClientSubmitResult>(g_account_fake.private_conversation, instance, operation, id, request_id);
@@ -344,17 +353,9 @@ SecureBufferResult account_module_login_copy_browser_url(void* instance, u64 gen
 GatewayClientSelfStatusSnapshot account_module_self_status_snapshot(void* instance) noexcept {
     return run<GatewayClientSelfStatusSnapshot>(g_account_fake.self_status_snapshot, instance);
 }
-RestClientSubmitResult account_module_self_status_submit(void* instance, u64 profile_id, u64 self_user_id,
-                                                         SelfStatusSettingsOperation operation,
-                                                         GatewayUserStatus status, u64 request_id,
-                                                         u64 unix_now_ms) noexcept {
-    return run<RestClientSubmitResult>(g_account_fake.self_status_submit, instance, profile_id, self_user_id,
-        operation, status, request_id, unix_now_ms);
-}
-bool account_module_self_status_complete(void* instance, u64 profile_id, u64 self_user_id, u64 request_id,
-                                         const RestClientResponse* response, Utf8View argument) noexcept {
-    return run<bool>(g_account_fake.self_status_complete, instance, profile_id, self_user_id, request_id, response,
-        argument);
+bool account_module_self_status_observe(void* instance, u64 profile_id, u64 self_user_id,
+                                        ConstSlice<u8> group) noexcept {
+    return run<bool>(g_account_fake.self_status_observe, instance, profile_id, self_user_id, group);
 }
 RestClientSubmitResult account_module_media_catalog(void* instance, AccountMediaCatalogOperation operation,
                                                     const MediaCatalogQuery* query, u64 request_id) noexcept {
@@ -365,9 +366,9 @@ AccountMediaRequestResult account_module_catalog_preview_request(void* instance,
                                                                  u64 value, u64 value2) noexcept {
     return run<AccountMediaRequestResult>(g_account_fake.catalog_preview_request, instance, request, value, value2);
 }
-RestClientSubmitResult account_module_gif_favorites(void* instance, AccountGifFavoritesOperation operation,
-                                                    ConstSlice<u8> patch_json, u64 request_id) noexcept {
-    return run<RestClientSubmitResult>(g_account_fake.gif_favorites, instance, operation, patch_json, request_id);
+RestClientSubmitResult account_module_frecency_settings(void* instance, AccountGifFavoritesOperation operation,
+                                                        ConstSlice<u8> patch_json, u64 request_id) noexcept {
+    return run<RestClientSubmitResult>(g_account_fake.frecency_settings, instance, operation, patch_json, request_id);
 }
 RestClientSubmitResult account_module_channel_overview(void* instance, ChannelOverviewOperation operation,
                                                        u64 channel_id, const ChannelOverviewPatch* patch,
@@ -465,10 +466,6 @@ RestClientSubmitResult account_module_guild_invite(void* instance, const GuildIn
                                                    u64 request_id) noexcept {
     return run<RestClientSubmitResult>(g_account_fake.guild_invite, instance, request, request_id);
 }
-RestClientSubmitResult account_module_emoji_preferences(void* instance, AccountGifFavoritesOperation operation,
-                                                        ConstSlice<u8> patch_json, u64 request_id) noexcept {
-    return run<RestClientSubmitResult>(g_account_fake.emoji_preferences, instance, operation, patch_json, request_id);
-}
 RestClientSubmitResult account_module_account_settings(void* instance, const AccountSettingsRequest* request,
                                                        u64 request_id) noexcept {
     return run<RestClientSubmitResult>(g_account_fake.account_settings, instance, request, request_id);
@@ -485,14 +482,20 @@ RestClientSubmitResult account_module_private_channel(void* instance, const Priv
                                                       u64 request_id) noexcept {
     return run<RestClientSubmitResult>(g_account_fake.private_channel, instance, request, request_id);
 }
-bool account_module_custom_status_snapshot(void* instance, SelfCustomStatus* status) noexcept {
-    return run<bool>(g_account_fake.custom_status_snapshot, instance, status);
+#if defined(MAICORD_TOUCH_SHELL)
+RestClientSubmitResult account_module_preload_messages(void* instance, const PreloadMessagesRequest* request,
+                                                       u64 request_id) noexcept {
+    return run<RestClientSubmitResult>(g_account_fake.preload_messages, instance, request, request_id);
 }
-RestClientSubmitResult account_module_custom_status_submit(void* instance, u64 profile_id, u64 self_user_id,
-                                                           const SelfCustomStatus* status, u64 request_id) noexcept {
-    return run<RestClientSubmitResult>(g_account_fake.custom_status_submit, instance, profile_id, self_user_id,
-        status, request_id);
+RestClientSubmitResult account_module_remote_auth(void* instance, const RemoteAuthMobileRequest* request,
+                                                  u64 request_id) noexcept {
+    return run<RestClientSubmitResult>(g_account_fake.remote_auth, instance, request, request_id);
 }
+RestClientSubmitResult account_module_saved_messages(void* instance, const SavedMessagesRequest* request,
+                                                     u64 request_id) noexcept {
+    return run<RestClientSubmitResult>(g_account_fake.saved_messages, instance, request, request_id);
+}
+#endif
 RestClientSubmitResult account_module_guild_settings(void* instance, const UserGuildSettingsPatch* request,
                                                      u64 request_id) noexcept {
     return run<RestClientSubmitResult>(g_account_fake.guild_settings, instance, request, request_id);
@@ -549,11 +552,6 @@ bool account_module_local_presence(void* instance, const GatewayLocalPresence* p
                                    GatewayActivitySharing* sharing) noexcept {
     return run<bool>(g_account_fake.local_presence, instance, presence, sharing);
 }
-RestClientSubmitResult account_module_activity_sharing(void* instance, u64 profile_id, u64 self_user_id, bool share,
-                                                       u64 request_id) noexcept {
-    return run<RestClientSubmitResult>(g_account_fake.activity_sharing, instance, profile_id, self_user_id, share,
-        request_id);
-}
 RestClientSubmitResult account_module_soundboard(void* instance, const SoundboardRequest* request,
                                                  u64 request_id) noexcept {
     return run<RestClientSubmitResult>(g_account_fake.soundboard, instance, request, request_id);
@@ -577,8 +575,7 @@ RestClientSubmitResult account_module_guild_moderation(void* instance, const Gui
     return run<RestClientSubmitResult>(g_account_fake.guild_moderation, instance, request, request_id);
 }
 void account_module_guild_members_query_cancel(void* instance) noexcept {
-    if (g_account_fake.guild_members_query_cancel)
-        g_account_fake.guild_members_query_cancel(instance);
+    if (g_account_fake.guild_members_query_cancel) g_account_fake.guild_members_query_cancel(instance);
 }
 bool account_module_channel_info(void* instance, u64 guild_id) noexcept {
     return run<bool>(g_account_fake.channel_info, instance, guild_id);
@@ -589,15 +586,16 @@ AccountMediaRequestResult account_module_collection_title(void* instance,
     return run<AccountMediaRequestResult>(g_account_fake.collection_title, instance, request, title);
 }
 void account_module_client_focus(void* instance, bool focused) noexcept {
-    if (g_account_fake.client_focus)
-        g_account_fake.client_focus(instance, focused);
+    if (g_account_fake.client_focus) g_account_fake.client_focus(instance, focused);
 }
 HANDLE account_module_voice_video_notification(void* instance) noexcept {
     return run<HANDLE>(g_account_fake.voice_video_notification, instance);
 }
 void account_module_media_vp8_cpu(void* instance, bool on_cpu) noexcept {
-    if (g_account_fake.media_vp8_cpu)
-        g_account_fake.media_vp8_cpu(instance, on_cpu);
+    if (g_account_fake.media_vp8_cpu) g_account_fake.media_vp8_cpu(instance, on_cpu);
+}
+void account_module_media_release_videos(void* instance) noexcept {
+    if (g_account_fake.media_release_videos) g_account_fake.media_release_videos(instance);
 }
 RestClientSubmitResult account_module_guild_automation(void* instance, const GuildAutomationRequest* request,
                                                        u64 request_id) noexcept {
@@ -615,5 +613,19 @@ bool account_module_go_live_snapshot(void* instance, GoLiveSnapshot* snapshot) n
 bool account_module_go_live_preview(void* instance, VideoStreamFrame* frame) noexcept {
     return run<bool>(g_account_fake.go_live_preview, instance, frame);
 }
+#if defined(MAICORD_CAMERA_SEND)
+bool account_module_camera(void* instance, AccountCamera command) noexcept {
+    return run<bool>(g_account_fake.camera, instance, command);
+}
+u8 account_module_camera_state(void* instance) noexcept {
+    return run<u8>(g_account_fake.camera_state, instance);
+}
+bool account_module_camera_preview(void* instance, VideoStreamFrame* frame) noexcept {
+    return run<bool>(g_account_fake.camera_preview, instance, frame);
+}
+AccountCameraZoom account_module_camera_zoom(void* instance, float ratio) noexcept {
+    return run<AccountCameraZoom>(g_account_fake.camera_zoom, instance, ratio);
+}
+#endif
 
 } // namespace maicord

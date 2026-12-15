@@ -2,9 +2,8 @@
 // The package is read whole while its SHA-256 is taken, gunzipped (gzip_inflate checks the CRC-32 and the size) into
 // anonymous pages and walked as a tar; the program, fonts/ and licenses/ of its directory are written into a new stage
 // directory, and the program is read back from disk and held through a read-only descriptor. The Windows package.cpp
-// does the same for a one-member zip: every check before any output, the sealed handle, a failure that leaves nothing.
+// does the same for a one-member zip, streamed into the stage in one pass: the sealed handle, a failure that leaves nothing.
 #include "maicord/app/update/package.hpp"
-#include "../package_admission.hpp"
 #include "maicord/core/byte_order.hpp"
 #include "maicord/core/memory.hpp"
 #include "maicord/core/virtual_memory.hpp"
@@ -18,12 +17,14 @@
 namespace maicord {
 namespace {
 
-using package_detail::file_owner;
-using package_detail::refused;
+UpdatePackageResult refused(UpdatePackageError error) noexcept {
+    UpdatePackageResult result{};
+    result.error = error;
+    return result;
+}
 
 constexpr u32 kTarBlock = 512;
 constexpr u32 kPathCharacters = kUpdateArtifactMaximumPathCharacters + 1 + 16 + kUpdatePackageMaximumNameBytes + 1;
-constexpr u32 kIoChunkBytes = 1u << 20;
 constexpr u32 kDirectoryMode = 0755, kProgramMode = 0755, kDataMode = 0644;
 constexpr u32 kExtensionBytes = 7; // ".tar.gz"
 
@@ -43,64 +44,12 @@ struct Layout {
     u32 count;
 };
 
-struct Failure {
-    UpdatePackageResult result;
-    bool fail(UpdatePackageError error, DWORD native = 0, i32 crypto = 0) noexcept {
-        result.error = error; result.native_error = native; result.crypto_status = crypto;
-        return false;
-    }
-};
-
-// Zeroed pages, released when the owner leaves its scope.
-struct Pages {
-    u8* data = nullptr;
-    usize bytes = 0;
-    bool allocate(u64 count) noexcept {
-        bytes = static_cast<usize>(count);
-        data = static_cast<u8*>(pages_allocate(bytes));
-        return data != nullptr;
-    }
-    void release() noexcept { if (data) pages_release(data, bytes); data = nullptr; }
-    ~Pages() noexcept { release(); }
-};
 struct Inflater {
     DeflateWorkspace* workspace = deflate_workspace_allocate();
     ~Inflater() noexcept { deflate_workspace_free(workspace); }
 };
 
-// ---------------------------------------------------------------------------------------------------- the artifact
-
-bool regular_file(HANDLE file, u64 bytes, Failure* out) noexcept {
-    FileStat info{};
-    if (!file_owner(file) || !file_stat(file, &info) || info.kind == FileKind::other)
-        return out->fail(UpdatePackageError::file, thread_last_error());
-    if (info.kind != FileKind::regular || info.links != 1 || info.bytes != bytes) return out->fail(UpdatePackageError::size);
-    return true;
-}
-
-// The SHA-256 of the `bytes` of `file`, read in bounded chunks: into `into` when it is given (the package, kept for
-// the gunzip), else through a small buffer.
-bool read_hashed(HANDLE file, u64 bytes, u8* into, u8* digest, Failure* out) noexcept {
-    HashStream hash = nullptr;
-    i32 native = hash_stream_begin(&hash, HashAlgorithm::sha256);
-    if (native < 0) return out->fail(UpdatePackageError::hash, 0, native);
-    u8 buffer[kUpdatePackageReadBufferBytes];
-    bool ok = true;
-    for (u64 done = 0; ok && done < bytes; ) {
-        u8* at = into ? into + done : buffer;
-        const u32 chunk = static_cast<u32>(minimum<u64>(bytes - done, into ? kIoChunkBytes : sizeof(buffer)));
-        u32 got = 0;
-        if (!file_read_at(file, done, at, chunk, &got)) ok = out->fail(UpdatePackageError::read, thread_last_error());
-        else if (got != chunk) ok = out->fail(UpdatePackageError::size);
-        else if ((native = hash_stream_update(hash, at, chunk)) < 0) ok = out->fail(UpdatePackageError::hash, 0, native);
-        done += chunk;
-    }
-    if (ok && (native = hash_stream_finish(hash, digest, 32)) < 0) ok = out->fail(UpdatePackageError::hash, 0, native);
-    if (hash_stream_destroy(hash) < 0 && ok) ok = out->fail(UpdatePackageError::hash);
-    return ok;
-}
-
-// ---------------------------------------------------------------------------------------------------- the tar
+#include "package_shared.inc"
 
 // A tar number: octal digits between optional spaces and the field's NUL. The base-256 form is not the producer's.
 bool octal(const u8* field, u32 count, u64* value) noexcept {
@@ -162,7 +111,6 @@ bool inside(const u8* name, u32 bytes, Utf8View directory) noexcept {
 bool classify(const u8* relative, u32 bytes, bool directory, u64 mode, Place* place, const u8** leaf, u32* leaf_bytes) noexcept {
     *place = place_count;
     if (is_name(relative, bytes, kPlaceNames[program])) {
-        // The program: an executable file.
         if (directory || !(mode & 0100)) return false;
         *place = program; *leaf = relative; *leaf_bytes = bytes;
         return true;
@@ -173,7 +121,6 @@ bool classify(const u8* relative, u32 bytes, bool directory, u64 mode, Place* pl
         if (!inside(relative, bytes, kPlaceNames[p])) continue;
         *leaf = relative + kPlaceNames[p].bytes + 1;
         *leaf_bytes = bytes - kPlaceNames[p].bytes - 1;
-        // Flat: files only, and names a file here can have.
         if (directory || !flat_name(*leaf, *leaf_bytes)) return false;
         *place = static_cast<Place>(p);
         return true;
@@ -255,8 +202,6 @@ bool walk(const u8* tar, u64 bytes, Utf8View top, Layout* out) noexcept {
     return false;
 }
 
-// ---------------------------------------------------------------------------------------------------- the image
-
 // An x86-64 ELF executable of the kind the client is (a position-independent image): program headers inside the file,
 // loadable segments that fit the file and the address space without overlapping, and an entry point in an executable one.
 bool elf_image(const u8* data, u64 bytes) noexcept {
@@ -296,13 +241,11 @@ bool elf_image(const u8* data, u64 bytes) noexcept {
 bool appimage_header(const u8* data, u64 bytes) noexcept {
     return bytes > 64 && byte_load_le32(data) == 0x464c457f && (byte_load_le32(data + 8) & 0xffffff) == 0x024941;
 }
-// ---------------------------------------------------------------------------------------------------- the stage
 
 struct Wide {
     wchar_t text[kPathCharacters];
     u32 count;
 };
-// base, a slash and the ASCII leaf, terminated.
 bool join(Wide* out, ConstSlice<wchar_t> base, const u8* leaf, u32 leaf_bytes) noexcept {
     if (base.count + 1 + leaf_bytes >= kPathCharacters) return false;
     copy_bytes(out->text, base.data, base.count * sizeof(wchar_t));
@@ -312,7 +255,6 @@ bool join(Wide* out, ConstSlice<wchar_t> base, const u8* leaf, u32 leaf_bytes) n
     out->text[out->count] = 0;
     return true;
 }
-// A copy of the whole path, terminated.
 bool whole(Wide* out, ConstSlice<wchar_t> path) noexcept {
     if (path.count >= kPathCharacters) return false;
     copy_bytes(out->text, path.data, path.count * sizeof(wchar_t));
@@ -353,56 +295,51 @@ struct Stage {
     }
 };
 
-} // namespace
+}
 
-UpdatePackageResult update_package_extract(UpdateArtifact* source, const UpdatePackageOffer& offer, const P256Key& key,
-    KdfSha256Workspace& workspace, const UpdateManifestPolicy& policy, const UpdateAcceptanceTransaction& acceptance,
-    Slice<u32> scratch, ConstSlice<wchar_t> destination, UpdatePackage* output) noexcept {
-    UpdateManifest manifest{};
-    const auto admitted = package_detail::admit(source, offer, key, workspace, policy, acceptance, scratch, destination, &manifest);
-    if (!admitted.ok()) return admitted;
+UpdatePackageResult update_package_extract(const UpdateArtifact& source, ConstSlice<wchar_t> destination, UpdatePackage* output) noexcept {
+    if (destination.count > kUpdateArtifactMaximumPathCharacters) return refused(UpdatePackageError::invalid_input);
     Failure failure{};
     // The tarball's directory is the artifact's name without its extension.
-    const Utf8View top{manifest.artifact_name, manifest.artifact_name_bytes - kExtensionBytes};
-    if (manifest.artifact_bytes < 18 || manifest.artifact_bytes > kUpdatePackageMaximumBytes) {
+    char name[kUpdateArtifactNameCapacity];
+    const u32 name_bytes = update_artifact_name(source.version, {name, sizeof(name)});
+    const Utf8View top{name, name_bytes - kExtensionBytes};
+    if (name_bytes <= kExtensionBytes || source.bytes < 18 || source.bytes > kUpdatePackageMaximumBytes) {
         failure.fail(UpdatePackageError::size);
         return failure.result;
     }
 
-    // 1. The package, whole, with the digest of exactly those bytes; then the tar, whole.
     Pages packed, tar;
     u8 package_hash[32]{};
-    if (!regular_file(source->file, source->bytes, &failure)) return failure.result;
-    if (!packed.allocate(source->bytes)) { failure.fail(UpdatePackageError::read, ERROR_NOT_ENOUGH_MEMORY); return failure.result; }
-    if (!read_hashed(source->file, source->bytes, packed.data, package_hash, &failure)) return failure.result;
-    if (!bytes_equal(package_hash, manifest.artifact_sha256, 32)) { failure.fail(UpdatePackageError::digest); return failure.result; }
+    if (!regular_file(source.file, source.bytes, &failure)) return failure.result;
+    if (!packed.allocate(source.bytes)) { failure.fail(UpdatePackageError::read, ERROR_NOT_ENOUGH_MEMORY); return failure.result; }
+    if (!read_hashed(source.file, source.bytes, packed.data, package_hash, &failure)) return failure.result;
+    if (!bytes_equal(package_hash, source.sha256, 32)) { failure.fail(UpdatePackageError::digest); return failure.result; }
     const bool image = g_update_flavor == UpdateFlavor::appimage;
     Layout layout{};
     if (image) {
         // An AppImage is the program: the package's bytes are what is staged, as one file.
         layout.entries[0] = {program, reinterpret_cast<const u8*>(kUpdatePackageExecutable.data), kUpdatePackageExecutable.bytes, packed.data,
-                             static_cast<u32>(source->bytes)};
+                             static_cast<u32>(source.bytes)};
         layout.count = 1;
     } else {
         // A gzip stream ends with the CRC-32 and the length of what it holds; the package is one member, so the tar's
         // size is announced before anything is unpacked.
-        const u64 tar_bytes = byte_load_le32(packed.data + source->bytes - 4);
+        const u64 tar_bytes = byte_load_le32(packed.data + source.bytes - 4);
         Inflater inflater;
         if (tar_bytes < 2 * kTarBlock || tar_bytes > kUpdatePackageMaximumTarBytes || !inflater.workspace || !tar.allocate(tar_bytes)) {
             failure.fail(UpdatePackageError::archive);
             return failure.result;
         }
-        const auto inflated = gzip_inflate({packed.data, static_cast<u32>(source->bytes)}, {tar.data, static_cast<u32>(tar_bytes)},
+        const auto inflated = gzip_inflate({packed.data, static_cast<u32>(source.bytes)}, {tar.data, static_cast<u32>(tar_bytes)},
                                            inflater.workspace);
-        if (!inflated.ok() || inflated.output_bytes != tar_bytes || inflated.input_bytes != source->bytes) {
+        if (!inflated.ok() || inflated.output_bytes != tar_bytes || inflated.input_bytes != source.bytes) {
             failure.fail(UpdatePackageError::archive, static_cast<DWORD>(inflated.error));
             return failure.result;
         }
         packed.release();
-        // 2. The layout, before anything is written.
         if (!walk(tar.data, tar_bytes, top, &layout)) { failure.fail(UpdatePackageError::archive); return failure.result; }
     }
-    // The program, and its image.
     const Entry* program_entry = nullptr;
     for (u32 i = 0; i < layout.count; ++i) if (layout.entries[i].place == program) program_entry = &layout.entries[i];
     if (!program_entry) { failure.fail(UpdatePackageError::archive); return failure.result; }
@@ -474,7 +411,7 @@ UpdatePackageResult update_package_extract(UpdateArtifact* source, const UpdateP
         if ((p == program || stage.places[p].count) && !set_mode(p == program ? stage.root.text : stage.places[p].text, kDirectoryMode))
             return stage.abandon(UpdatePackageError::create, thread_last_error());
     candidate.file = stage.sealed;
-    candidate.version = manifest.version;
+    candidate.version = source.version;
     candidate.bytes = program_entry->bytes;
     *output = candidate;
     return {};
@@ -517,4 +454,4 @@ bool update_package_intact(const UpdatePackage& package, ConstSlice<wchar_t> sta
     return true;
 }
 
-} // namespace maicord
+}

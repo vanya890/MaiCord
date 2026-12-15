@@ -7,11 +7,10 @@
 
 namespace maicord {namespace {
 using audio_detail::fail;
-float clipped(float v) noexcept {return v>32767.0f?32767.0f:v< -32768.0f? -32768.0f:v;}
+__forceinline float clipped(float v) noexcept {return v>32767.0f?32767.0f:v< -32768.0f? -32768.0f:v;}
 bool rate_valid(u32 rate) noexcept {return rate==kNotificationAudioRate||rate==kNotificationAudioAlternateRate;}
 u64& submitted(NotificationAudioMixer& m,u32 rate) noexcept {return rate==kNotificationAudioRate?m.submitted:m.submitted_48000;}
 u64& consumed(NotificationAudioMixer& m,u32 rate) noexcept {return rate==kNotificationAudioRate?m.consumed:m.consumed_48000;}
-u64 submitted(const NotificationAudioMixer& m,u32 rate) noexcept {return rate==kNotificationAudioRate?m.submitted:m.submitted_48000;}
 }
 bool notification_audio_clip_valid(NotificationAudioClip clip) noexcept {
     const auto s=clip.samples;
@@ -26,7 +25,7 @@ bool notification_audio_record_stream_failure(NotificationAudioStatus* status,u6
 }
 NotificationAudioResult notification_audio_prepare_request(const NotificationAudioConfig& config,
     const NotificationAudioRequest& request,NotificationAudioClip* clip,float* gain) noexcept {
-    if(!clip||!gain||!notification_audio_gain_valid(request.gain))return fail(NotificationAudioError::invalid_input);
+    if(!notification_audio_gain_valid(request.gain))return fail(NotificationAudioError::invalid_input);
     NotificationAudioClip resolved=request.clip;
     if(!resolved.samples.count&&(!config.resolve||!request.clip_id||!config.resolve(config.context,request.clip_id,&resolved)))
         return fail(NotificationAudioError::resolve);
@@ -52,13 +51,13 @@ u32 notification_audio_mixer_voices_rate(const NotificationAudioMixer& m,u32 rat
     return count;
 }
 u32 notification_audio_mixer_needed_rate(const NotificationAudioMixer& m,u32 rate) noexcept {
-    const u64 position=submitted(m,rate);u64 end=position;
+    const u64 position=notification_audio_submitted(m,rate);u64 end=position;
     for(u32 i=0;i<m.count;++i)if(m.voices[i].clip.sample_rate==rate)end=maximum(end,m.voices[i].start+m.voices[i].clip.samples.count/2+m.voices[i].clip.silence_frames);
     return static_cast<u32>(minimum<u64>(end-position,10*rate));
 }
 // The transports render chunks of at most kNotificationAudioMixChunkFrames whole frames, never more than needed_rate(),
-// into their own endpoint buffer.
-bool notification_audio_mixer_render_rate(NotificationAudioMixer* m,Slice<i16> output,u32 rate) noexcept {
+// into their own endpoint buffer. Per sample: no outlined helper calls in this size-compiled file.
+[[clang::no_outline]] bool notification_audio_mixer_render_rate(NotificationAudioMixer* m,Slice<i16> output,u32 rate) noexcept {
     const u32 frames=output.count/2;
     bool nonzero=false;
     for(u32 i=0;i<frames;++i){float left=0,right=0;const u64 position=submitted(*m,rate)+i;

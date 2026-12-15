@@ -15,6 +15,11 @@ struct AccountFake {
     decltype(&account_module_gateway_pop) gateway_pop;
     decltype(&account_module_guild_subscribe) guild_subscribe;
     decltype(&account_module_gateway_refresh) gateway_refresh;
+#if defined(MAICORD_ACCOUNT_IMAGE)
+    decltype(&account_module_gateway_session) gateway_session;
+    decltype(&account_module_gateway_connect_now) gateway_connect_now;
+    decltype(&account_module_gateway_park) gateway_park;
+#endif
     decltype(&account_module_private_conversation) private_conversation;
     decltype(&account_module_attachment_upload) attachment_upload;
     decltype(&account_module_upload) upload;
@@ -65,11 +70,10 @@ struct AccountFake {
     decltype(&account_module_login_start_browser) login_start_browser;
     decltype(&account_module_login_copy_browser_url) login_copy_browser_url;
     decltype(&account_module_self_status_snapshot) self_status_snapshot;
-    decltype(&account_module_self_status_submit) self_status_submit;
-    decltype(&account_module_self_status_complete) self_status_complete;
+    decltype(&account_module_self_status_observe) self_status_observe;
     decltype(&account_module_media_catalog) media_catalog;
     decltype(&account_module_catalog_preview_request) catalog_preview_request;
-    decltype(&account_module_gif_favorites) gif_favorites;
+    decltype(&account_module_frecency_settings) frecency_settings;
     decltype(&account_module_channel_overview) channel_overview;
     decltype(&account_module_guild_members_request) guild_members_request;
     decltype(&account_module_pinned_messages) pinned_messages;
@@ -95,13 +99,15 @@ struct AccountFake {
     decltype(&account_module_voice_audio_configure) voice_audio_configure;
     decltype(&account_module_voice_audio_status) voice_audio_status;
     decltype(&account_module_guild_invite) guild_invite;
-    decltype(&account_module_emoji_preferences) emoji_preferences;
     decltype(&account_module_account_settings) account_settings;
     decltype(&account_module_action_captcha) action_captcha;
     decltype(&account_module_poll_create) poll_create;
     decltype(&account_module_private_channel) private_channel;
-    decltype(&account_module_custom_status_snapshot) custom_status_snapshot;
-    decltype(&account_module_custom_status_submit) custom_status_submit;
+#if defined(MAICORD_TOUCH_SHELL)
+    decltype(&account_module_preload_messages) preload_messages;
+    decltype(&account_module_remote_auth) remote_auth;
+    decltype(&account_module_saved_messages) saved_messages;
+#endif
     decltype(&account_module_guild_settings) guild_settings;
     decltype(&account_module_mentions) mentions;
     decltype(&account_module_guild_assets) guild_assets;
@@ -118,7 +124,6 @@ struct AccountFake {
     decltype(&account_module_user_social) user_social;
     decltype(&account_module_guild_community) guild_community;
     decltype(&account_module_local_presence) local_presence;
-    decltype(&account_module_activity_sharing) activity_sharing;
     decltype(&account_module_soundboard) soundboard;
     decltype(&account_module_soundboard_audio) soundboard_audio;
     decltype(&account_module_voice_message) voice_message;
@@ -131,11 +136,18 @@ struct AccountFake {
     decltype(&account_module_client_focus) client_focus;
     decltype(&account_module_voice_video_notification) voice_video_notification;
     decltype(&account_module_media_vp8_cpu) media_vp8_cpu;
+    decltype(&account_module_media_release_videos) media_release_videos;
     decltype(&account_module_guild_automation) guild_automation;
     decltype(&account_module_credential_replace) credential_replace;
     decltype(&account_module_go_live) go_live;
     decltype(&account_module_go_live_snapshot) go_live_snapshot;
     decltype(&account_module_go_live_preview) go_live_preview;
+#if defined(MAICORD_CAMERA_SEND)
+    decltype(&account_module_camera) camera;
+    decltype(&account_module_camera_state) camera_state;
+    decltype(&account_module_camera_preview) camera_preview;
+    decltype(&account_module_camera_zoom) camera_zoom;
+#endif
 };
 inline AccountFake g_account_fake;
 

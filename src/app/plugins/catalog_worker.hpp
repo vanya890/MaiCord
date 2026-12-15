@@ -20,7 +20,7 @@ enum class CatalogJobKind : u8 {
 struct CatalogJob {
     CatalogJobKind kind;
     CatalogKind item_kind;     // download
-    CatalogAssetKind asset;    // asset
+    CatalogAssetKind asset;
     u8 slug_bytes;             // download: the catalog slug of a theme or effect
     char slug[kCatalogSlugMaximumBytes];
     u64 serial;
@@ -42,19 +42,18 @@ struct CatalogJobResult {
     u64 retry_at_unix;   // check: a rate limit's retry time
 };
 
-// The service's own options (application_catalog_initialize checked them), its host's two functions included.
+// The service's own options (application_catalog_initialize checked them). The worker keeps the views: what they
+// point to stays in the service, unchanged, until catalog_worker_stop.
 struct CatalogWorkerOptions {
-    ConstSlice<wchar_t> base;
+    ConstSlice<wchar_t> base; // NUL-terminated
     Utf8View repository;
-    ConstSlice<const u8*> keys;
+    ConstSlice<u8> keys;      // the 65-byte public keys, one after another
     UpdateTransport transport;
-    u64 (*clock_unix)() noexcept;
-    bool (*validate_package)(CatalogKind, ConstSlice<u8>, Utf8View) noexcept;
-    void (*library_changed)() noexcept;
 };
 bool catalog_worker_start(const CatalogWorkerOptions&) noexcept;
-// Cancels the request in flight and joins the thread; results not taken are freed.
-void catalog_worker_stop() noexcept;
+// Cancels the request in flight and joins the thread; results not taken are freed. False when the thread did not stop
+// within 5 s: it keeps the worker's memory and still reads the options' views.
+bool catalog_worker_stop() noexcept;
 HANDLE catalog_worker_notification() noexcept;
 // False when the queue is full or the worker is not running. A copy job's source path is held by the worker until the
 // job's result is taken: the service starts one copy at a time (nothing starts while an operation is in progress).
@@ -67,7 +66,6 @@ void catalog_worker_free(void* memory) noexcept;
 // <base>\<relative> (base: the service's, 1 to 479 characters), NUL-terminated; characters written or 0. Linux writes
 // the separators as '/'.
 u32 catalog_path(const ConstSlice<wchar_t>& base, const wchar_t* relative, wchar_t (&output)[600]) noexcept;
-// The file extension of a native plugin on this system: a DLL, or a shared object.
 #if defined(_WIN32)
 inline constexpr wchar_t kCatalogPluginExtension[] = L".dll";
 #else
@@ -78,4 +76,4 @@ inline constexpr u32 kCatalogPluginExtensionCharacters = sizeof(kCatalogPluginEx
 inline constexpr u32 kCatalogPluginLeafCharacters = 64 + kCatalogPluginExtensionCharacters;
 void catalog_plugin_leaf(const u8 (&sha256)[32], wchar_t (&leaf)[69]) noexcept;
 
-} // namespace maicord::app_detail
+}

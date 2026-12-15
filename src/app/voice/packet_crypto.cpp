@@ -3,7 +3,6 @@
 #include "maicord/core/memory.hpp"
 #include "maicord/protocol/voice/media_events.hpp"
 
-
 namespace maicord {
 namespace {
 VoicePacketResult failure(VoicePacketError error) noexcept {
@@ -21,10 +20,8 @@ VoicePacketResult failure(VoicePacketError error, const AeadResult& crypto) noex
 // slot are the same buffer or disjoint), so only the key's state and the output size are checked per packet.
 VoicePacketError validate(const VoicePacketCrypto& crypto, u64 generation, Slice<u8> output,
                           u32 written) noexcept {
-    if (!crypto.generation)
-        return VoicePacketError::not_initialized;
-    if (crypto.generation != generation)
-        return VoicePacketError::stale_generation;
+    if (!crypto.generation) return VoicePacketError::not_initialized;
+    if (crypto.generation != generation) return VoicePacketError::stale_generation;
     return output.count < written ? VoicePacketError::output_too_small : VoicePacketError::none;
 }
 AeadResult crypt(VoicePacketCrypto& crypto, ConstSlice<u8> nonce, ConstSlice<u8> aad, ConstSlice<u8> input,
@@ -35,7 +32,7 @@ AeadResult crypt(VoicePacketCrypto& crypto, ConstSlice<u8> nonce, ConstSlice<u8>
     return encrypt ? xchacha_encrypt(crypto.xchacha, nonce, aad, input, output, {tag, 16})
                    : xchacha_decrypt(crypto.xchacha, nonce, aad, input, {tag, 16}, output);
 }
-} // namespace
+}
 
 // The one caller (voice_media_description) installs a key once: an empty crypto (packets.generation is zero), a
 // nonzero ready generation, a 32-byte secret and one of the two recognized modes (voice_transport_mode).
@@ -44,8 +41,7 @@ AeadResult voice_packet_initialize(VoicePacketCrypto* crypto, u64 generation, u3
     const auto result = mode == voice_transport_aes256_gcm_rtpsize
                             ? aes_gcm_initialize(&crypto->aes, secret)
                             : xchacha_initialize(&crypto->xchacha, secret);
-    if (!result.ok())
-        return result;
+    if (!result.ok()) return result;
     crypto->generation = generation;
     crypto->mode = mode;
     return result;
@@ -60,13 +56,10 @@ VoicePacketResult voice_packet_seal(VoicePacketCrypto& crypto, u64 generation, C
                                     Slice<u8> packet) noexcept {
     const u32 required = plaintext.count + 20;
     const auto valid = validate(crypto, generation, packet, required);
-    if (valid != VoicePacketError::none)
-        return failure(valid);
+    if (valid != VoicePacketError::none) return failure(valid);
     MediaPacketLayout layout{};
-    if (!media_packet_plaintext(plaintext, &layout))
-        return failure(VoicePacketError::malformed_packet);
-    if (crypto.next_nonce > ~u32{0})
-        return failure(VoicePacketError::nonce_exhausted);
+    if (!media_packet_plaintext(plaintext, &layout)) return failure(VoicePacketError::malformed_packet);
+    if (crypto.next_nonce > ~u32{0}) return failure(VoicePacketError::nonce_exhausted);
     // Reserve before invoking crypto. A failed send/crypto attempt cannot make
     // the next caller encrypt different plaintext with this nonce again.
     const u32 counter = static_cast<u32>(crypto.next_nonce++);
@@ -81,26 +74,22 @@ VoicePacketResult voice_packet_seal(VoicePacketCrypto& crypto, u64 generation, C
         secure_clear_bytes(packet.data, required);
         return failure(VoicePacketError::crypto, encrypted);
     }
-    if (packet.data != plaintext.data)
-        copy_bytes(packet.data, plaintext.data, layout.clear_bytes);
+    if (packet.data != plaintext.data) copy_bytes(packet.data, plaintext.data, layout.clear_bytes);
     byte_store_be32(packet.data + plaintext.count + 16, counter);
-    return {required, counter, layout, {}, VoicePacketError::none};
+    return {required, layout, {}, VoicePacketError::none};
 }
 
 VoicePacketResult voice_packet_open(VoicePacketCrypto& crypto, u64 generation, ConstSlice<u8> packet,
                                     Slice<u8> plaintext) noexcept {
-    if (packet.count < 28)
-        return failure(VoicePacketError::malformed_packet);
+    if (packet.count < 28) return failure(VoicePacketError::malformed_packet);
     const u32 bytes = packet.count - 20;
     const auto valid = validate(crypto, generation, plaintext, bytes);
-    if (valid != VoicePacketError::none)
-        return failure(valid);
+    if (valid != VoicePacketError::none) return failure(valid);
     MediaPacketLayout layout{};
     if (!media_packet_header({packet.data, bytes}, &layout))
         return failure(VoicePacketError::malformed_packet);
     u8 nonce[24]{};
     copy_bytes(nonce, packet.data + packet.count - 4, 4);
-    const u32 counter = byte_load_be32(nonce);
     const u32 body = bytes - layout.clear_bytes;
     const auto decrypted = crypt(
         crypto, {nonce, 24}, {packet.data, layout.clear_bytes}, {packet.data + layout.clear_bytes, body},
@@ -109,13 +98,11 @@ VoicePacketResult voice_packet_open(VoicePacketCrypto& crypto, u64 generation, C
         secure_clear_bytes(plaintext.data, bytes);
         return failure(VoicePacketError::crypto, decrypted);
     }
-    if (plaintext.data != packet.data)
-        copy_bytes(plaintext.data, packet.data, layout.clear_bytes);
-    // The plaintext has the clear header that the layout came from.
+    if (plaintext.data != packet.data) copy_bytes(plaintext.data, packet.data, layout.clear_bytes);
     if (!media_packet_payload({plaintext.data, bytes}, &layout)) {
         secure_clear_bytes(plaintext.data, bytes);
         return failure(VoicePacketError::malformed_packet);
     }
-    return {bytes, counter, layout, {}, VoicePacketError::none};
+    return {bytes, layout, {}, VoicePacketError::none};
 }
-} // namespace maicord
+}

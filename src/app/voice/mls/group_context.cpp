@@ -34,23 +34,16 @@ MlsStatus context_from_view(const MlsGroupContextView& view, ConstSlice<u8> exte
                 view.epoch};
     return MlsStatus::ok;
 }
-MlsStatus transcript_interim(KdfSha256Workspace& kdf, MlsTranscript* transcript, const u8* tag) noexcept {
-    return mls_status(
-        mls_transcript_interim(kdf, {transcript->confirmed, transcript->has_confirmed ? kMlsHashBytes : 0},
-                               {tag, kMlsHashBytes}, {transcript->interim, kMlsHashBytes}));
 }
-} // namespace
 
 MlsStatus mls_key_package_parse(KdfSha256Workspace& kdf, ConstSlice<u8> input, bool verify,
                                 MlsKeyPackage* package, u32* consumed) noexcept {
-    if (!input.data || !input.count)
-        return MlsStatus::invalid_argument;
+    if (!input.data || !input.count) return MlsStatus::invalid_argument;
     reset_value(package);
     *consumed = 0;
     input.count = minimum(input.count, kMlsMaxKeyPackageBytes);
     MlsKeyPackageView view{};
-    if (!mls_key_package_decode_prefix(input, &view).ok())
-        return MlsStatus::malformed;
+    if (!mls_key_package_decode_prefix(input, &view).ok()) return MlsStatus::malformed;
     const auto& leaf = view.leaf;
     MlsKeyPackage candidate{};
     if (view.version != 1 || view.cipher_suite != 2 || leaf.source != MlsLeafSource::key_package ||
@@ -60,24 +53,26 @@ MlsStatus mls_key_package_parse(KdfSha256Workspace& kdf, ConstSlice<u8> input, b
         view.signature.count < 8 || view.signature.count > kMlsSignatureMaximum ||
         leaf.signature.count < 8 || leaf.signature.count > kMlsSignatureMaximum ||
         mls_equal(view.init_key.data, leaf.encryption_key.data, kMlsPointBytes) ||
-        mls_leaf_check_dave(leaf, &candidate.user_id) != MlsPackageCryptoError::none)
+        !mls_leaf_check_dave(leaf, &candidate.user_id) || !mls_key_package_extensions_dave(view))
         return MlsStatus::malformed;
     if (verify) {
-        // The DAVE profile plus both signatures; recognition of the user is the
-        // proposal layer's authenticated-context check.
-        MlsSignedKeyPackage signed_package{};
-        const auto checked =
-            mls_key_package_check_dave(kdf, view.serialized, candidate.user_id, &signed_package);
-        if (!checked.ok())
-            return checked.error == MlsPackageCryptoError::invalid_signature ||
-                           checked.error == MlsPackageCryptoError::key_failure ||
-                           checked.error == MlsPackageCryptoError::hash_failure
-                       ? MlsStatus::crypto_failure
-                       : MlsStatus::malformed;
-        copy_bytes(candidate.reference, signed_package.reference, kMlsHashBytes);
-    } else if (!mls_reference_hash(kdf, text_bytes("MLS 1.0 KeyPackage Reference"), view.serialized,
-                                   {candidate.reference, kMlsHashBytes})
-                    .ok())
+        // All three points, then both signatures. Recognition of the user is
+        // the proposal layer's authenticated-context check.
+        P256Key init{}, encryption{}, signing{};
+        const bool valid =
+            p256_import_public(&init, P256Kind::ecdh, view.init_key).ok() &&
+            p256_import_public(&encryption, P256Kind::ecdh, leaf.encryption_key).ok() &&
+            p256_import_public(&signing, P256Kind::ecdsa, leaf.signature_key).ok() &&
+            mls_verify_with_label(kdf, signing, text_bytes("LeafNodeTBS"), leaf.tbs, {}, leaf.signature).ok() &&
+            mls_verify_with_label(kdf, signing, text_bytes("KeyPackageTBS"), view.tbs, {}, view.signature).ok();
+        p256_release(&init);
+        p256_release(&encryption);
+        p256_release(&signing);
+        if (!valid) return MlsStatus::crypto_failure;
+    }
+    if (!mls_reference_hash(kdf, text_bytes("MLS 1.0 KeyPackage Reference"), view.serialized,
+                            {candidate.reference, kMlsHashBytes})
+             .ok())
         return MlsStatus::crypto_failure;
     candidate.init_key = view.init_key.data;
     candidate.leaf_node = leaf.serialized;
@@ -106,8 +101,7 @@ MlsStatus mls_external_sender_parse(const ConstSlice<u8>& input_view, MlsExterna
 MlsStatus mls_group_context_write(u64 group_id, u64 epoch, const u8* tree_hash,
                                   const u8* confirmed_transcript_hash, ConstSlice<u8> external_sender,
                                   Slice<u8> output, MlsGroupContext* context) noexcept {
-    if (!tree_hash)
-        return MlsStatus::invalid_argument;
+    if (!tree_hash) return MlsStatus::invalid_argument;
     const u32 senders = mls_varint_size(external_sender.count) + external_sender.count;
     const u32 extension = 2 + mls_varint_size(senders) + senders;
     MlsWriter writer{output};
@@ -122,12 +116,8 @@ MlsStatus mls_group_context_write(u64 group_id, u64 epoch, const u8* tree_hash,
     writer.integer(kExternalSendersExtension, 2);
     writer.varint(senders);
     writer.vector(external_sender.data, external_sender.count);
-    if (writer.ok() && writer.used > kMlsGroupContextMaximum)
-        writer.status = MlsStatus::buffer_too_small;
-    if (!writer.ok()) {
-        secure_clear_bytes(output.data, minimum(writer.used, output.count));
-        return writer.status;
-    }
+    if (writer.ok() && writer.used > kMlsGroupContextMaximum) writer.status = MlsStatus::buffer_too_small;
+    if (!writer.ok()) return writer.status;
     // The fixed prefix is version, suite and group id length (5 bytes), the
     // group id, the epoch and the tree hash vector's length byte.
     constexpr u32 kGroupIdOffset = 5, kTreeHashOffset = kGroupIdOffset + kMlsGroupIdBytes + 8 + 1,
@@ -148,8 +138,7 @@ MlsStatus mls_group_info_parse(KdfSha256Workspace& kdf, ConstSlice<u8> input,
         return MlsStatus::invalid_argument;
     reset_value(info);
     MlsGroupInfoView view{};
-    if (!mls_group_info_decode(input, &view).ok())
-        return MlsStatus::malformed;
+    if (!mls_group_info_decode(input, &view).ok()) return MlsStatus::malformed;
     MlsGroupInfo candidate{};
     if (const auto status = context_from_view(view.context, external_sender, &candidate.context);
         status != MlsStatus::ok)
@@ -164,8 +153,7 @@ MlsStatus mls_group_info_parse(KdfSha256Workspace& kdf, ConstSlice<u8> input,
         if (extensions.error != MlsWireError::none || count == kMaxGroupInfoExtensions)
             return MlsStatus::malformed;
         for (u32 i = 0; i != count; ++i)
-            if (types[i] == type)
-                return MlsStatus::malformed;
+            if (types[i] == type) return MlsStatus::malformed;
         types[count++] = type;
         if (type == kRatchetTreeExtension) {
             if (const auto status = mls_ratchet_tree_parse(kdf, data, candidate.context.group_id_bytes,
@@ -213,50 +201,34 @@ MlsStatus mls_group_info_write(KdfSha256Workspace& kdf, const MlsGroupContext& c
         const auto signed_result =
             mls_sign_with_label(kdf, signing, text_bytes("GroupInfoTBS"), {output.data, tbs_bytes}, {},
                                 {signature, sizeof(signature)});
-        if (!signed_result.ok())
-            status = MlsStatus::crypto_failure;
-        else
-            writer.vector(signature, signed_result.bytes);
+        if (!signed_result.ok()) status = MlsStatus::crypto_failure;
+        else writer.vector(signature, signed_result.bytes);
     }
-    if (status == MlsStatus::ok)
-        status = writer.status;
+    if (status == MlsStatus::ok) status = writer.status;
     if (status == MlsStatus::ok && writer.used > kMlsMaxGroupInfoBytes)
         status = MlsStatus::buffer_too_small;
-    if (status != MlsStatus::ok) {
-        secure_clear_bytes(output.data, minimum(writer.used, output.count));
-        return status;
-    }
+    if (status != MlsStatus::ok) return status;
     *written = writer.used;
     return MlsStatus::ok;
 }
 MlsStatus mls_group_info_verify_confirmation(KdfSha256Workspace& kdf, const MlsGroupInfo& info,
                                              const u8* confirmation_key) noexcept {
-    if (!confirmation_key || !info.confirmation_tag)
-        return MlsStatus::invalid_argument;
+    if (!confirmation_key || !info.confirmation_tag) return MlsStatus::invalid_argument;
     const ConstSlice<u8> confirmed{info.context.confirmed_transcript_hash,
                                    info.context.confirmed_transcript_hash ? kMlsHashBytes : 0};
+    // The confirmation tag is public: the expected one equals the GroupInfo's or is discarded.
     u8 expected[kMlsHashBytes];
-    MlsWipe wipe{expected, sizeof(expected)};
     if (!hmac_sha256(kdf, {confirmation_key, kMlsHashBytes}, {&confirmed, 1}, {expected, kMlsHashBytes})
              .ok())
         return MlsStatus::crypto_failure;
     return mls_equal(expected, info.confirmation_tag, kMlsHashBytes) ? MlsStatus::ok : MlsStatus::crypto_failure;
 }
 
-MlsStatus mls_transcript_initial(KdfSha256Workspace& kdf, MlsTranscript* transcript,
-                                 const u8* tag) noexcept {
-    if (!tag)
-        return MlsStatus::invalid_argument;
-    reset_value(transcript);
-    return transcript_interim(kdf, transcript, tag);
-}
 MlsStatus mls_transcript_join(KdfSha256Workspace& kdf, MlsTranscript* transcript, const u8* confirmed,
                               const u8* tag) noexcept {
-    if (!confirmed || !tag)
-        return MlsStatus::invalid_argument;
     reset_value(transcript);
-    copy_bytes(transcript->confirmed, confirmed, kMlsHashBytes);
-    transcript->has_confirmed = true;
-    return transcript_interim(kdf, transcript, tag);
+    if (confirmed) copy_bytes(transcript->confirmed, confirmed, kMlsHashBytes);
+    return mls_status(mls_transcript_interim(kdf, {transcript->confirmed, confirmed ? kMlsHashBytes : 0},
+                                             {tag, kMlsHashBytes}, {transcript->interim, kMlsHashBytes}));
 }
-} // namespace maicord
+}

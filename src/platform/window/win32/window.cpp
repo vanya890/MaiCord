@@ -14,16 +14,6 @@
 namespace maicord {
 namespace {
 
-constexpr WindowCaps kCaps{
-    true,  // csd: the caption bar is drawn into the client area (WM_NCCALCSIZE)
-    true,  // native_caption_buttons: snap layouts need the frame hit-test answers
-    false, // fractional_scale
-    true,  // window_menu
-    true,  // maximize
-    true,  // minimize
-    true,  // fullscreen
-};
-
 // Stock cursors are shared system objects: load each once, and again after a system settings change (a new
 // cursor scheme). UiCursor::hidden is the last enumerator.
 constexpr u32 kStockCursorCount = static_cast<u32>(UiCursor::hidden) + 1;
@@ -31,19 +21,13 @@ HCURSOR g_stock_cursors[kStockCursorCount]{};
 
 const wchar_t* cursor_resource(UiCursor cursor) noexcept {
     switch (cursor) {
-    case UiCursor::hand:
-        return IDC_HAND;
-    case UiCursor::ibeam:
-        return IDC_IBEAM;
-    case UiCursor::resize_we:
-        return IDC_SIZEWE;
-    case UiCursor::move:
-        return IDC_SIZEALL;
-    case UiCursor::hidden:
-        return nullptr;
+    case UiCursor::hand: return IDC_HAND;
+    case UiCursor::ibeam: return IDC_IBEAM;
+    case UiCursor::resize_we: return IDC_SIZEWE;
+    case UiCursor::move: return IDC_SIZEALL;
+    case UiCursor::hidden: return nullptr;
     case UiCursor::arrow:
-    default:
-        return IDC_ARROW;
+    default: return IDC_ARROW;
     }
 }
 
@@ -62,8 +46,7 @@ struct Fullscreen {
 } // namespace
 
 void win32_cursor_handles_reset() noexcept {
-    for (HCURSOR& cursor : g_stock_cursors)
-        cursor = nullptr;
+    for (HCURSOR& cursor : g_stock_cursors) cursor = nullptr;
 }
 
 void win32_menu_appearance(bool dark) noexcept {
@@ -83,23 +66,14 @@ void win32_menu_appearance(bool dark) noexcept {
                 GetProcAddress(uxtheme, reinterpret_cast<LPCSTR>(static_cast<usize>(136))));
         }
     }
-    if (!set_mode || !flush_menu_themes)
-        return;
+    if (!set_mode || !flush_menu_themes) return;
     set_mode(dark ? 2 : 0);
     flush_menu_themes();
 }
 
-const WindowCaps& window_caps() noexcept {
-    return kCaps;
-}
+bool window_native_caption_buttons() noexcept { return true; }
 
-void window_destroy(Window window) noexcept {
-    DestroyWindow(win32_hwnd(window));
-}
-
-NativeWindow window_surface_native(Window window) noexcept {
-    return window;
-}
+NativeWindow window_surface_native(Window window) noexcept { return window; }
 
 void window_show(Window window, ShowMode mode) noexcept {
     int command = SW_SHOWDEFAULT;
@@ -113,13 +87,11 @@ void window_show(Window window, ShowMode mode) noexcept {
     case ShowMode::show_default:
         // A window restored maximized (win32_window_create) shows maximized. SW_SHOWDEFAULT would take the launcher's
         // SW_SHOWNORMAL, which restores it.
-        command = IsZoomed(win32_hwnd(window)) ? SW_SHOWMAXIMIZED : SW_SHOWDEFAULT;
+        command = (GetWindowLongPtrW(win32_hwnd(window), GWL_STYLE) & WS_MAXIMIZE) ? SW_SHOWMAXIMIZED
+                                                                                    : SW_SHOWDEFAULT;
         break;
     case ShowMode::minimize_no_activate:
         command = SW_SHOWMINNOACTIVE;
-        break;
-    case ShowMode::restore:
-        command = SW_RESTORE;
         break;
     }
     ShowWindow(win32_hwnd(window), command);
@@ -128,8 +100,7 @@ void window_show(Window window, ShowMode mode) noexcept {
 void window_set_title(Window window, Utf8View title) noexcept {
     u16 text[256];
     u32 written = 0, next = 0;
-    if (!utf8_copy_utf16_range(title, 0, title.bytes, {text, 255}, &written, &next))
-        written = 0;
+    if (!utf8_copy_utf16_range(title, 0, title.bytes, {text, 255}, &written, &next)) written = 0;
     text[written] = 0;
     SetWindowTextW(win32_hwnd(window), reinterpret_cast<const wchar_t*>(text));
 }
@@ -140,17 +111,15 @@ void window_minimize(Window window) noexcept {
 
 void window_toggle_maximize(Window window) noexcept {
     const HWND hwnd = win32_hwnd(window);
-    SendMessageW(hwnd, WM_SYSCOMMAND, IsZoomed(hwnd) ? SC_RESTORE : SC_MAXIMIZE, 0);
+    const bool maximized = (GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_MAXIMIZE) != 0;
+    SendMessageW(hwnd, WM_SYSCOMMAND, maximized ? SC_RESTORE : SC_MAXIMIZE, 0);
 }
 
-void window_request_close(Window window) noexcept {
-    PostMessageW(win32_hwnd(window), WM_CLOSE, 0, 0);
-}
+void window_request_close(Window window) noexcept { PostMessageW(win32_hwnd(window), WM_CLOSE, 0, 0); }
 
 bool window_set_fullscreen(Window window, bool fullscreen) noexcept {
     const HWND hwnd = win32_hwnd(window);
-    if (fullscreen == g_fullscreen.on)
-        return false;
+    if (fullscreen == g_fullscreen.on) return false;
     if (fullscreen) {
         reset_value(&g_fullscreen.placement);
         g_fullscreen.placement.length = sizeof(g_fullscreen.placement);
@@ -179,8 +148,6 @@ void window_show_system_menu(Window window, float, float) noexcept {
     PostMessageW(win32_hwnd(window), WM_SYSCOMMAND, SC_KEYMENU, key::space);
 }
 
-void window_set_min_size(Window, u32, u32) noexcept {}
-
 void window_request_attention(Window window, Attention attention) noexcept {
     const bool start = attention == Attention::flash;
     FLASHWINFO info{sizeof(info), win32_hwnd(window),
@@ -195,30 +162,24 @@ bool window_set_capture_excluded(Window window, bool excluded) noexcept {
 
 void window_set_drop_target(Window window, bool accept_files) noexcept {
     const HWND hwnd = win32_hwnd(window);
-    if (!hwnd)
-        return;
+    if (!hwnd) return;
     if (g_drop_window != hwnd) {
         g_drop_window = hwnd;
         g_drop_registered = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_ACCEPTFILES) != 0;
     }
-    if (g_drop_registered == accept_files)
-        return;
+    if (g_drop_registered == accept_files) return;
     const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
     SetWindowLongPtrW(hwnd, GWL_EXSTYLE,
                       accept_files ? style | WS_EX_ACCEPTFILES : style & ~LONG_PTR{WS_EX_ACCEPTFILES});
     g_drop_registered = accept_files;
 }
 
-void window_invalidate(Window window) noexcept {
-    InvalidateRect(win32_hwnd(window), nullptr, FALSE);
-}
+void window_invalidate(Window window) noexcept { InvalidateRect(win32_hwnd(window), nullptr, FALSE); }
 
 void window_set_cursor(Window, UiCursor cursor) noexcept {
-    const u32 index = static_cast<u32>(cursor) < kStockCursorCount ? static_cast<u32>(cursor) : 0;
-    HCURSOR& handle = g_stock_cursors[index];
+    HCURSOR& handle = g_stock_cursors[static_cast<u32>(cursor)];
     if (!handle)
-        if (const wchar_t* resource = cursor_resource(static_cast<UiCursor>(index)))
-            handle = LoadCursorW(nullptr, resource);
+        if (const wchar_t* resource = cursor_resource(cursor)) handle = LoadCursorW(nullptr, resource);
     SetCursor(handle);
 }
 
@@ -226,8 +187,7 @@ void window_request_cursor_refresh(Window window) noexcept {
     const HWND hwnd = win32_hwnd(window);
     POINT cursor{};
     // Captured drags own their cursor until release.
-    if (!hwnd || GetCapture() || !GetCursorPos(&cursor) || WindowFromPoint(cursor) != hwnd)
-        return;
+    if (!hwnd || GetCapture() || !GetCursorPos(&cursor) || WindowFromPoint(cursor) != hwnd) return;
     const LRESULT hit = SendMessageW(hwnd, WM_NCHITTEST, 0, MAKELPARAM(cursor.x, cursor.y));
     SendMessageW(hwnd, WM_SETCURSOR, reinterpret_cast<WPARAM>(hwnd), MAKELPARAM(static_cast<WORD>(hit), WM_MOUSEMOVE));
 }
@@ -237,8 +197,7 @@ bool window_pointer_position(Window window, float* x_px, float* y_px) noexcept {
     float x = 0, y = 0;
     if (!win32_detail::dispatch_cursor(hwnd, &x, &y)) {
         POINT point{};
-        if (!GetCursorPos(&point) || !ScreenToClient(hwnd, &point))
-            return false;
+        if (!GetCursorPos(&point) || !ScreenToClient(hwnd, &point)) return false;
         x = static_cast<float>(point.x);
         y = static_cast<float>(point.y);
     }
@@ -247,19 +206,14 @@ bool window_pointer_position(Window window, float* x_px, float* y_px) noexcept {
     return true;
 }
 
-void window_capture_pointer(Window window) noexcept {
-    SetCapture(win32_hwnd(window));
-}
+void window_capture_pointer(Window window) noexcept { SetCapture(win32_hwnd(window)); }
 
 // Pointer capture and keyboard focus belong to the main window; never release another owner's capture.
 void window_release_capture(Window window) noexcept {
-    if (GetCapture() == win32_hwnd(window))
-        ReleaseCapture();
+    if (GetCapture() == win32_hwnd(window)) ReleaseCapture();
 }
 
-bool window_pointer_captured(Window window) noexcept {
-    return GetCapture() == win32_hwnd(window);
-}
+bool window_pointer_captured(Window window) noexcept { return GetCapture() == win32_hwnd(window); }
 
 // One copy: the callers ignore the result, so inlining would only repeat the GetFocus checks at every click.
 __declspec(noinline) bool window_focus(Window window) noexcept {
@@ -285,16 +239,10 @@ u32 window_display_count() noexcept {
 
 u32 window_state(Window window) noexcept {
     const HWND hwnd = win32_hwnd(window);
-    u32 state = 0;
-    if (IsIconic(hwnd))
-        state |= state_minimized;
-    if (IsWindowVisible(hwnd))
-        state |= state_visible;
-    if (IsZoomed(hwnd))
-        state |= state_maximized;
-    if (g_fullscreen.on)
-        state |= state_fullscreen;
-    return state;
+    // IsIconic and IsZoomed only test the WS_MINIMIZE and WS_MAXIMIZE bits of the style.
+    const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    return ((style & WS_MINIMIZE) ? state_minimized : 0) | ((style & WS_MAXIMIZE) ? state_maximized : 0) |
+           (IsWindowVisible(hwnd) ? state_visible : 0) | (g_fullscreen.on ? state_fullscreen : 0);
 }
 
 bool window_placement(Window window, WindowPlacement* placement) noexcept {
@@ -302,24 +250,21 @@ bool window_placement(Window window, WindowPlacement* placement) noexcept {
     WINDOWPLACEMENT saved{};
     saved.length = sizeof(saved);
     // A full-screen window saves the placement it had before.
-    if (g_fullscreen.on)
-        saved = g_fullscreen.placement;
-    else if (!GetWindowPlacement(hwnd, &saved))
-        return false;
-    const bool zoomed = g_fullscreen.on ? saved.showCmd == SW_SHOWMAXIMIZED : IsZoomed(hwnd) != FALSE;
-    const bool iconic = !g_fullscreen.on && IsIconic(hwnd);
+    if (g_fullscreen.on) saved = g_fullscreen.placement;
+    else if (!GetWindowPlacement(hwnd, &saved)) return false;
+    const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    const bool zoomed = g_fullscreen.on ? saved.showCmd == SW_SHOWMAXIMIZED : (style & WS_MAXIMIZE) != 0;
+    const bool iconic = !g_fullscreen.on && (style & WS_MINIMIZE) != 0;
     RECT rect = saved.rcNormalPosition;
     if (!g_fullscreen.on && !zoomed && !iconic) {
         // A restored window is where its rectangle is. A window snapped to half the screen is restored too, but its
         // normal position is the one from before the snap.
-        if (!GetWindowRect(hwnd, &rect))
-            return false;
+        if (!GetWindowRect(hwnd, &rect)) return false;
     } else {
         // The normal position is in workspace coordinates: from the work area of the window's monitor.
         MONITORINFO monitor{};
         monitor.cbSize = sizeof(monitor);
-        if (!GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &monitor))
-            return false;
+        if (!GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &monitor)) return false;
         const LONG dx = monitor.rcWork.left - monitor.rcMonitor.left, dy = monitor.rcWork.top - monitor.rcMonitor.top;
         rect = {rect.left + dx, rect.top + dy, rect.right + dx, rect.bottom + dy};
     }
@@ -328,27 +273,18 @@ bool window_placement(Window window, WindowPlacement* placement) noexcept {
     return window_placement_valid(*placement);
 }
 
-u32 window_resize_border(Window, u32 dpi) noexcept {
-    return static_cast<u32>(window_frame_border(dpi));
-}
+u32 window_resize_border(Window, u32 dpi) noexcept { return static_cast<u32>(window_frame_border(dpi)); }
 
 // The DWM border of a restored window lies outside the client at the sides but over the client's top row; none while
 // maximized.
 bool window_frame_inset(Window window, u32* pixels) noexcept {
-    using GetWindowAttribute = HRESULT(WINAPI*)(HWND, DWORD, void*, DWORD);
-    static GetWindowAttribute get_attribute;
-    static bool resolved;
-    if (!resolved) {
-        resolved = true;
-        if (const HMODULE dwm = LoadLibraryExW(L"dwmapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32))
-            get_attribute = reinterpret_cast<GetWindowAttribute>(GetProcAddress(dwm, "DwmGetWindowAttribute"));
-    }
-    constexpr DWORD kExtendedFrameBounds = 9;
     const HWND hwnd = win32_hwnd(window);
     RECT visible{}, client{};
     POINT origin{};
-    if (!get_attribute || !IsWindowVisible(hwnd) || IsIconic(hwnd) || !GetClientRect(hwnd, &client) ||
-        !ClientToScreen(hwnd, &origin) || FAILED(get_attribute(hwnd, kExtendedFrameBounds, &visible, sizeof(visible))))
+    WINCOMPATTRDATA bounds{8, &visible, sizeof(visible)}; // DWMWA_EXTENDED_FRAME_BOUNDS (win32.hpp)
+    if (!IsWindowVisible(hwnd) || (GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_MINIMIZE) ||
+        !GetClientRect(hwnd, &client) || !ClientToScreen(hwnd, &origin) ||
+        !GetWindowCompositionAttribute(hwnd, &bounds))
         return false;
     const LONG side = minimum(origin.x - visible.left, visible.right - origin.x - client.right);
     const LONG frame = side - (origin.y - visible.top);
@@ -356,22 +292,13 @@ bool window_frame_inset(Window window, u32* pixels) noexcept {
     return true;
 }
 
-bool window_frame_callback_request(Window) noexcept {
-    return true;
-}
-
-void window_set_frame_listener(Window, FrameListener, void*) noexcept {}
-
-void window_wake(Window window) noexcept {
-    PostMessageW(win32_hwnd(window), WM_NULL, 0, 0);
-}
+void window_wake(Window window) noexcept { PostMessageW(win32_hwnd(window), WM_NULL, 0, 0); }
 
 // Pointer events go through the window procedure as the messages Windows itself sends (the application's own
 // hooks see them, and a nested SendMessage keeps its timing); anything else is handed to the sink directly.
 bool window_inject(Window window, const WindowEvent& event, WindowEventResult* result) noexcept {
     const HWND hwnd = win32_hwnd(window);
-    if (result)
-        *result = {};
+    if (result) *result = {};
     WPARAM wparam = 0;
     UINT message = 0;
     const u32 buttons = event.pointer.buttons;
@@ -382,32 +309,29 @@ bool window_inject(Window window, const WindowEvent& event, WindowEventResult* r
                  ((buttons & pointer_button_bit(PointerButton::middle)) ? MK_MBUTTON : 0) |
                  ((event.modifiers & mod_shift) ? MK_SHIFT : 0) | ((event.modifiers & mod_ctrl) ? MK_CONTROL : 0);
         // Each button has a row of three messages (press, release, double click), in PointerButton order.
-        if (event.type == EventType::pointer_move)
-            message = WM_MOUSEMOVE;
+        if (event.type == EventType::pointer_move) message = WM_MOUSEMOVE;
         else if (event.button <= static_cast<u8>(PointerButton::middle))
             message = WM_LBUTTONDOWN + 3u * event.button + (event.type == EventType::pointer_up);
         if (message) {
             SendMessageW(hwnd, message, wparam,
                          MAKELPARAM(static_cast<i32>(event.pointer.x), static_cast<i32>(event.pointer.y)));
-            if (result)
-                result->handled = true;
+            if (result) result->handled = true;
             return true;
         }
     }
     if (event.type == EventType::wheel) {
         POINT screen{static_cast<LONG>(event.wheel.x), static_cast<LONG>(event.wheel.y)};
-        if (!ClientToScreen(hwnd, &screen))
-            return false;
+        if (!ClientToScreen(hwnd, &screen)) return false;
         const i32 delta = event.wheel.dy120 ? event.wheel.dy120 : event.wheel.dx120;
         SendMessageW(hwnd, event.wheel.dy120 ? WM_MOUSEWHEEL : WM_MOUSEHWHEEL, MAKEWPARAM(0, delta),
                      MAKELPARAM(screen.x, screen.y));
-        if (result)
-            result->handled = true;
+        if (result) result->handled = true;
         return true;
     }
     WindowEvent synthetic = event;
     synthetic.flags |= ev_synthetic;
-    return win32_detail::deliver(synthetic, result);
+    win32_detail::deliver(synthetic, result);
+    return true;
 }
 
 } // namespace maicord

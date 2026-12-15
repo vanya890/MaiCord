@@ -1,7 +1,6 @@
 #include "av1_gpu_stream.hpp"
 #include "gpu_stream_decoder_backend.hpp"
 
-#include "maicord/core/memory.hpp"
 // The AV1 backend of both systems over their submission (av1_gpu_stream_create, av1_gpu_stream_submit): once per
 // frame and no byte loop, compiled for size.
 #pragma clang attribute push(__attribute__((minsize)), apply_to = function)
@@ -33,7 +32,6 @@ inline void decode_frame(GpuStream* stream, ConstSlice<u8> unit, u32 rtp_timesta
     const Av1FrameHeader& header = state->header;
     state->frame_open = false;
     if (state->waiting && header.frame_type != av1_key_frame) {
-        saturating_increment(state->dropped);
         stream_request_keyframe(stream, state->unsupported);
         return;
     }
@@ -51,10 +49,8 @@ inline void decode_frame(GpuStream* stream, ConstSlice<u8> unit, u32 rtp_timesta
         av1_stream_clear_references(state);
         state->sequence_changed = false;
         if (!created) {
-            if (state->unsupported)
-                av1_stream_lose(state);
-            else
-                damaged(stream);
+            if (state->unsupported) av1_stream_lose(state);
+            else damaged(stream);
             return;
         }
         saturating_increment(stream->stats.reinitializations);
@@ -77,8 +73,7 @@ inline void decode_frame(GpuStream* stream, ConstSlice<u8> unit, u32 rtp_timesta
     saturating_increment(state->decoded);
     state->waiting = false;
     stream->last_request_ms = 0; // A keyframe arrived or the stream is healthy.
-    if (header.show_frame)
-        present(stream, surface, header, rtp_timestamp);
+    if (header.show_frame) present(stream, surface, header, rtp_timestamp);
 }
 
 inline void show_existing(GpuStream* stream, u32 rtp_timestamp) noexcept {
@@ -86,7 +81,6 @@ inline void show_existing(GpuStream* stream, u32 rtp_timestamp) noexcept {
     const Av1FrameHeader& header = state->header;
     const u8 surface = state->slot_surface[header.frame_to_show_map_idx];
     if (state->waiting || surface == kAv1NoSurface) {
-        saturating_increment(state->dropped);
         stream_request_keyframe(stream, state->unsupported);
         return;
     }
@@ -96,20 +90,15 @@ inline void show_existing(GpuStream* stream, u32 rtp_timestamp) noexcept {
 }
 } // namespace
 
-void av1_gpu_stream_reset(GpuStream* stream) noexcept {
-    av1_stream_reset(&stream->av1);
-}
+void av1_gpu_stream_reset(GpuStream* stream) noexcept { av1_stream_reset(&stream->av1); }
 
 void av1_gpu_stream_decode(GpuStream* stream, ConstSlice<u8> bytes, u32 rtp_timestamp, bool intact,
                            bool resynchronize) noexcept {
     Av1GpuStreamState* state = &stream->av1;
-    if (resynchronize)
-        av1_stream_lose(state);
+    if (resynchronize) av1_stream_lose(state);
 #if defined(_WIN32)
-    if (stream->stats.device_lost) { // Only DXVA reports a lost device.
-        saturating_increment(state->dropped);
+    if (stream->stats.device_lost) // Only DXVA reports a lost device.
         return;
-    }
 #endif
     state->frame_open = false;
     u32 offset = 0;
@@ -120,8 +109,7 @@ void av1_gpu_stream_decode(GpuStream* stream, ConstSlice<u8> bytes, u32 rtp_time
             damaged(stream);
             return;
         }
-        if (state->have_sequence && !av1_stream_in_operating_point(state->sequence, obu))
-            continue;
+        if (state->have_sequence && !av1_stream_in_operating_point(state->sequence, obu)) continue;
         if (obu.type == kAv1ObuSequenceHeader) {
             Av1SequenceHeader sequence;
             if (av1_parse_sequence_header(obu.payload, &sequence) != Av1Status::ok) {
@@ -144,11 +132,10 @@ void av1_gpu_stream_decode(GpuStream* stream, ConstSlice<u8> bytes, u32 rtp_time
         const bool header = obu.type == kAv1ObuFrameHeader || obu.type == kAv1ObuFrame;
         if (!header && obu.type != kAv1ObuTileGroup)
             continue; // Metadata, padding, tile lists, redundant frame headers.
-        if (obu.type == kAv1ObuFrameHeader && frame_header_seen)
-            continue;
+        if (obu.type == kAv1ObuFrameHeader && frame_header_seen) continue;
         if (!intact || !state->have_sequence || state->unsupported) {
             // Parameter sets above still apply; nothing is decoded until a keyframe.
-            saturating_increment(intact ? state->dropped : state->damaged);
+            if (!intact) saturating_increment(state->damaged);
             av1_stream_lose(state);
             stream_request_keyframe(stream, state->unsupported);
             return;
@@ -173,8 +160,7 @@ void av1_gpu_stream_decode(GpuStream* stream, ConstSlice<u8> bytes, u32 rtp_time
             frame_header_seen = true;
             state->frame_open = true;
             state->tile_count = 0;
-            if (obu.type == kAv1ObuFrameHeader)
-                continue;
+            if (obu.type == kAv1ObuFrameHeader) continue;
             group = {obu.payload.data + state->header.header_bytes,
                      obu.payload.count - state->header.header_bytes};
         } else if (!state->frame_open) {
@@ -191,8 +177,7 @@ void av1_gpu_stream_decode(GpuStream* stream, ConstSlice<u8> bytes, u32 rtp_time
             decode_frame(stream, bytes, rtp_timestamp);
         }
     }
-    if (state->frame_open)
-        damaged(stream);
+    if (state->frame_open) damaged(stream);
 }
 
 void av1_gpu_stream_drain(GpuStream*) noexcept {
@@ -201,7 +186,6 @@ void av1_gpu_stream_drain(GpuStream*) noexcept {
 void av1_gpu_stream_stats(const GpuStream& stream, GpuStreamDecoderStats* stats) noexcept {
     const Av1GpuStreamState& state = stream.av1;
     stats->decoded = state.decoded;
-    stats->dropped = state.dropped;
     stats->damaged = state.damaged;
     stats->unsupported = state.unsupported;
 }

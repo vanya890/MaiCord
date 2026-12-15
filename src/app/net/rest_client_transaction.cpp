@@ -8,67 +8,54 @@
 #include "maicord/core/hash.hpp"
 #include "maicord/core/scratch_pages.hpp"
 #include "maicord/protocol/auth/user_auth.hpp"
+#include "maicord/protocol/http/client_user_agent.hpp"
 
 namespace maicord {
 namespace rest_client_detail {
 
 volatile LONG g_trace_serial = 0;
 
-} // namespace rest_client_detail
-namespace {
-
-inline constexpr u32 kRequestHeadBytes = 4 * 1024;
-inline constexpr u32 kNormalUserRequestHeadBytes = 28 * 1024;
+static constexpr u32 kRequestHeadBytes = 4 * 1024;
+static constexpr u32 kNormalUserRequestHeadBytes = 28 * 1024;
 // Room for the CAPTCHA answer, the experiments fingerprint and the cookies.
-inline constexpr u32 kUserAuthRequestHeadBytes = 20 * 1024;
+static constexpr u32 kUserAuthRequestHeadBytes = 20 * 1024;
 static_assert(kRequestHeadBytes <= kRestMaximumHeaderBytes &&
               kNormalUserRequestHeadBytes <= kRestMaximumHeaderBytes &&
               kUserAuthRequestHeadBytes <= kRestMaximumHeaderBytes);
 
-inline constexpr u32 kUserClientMetadataBytes =
+static constexpr u32 kUserClientMetadataBytes =
     kRestUserSuperPropertiesMaximumBytes + kRestUserLocaleMaximumBytes + kRestUserTimezoneMaximumBytes +
     kRestUserAcceptLanguageMaximumBytes;
 
-// How long the client holds an endpoint after a 503 that names no usable Retry-After.
-inline constexpr u64 kServiceUnavailableHoldMs = 5000;
-
-} // namespace
-namespace rest_client_detail {
-
 RestEndpointKey endpoint_key(ConstSlice<u8> target) noexcept {
     u32 bytes = 0;
-    while (bytes < target.count && target[bytes] != '?')
-        ++bytes;
+    while (bytes < target.count && target[bytes] != '?') ++bytes;
     return {hash64_counted_bytes(kHash64Seed, target.data, bytes),
             hash64_counted_bytes(~kHash64Seed, target.data, bytes), bytes};
 }
 
 static RestEndpointGateEntry* endpoint_entry(RestEndpointGate* gate, RestEndpointLease lease) noexcept {
     // A nonzero generation comes only from endpoint_gate_acquire, with an index inside the gate.
-    if (!lease.generation)
-        return nullptr;
+    if (!lease.generation) return nullptr;
     auto& entry = gate->entries[lease.index];
     return entry.generation == lease.generation && entry.in_flight ? &entry : nullptr;
 }
 
 EndpointGateResult endpoint_gate_acquire(RestEndpointGate* gate, RestEndpointKey key, u64 now_ms,
                                          RestEndpointLease* lease) noexcept {
-    if (!key.path_bytes || lease->generation)
-        return {EndpointGateKind::error, 0};
+    if (!key.path_bytes || lease->generation) return {EndpointGateKind::error, 0};
+    if (gate->global_retry_at_ms > now_ms) return {EndpointGateKind::waiting, gate->global_retry_at_ms};
     u32 available = kRestEndpointGateCapacity;
     u64 reclaim_at_ms = 0;
     for (u32 i = 0; i < kRestEndpointGateCapacity; ++i) {
         auto& entry = gate->entries[i];
         if (entry.generation && entry.path_bytes == key.path_bytes && entry.key_low == key.key_low &&
             entry.key_high == key.key_high) {
-            if (entry.retry_at_ms > now_ms)
-                return {EndpointGateKind::waiting, entry.retry_at_ms};
+            if (entry.retry_at_ms > now_ms) return {EndpointGateKind::waiting, entry.retry_at_ms};
             // After an outage, release one probe at a time. Requests already
             // admitted before the floor was observed may still be completing.
-            if (entry.retry_at_ms && entry.in_flight)
-                return {EndpointGateKind::busy, 0};
-            if (entry.in_flight == 0xffffu)
-                return {EndpointGateKind::error, 0};
+            if (entry.retry_at_ms && entry.in_flight) return {EndpointGateKind::busy, 0};
+            if (entry.in_flight == 0xffffu) return {EndpointGateKind::error, 0};
             if (!entry.in_flight) {
                 const u16 generation = static_cast<u16>(entry.generation + 1);
                 entry.generation = generation ? generation : static_cast<u16>(1);
@@ -99,17 +86,19 @@ EndpointGateResult endpoint_gate_acquire(RestEndpointGate* gate, RestEndpointKey
 static EndpointGateResult endpoint_gate_recheck(RestEndpointGate* gate, RestEndpointLease lease,
                                                 u64 now_ms) noexcept {
     const auto* entry = endpoint_entry(gate, lease);
-    if (!entry)
-        return {EndpointGateKind::error, 0};
-    return entry->retry_at_ms > now_ms ? EndpointGateResult{EndpointGateKind::waiting, entry->retry_at_ms}
-                                       : EndpointGateResult{EndpointGateKind::acquired, 0};
+    if (!entry) return {EndpointGateKind::error, 0};
+    const u64 until = maximum(entry->retry_at_ms, gate->global_retry_at_ms);
+    return until > now_ms ? EndpointGateResult{EndpointGateKind::waiting, until}
+                          : EndpointGateResult{EndpointGateKind::acquired, 0};
 }
 
-static bool endpoint_gate_observe(RestEndpointGate* gate, RestEndpointLease lease, u64 deadline_ms) noexcept {
+// Holds the leased path (and with `global` every request) until deadline_ms.
+static bool endpoint_gate_observe(RestEndpointGate* gate, RestEndpointLease lease, u64 deadline_ms,
+                                  bool global = false) noexcept {
     auto* entry = endpoint_entry(gate, lease);
-    if (!entry)
-        return false;
+    if (!entry) return false;
     entry->retry_at_ms = maximum(entry->retry_at_ms, deadline_ms);
+    if (global) gate->global_retry_at_ms = maximum(gate->global_retry_at_ms, deadline_ms);
     return true;
 }
 
@@ -117,29 +106,18 @@ bool endpoint_gate_release(RestEndpointGate* gate, RestEndpointLease* lease, u64
                            bool settled) noexcept {
     auto* entry = endpoint_entry(gate, *lease);
     reset_value(lease);
-    if (!entry)
-        return false;
+    if (!entry) return false;
     --entry->in_flight;
-    if (settled && !entry->in_flight && entry->retry_at_ms <= now_ms)
-        entry->retry_at_ms = 0;
+    if (settled && !entry->in_flight && entry->retry_at_ms <= now_ms) entry->retry_at_ms = 0;
     return true;
 }
 
-struct RestLocalRates {
-    RestRateScheduler scheduler;
-    RestRateBucket buckets[kRateBucketCount];
-    RestRateBinding bindings[kRateBindingCount];
-    RestEndpointGate endpoint_gate;
-};
-
 // Called with the shared lock held. IOCP signals coalesce. Only a peer that waits for admission gets one, so an
 // idle peer stays asleep through the other lane's completions.
-void rate_changed(RestClientRuntime* runtime) noexcept {
+static void rate_changed(RestClientRuntime* runtime) noexcept {
     auto* shared = runtime->owner->shared;
-    if (!shared)
-        return;
-    if (shared->mutation_owner == runtime->owner)
-        shared->mutation_owner = nullptr;
+    if (!shared) return;
+    if (shared->mutation_owner == runtime->owner) shared->mutation_owner = nullptr;
     for (auto* peer : shared->clients) {
         if (peer && peer != runtime->owner && peer->runtime) {
             auto* other = static_cast<RestClientRuntime*>(peer->runtime);
@@ -151,13 +129,7 @@ void rate_changed(RestClientRuntime* runtime) noexcept {
 
 void cancel_rate_lease(RestClientRuntime* runtime) noexcept {
     RateLock guard(runtime);
-    bool changed = endpoint_gate_release(runtime->endpoint_gate, &runtime->endpoint_lease,
-                                         clock_monotonic_milliseconds());
-    if (runtime->transaction.lease.active) {
-        rest_rate_cancel(runtime->scheduler, &runtime->transaction.lease);
-        changed = true;
-    }
-    if (changed)
+    if (endpoint_gate_release(runtime->endpoint_gate, &runtime->endpoint_lease, clock_monotonic_milliseconds()))
         rate_changed(runtime);
 }
 
@@ -185,7 +157,7 @@ static constexpr u32 user_auth_secure_fixed_storage_bytes(u32 request_capacity) 
 }
 
 static inline u32 page_rounded_bytes(u64 raw) noexcept {
-    const u64 rounded = (raw + 4095ull) & ~4095ull;
+    const u64 rounded = align_up(raw, u64{4096});
     return rounded <= ~0u ? static_cast<u32>(rounded) : 0;
 }
 
@@ -193,27 +165,24 @@ u32 user_auth_secure_bytes(u32 response_capacity, u32 request_capacity) noexcept
     if (response_capacity < kRestClientMinimumResponseBytes ||
         response_capacity > kUserAuthMaximumResponseBytes ||
         (request_capacity != kUserAuthMaximumRequestBodyBytes &&
-         request_capacity != kUserAuthResetRequestBodyBytes)) {
+         request_capacity != kUserAuthResetRequestBodyBytes))
         return 0;
-    }
     return page_rounded_bytes(user_auth_secure_fixed_storage_bytes(request_capacity));
 }
 
 u32 allocation_bytes(u32 response_capacity, bool user_auth_mode, bool normal_user, bool shared) noexcept {
     if (response_capacity < kRestClientMinimumResponseBytes ||
         response_capacity > (user_auth_mode ? kUserAuthMaximumResponseBytes
-                                            : kRestClientMaximumResponseBytes)) {
+                                            : kRestClientMaximumResponseBytes))
         return 0;
-    }
     // An ordinary client's body has its own reservation (assign_storage).
     const u64 raw =
-        static_cast<u64>(sizeof(RestClientRuntime)) + (shared ? 0 : sizeof(RestLocalRates)) +
-        (user_auth_mode ? kHandshakeOutputBytes + kUserClientMetadataBytes
+        static_cast<u64>(sizeof(RestClientRuntime)) + (shared ? 0 : sizeof(RestEndpointGate)) +
+        (user_auth_mode ? kUserAuthHandshakeOutputBytes + kUserClientMetadataBytes
                         : static_cast<u64>(ordinary_fixed_storage_bytes(normal_user)));
     return page_rounded_bytes(raw);
 }
 
-// The four user-header buffers, laid out back to back from cursor.
 static void assign_user_metadata(RestClientRuntime* runtime, u8* cursor) noexcept {
     runtime->user_super_properties = cursor;
     cursor += kRestUserSuperPropertiesMaximumBytes;
@@ -227,23 +196,15 @@ static void assign_user_metadata(RestClientRuntime* runtime, u8* cursor) noexcep
 // False when the system refuses the reservation or the commit of an ordinary client's body.
 bool assign_storage(RestClientRuntime* runtime, RestSharedState* shared) noexcept {
     u8* cursor = reinterpret_cast<u8*>(runtime) + sizeof(RestClientRuntime);
-    if (shared) {
-        runtime->scheduler = &shared->scheduler;
-        runtime->endpoint_gate = &shared->endpoint_gate;
-    } else {
-        auto* local = reinterpret_cast<RestLocalRates*>(cursor);
-        cursor += sizeof(RestLocalRates);
-        runtime->scheduler = &local->scheduler;
-        runtime->endpoint_gate = &local->endpoint_gate;
-        rest_rate_scheduler_initialize(runtime->scheduler, {local->buckets, kRateBucketCount},
-                                       {local->bindings, kRateBindingCount});
-    }
+    // A client of its own holds its pauses after the runtime (zeroed pages).
+    runtime->endpoint_gate = shared ? &shared->endpoint_gate : reinterpret_cast<RestEndpointGate*>(cursor);
+    if (!shared) cursor += sizeof(RestEndpointGate);
     if (runtime->user_auth_mode) {
         assign_user_metadata(runtime, cursor);
         // Metadata uses the ordinary allocation, before its final aligned TLS
-        // output block. Passwords, CAPTCHA values, and request heads stay locked.
+        // output block. Passwords, CAPTCHA values, and request heads stay in secure storage.
         runtime->handshake_output = reinterpret_cast<u8*>(runtime) + runtime->allocation_bytes -
-                                    kHandshakeOutputBytes;
+                                    kUserAuthHandshakeOutputBytes;
         cursor = runtime->secret_storage.data;
         runtime->request_body = cursor;
         cursor += runtime->request_body_capacity;
@@ -264,9 +225,6 @@ bool assign_storage(RestClientRuntime* runtime, RestSharedState* shared) noexcep
     cursor += kRestClientMaximumTargetBytes;
     runtime->encrypted_storage = cursor;
     cursor += kEncryptedInputBytes;
-    // Put the page-sized handshake/inflate block at the end of the already
-    // page-rounded allocation. Its output then touches no extra boundary page;
-    // the existing tail padding sits before it instead of after the small fields.
     runtime->handshake_output = reinterpret_cast<u8*>(runtime) + runtime->allocation_bytes - kHandshakeOutputBytes;
     runtime->record_output = cursor;
     cursor += kRecordOutputBytes;
@@ -280,16 +238,14 @@ bool assign_storage(RestClientRuntime* runtime, RestSharedState* shared) noexcep
     runtime->request_head = cursor + kRestMaximumHeaderBytes - runtime->request_head_capacity;
     runtime->response_input = cursor;
     cursor += kRestMaximumHeaderBytes;
-    if (runtime->authorization == RestAuthorization::normal_user)
-        assign_user_metadata(runtime, cursor);
+    if (runtime->authorization == RestAuthorization::normal_user) assign_user_metadata(runtime, cursor);
     // Reads start only after all outgoing plaintext is committed and erased, so both phases share a body.
     // Its reservation holds the largest response, and the configured capacity stays committed.
     const u32 body_bytes =
         page_rounded_bytes(maximum(kRestClientMaximumRequestBodyBytes, runtime->response_capacity));
     auto* body = static_cast<u8*>(pages_reserve(kRestClientMaximumLargeResponseBytes));
     if (!body || !pages_commit(body, body_bytes)) {
-        if (body)
-            pages_release(body);
+        if (body) pages_release(body);
         return false;
     }
     runtime->request_body = runtime->response_body = runtime->default_body = body;
@@ -303,7 +259,7 @@ static RestClientPhase load_phase(const RestClient* client) noexcept {
 }
 
 void publish_phase(RestClient* client, RestClientPhase phase) noexcept {
-    InterlockedExchange(&client->phase, static_cast<LONG>(phase));
+    write_release(&client->phase, static_cast<LONG>(phase));
 }
 
 static const char* phase_name(RestClientPhase phase) noexcept {
@@ -334,20 +290,16 @@ void publish_worker_phase(RestClient* client, RestClientRuntime* runtime,
     publish_phase(client, phase);
     if (!runtime->trace_request_id || runtime->trace_phase == phase) return;
     const i64 now = clock_now();
-    TraceRecord line("phase");
-    trace_identity(line, runtime, runtime->trace_request_id);
-    line.field("phase", phase_name(phase));
-    line.field("previous", phase_name(runtime->trace_phase));
-    line.field("previous_us", clock_microseconds(runtime->clock, runtime->phase_counter, now));
-    line.field("elapsed_us", clock_microseconds(runtime->clock, runtime->request_started_counter, now));
+    const u64 spent = clock_microseconds(runtime->clock, runtime->phase_counter, now);
+    if (runtime->trace_phase == RestClientPhase::resolving) runtime->dns_us += spent;
+    else if (runtime->trace_phase == RestClientPhase::connecting) runtime->tcp_us += spent;
+    else if (runtime->trace_phase == RestClientPhase::tls_handshake) runtime->tls_us += spent;
     runtime->phase_counter = now;
     runtime->trace_phase = phase;
-    rest_trace(line.text);
 }
 void trace_busy(RestClient* client, RestClientRuntime* runtime,
                 const RestClientRequest& request) noexcept {
     if (++runtime->busy_count != 1) return;
-    runtime->busy_since_ms = clock_monotonic_milliseconds();
     TraceRecord line("submit_busy");
     trace_identity(line, runtime, request.request_id);
     line.field("route", request.route.route_id);
@@ -392,9 +344,8 @@ void publish_client_failure(RestClient* client, RestClientError error,
                             u32 native_error) noexcept {
     if (InterlockedCompareExchange(&client->error, static_cast<LONG>(error),
                                    static_cast<LONG>(RestClientError::none)) ==
-        static_cast<LONG>(RestClientError::none)) {
+        static_cast<LONG>(RestClientError::none))
         InterlockedExchange(&client->native_error, static_cast<LONG>(native_error));
-    }
     publish_phase(client, RestClientPhase::failed);
     event_set(client->response_event);
 }
@@ -428,8 +379,7 @@ bool copy_user_configuration(RestClientRuntime* runtime,
 // The cookie jar a request sends and stores into: the account's for a
 // normal-user client, the signed-out login page's for a user-auth one.
 CookieJar* request_cookies(const RestClientRuntime* runtime) noexcept {
-    if (runtime->user_auth_mode)
-        return signed_out_cookies();
+    if (runtime->user_auth_mode) return signed_out_cookies();
     return runtime->metadata ? runtime->metadata->cookies : nullptr;
 }
 
@@ -441,31 +391,26 @@ CookieRequest cookie_request(const RestClientRuntime* runtime) noexcept {
             true};
 }
 
-// The super properties and locale as the live metadata reports them for this request.
 inline static void refresh_user_metadata(RestClientRuntime* runtime) noexcept {
-    if (!runtime->metadata)
-        return;
+    if (!runtime->metadata) return;
     const u32 bytes = client_session_metadata_request(
         runtime->metadata, clock_unix_milliseconds(), &runtime->metadata_revision,
         {runtime->user_super_properties, kRestUserSuperPropertiesMaximumBytes},
         {runtime->user_locale, kRestUserLocaleMaximumBytes}, &runtime->user_locale_bytes);
-    if (bytes)
-        runtime->user_super_properties_bytes = bytes;
+    if (bytes) runtime->user_super_properties_bytes = bytes;
 }
 
 bool initialize_auth_user_configuration(RestClientRuntime* runtime) noexcept {
     UserClientConfigurationStorage storage{};
-    if (!user_client_configuration_initialize(&storage).ok())
-        return false;
+    if (!user_client_configuration_initialize(&storage).ok()) return false;
     // Sign-in happens in the focused window, before any heartbeat session.
     GatewayUserProperties signed_out = storage.configuration.properties;
-    signed_out.client_app_state = utf8_literal("focused");
+    signed_out.client_app_state = utf8_literal(MAICORD_CLIENT_APP_STATE_FOCUSED);
     u8 scratch[kRestUserSuperPropertiesMaximumBytes];
     const auto properties = write_rest_user_super_properties(
         signed_out, {scratch, sizeof(scratch)},
         {runtime->user_super_properties, kRestUserSuperPropertiesMaximumBytes});
-    if (!properties.ok())
-        return false;
+    if (!properties.ok()) return false;
     return copy_user_configuration(runtime, {{runtime->user_super_properties, properties.bytes},
                                              {storage.discord_locale, storage.discord_locale_bytes},
                                              {storage.timezone, storage.timezone_bytes},
@@ -474,10 +419,8 @@ bool initialize_auth_user_configuration(RestClientRuntime* runtime) noexcept {
 }
 
 bool valid_locked_value(const SecureBuffer* value, u32 maximum_bytes, bool required) noexcept {
-    if (!value) {
-        return !required;
-    }
-    return value->data && value->locked && value->capacity >= value->bytes && value->bytes != 0 &&
+    if (!value) return !required;
+    return value->data && value->capacity >= value->bytes && value->bytes != 0 &&
            value->bytes <= maximum_bytes;
 }
 
@@ -513,8 +456,7 @@ RestRouteKey user_auth_route(UserAuthOperation operation) noexcept {
 
 void erase_command(RestClientRuntime* runtime, bool erase_body) noexcept {
     secure_clear_bytes(runtime->request_target, runtime->command.target_bytes);
-    if (erase_body)
-        secure_clear_bytes(runtime->request_body, runtime->command.body_bytes);
+    if (erase_body) secure_clear_bytes(runtime->request_body, runtime->command.body_bytes);
     secure_clear_bytes(runtime->request_head, runtime->command.head_bytes);
     secure_clear_bytes(runtime->audit_reason, runtime->command.audit_reason_bytes);
     secure_clear_bytes(runtime->extra_headers, runtime->command.extra_headers_bytes);
@@ -522,21 +464,23 @@ void erase_command(RestClientRuntime* runtime, bool erase_body) noexcept {
     reset_value<RestClientCommand>(&runtime->command);
 }
 
+// Erases the bytes that the response wrote to its input storage (its head carries cookies), and the request heads
+// written into that storage since the last erase (each committed span of a head is erased already). A signed-out
+// client's head goes with its command (erase_command). The body goes only when it carries a credential: a signed-out
+// client's answers and the credential answers of a signed-in one. Other answers are ordinary data.
 static void erase_response_storage(RestClientRuntime* runtime) noexcept {
-    secure_clear_bytes(runtime->response_input, kRestMaximumHeaderBytes);
-    if (runtime->response.http.body_bytes != 0) {
+    secure_clear_bytes(runtime->response_input, runtime->response.http.input_written);
+    secure_clear_bytes(runtime->request_head, runtime->request_head_written);
+    runtime->request_head_written = 0;
+    if (answer_holds_credential(runtime))
         secure_clear_bytes(runtime->response_body, runtime->response.http.body_bytes);
-    }
     reset_value<RestResponse>(&runtime->response);
 }
 
-// A signed-out client's scratch lies in its locked storage, which erases it.
+// A signed-out client's scratch lies in its secure storage, which erases it. A signed-in client's holds ordinary data.
 void release_decompression(RestClientRuntime* runtime) noexcept {
-    if (runtime->decompression && !runtime->user_auth_mode) {
-        secure_clear_bytes(runtime->decompression, runtime->decompression_capacity);
-        if (runtime->decompression != runtime->handshake_output)
-            pages_release(runtime->decompression);
-    }
+    if (runtime->decompression && !runtime->user_auth_mode && runtime->decompression != runtime->handshake_output)
+        pages_release(runtime->decompression);
     runtime->decompression = nullptr;
     runtime->decompression_capacity = 0;
 }
@@ -545,11 +489,8 @@ void release_decompression(RestClientRuntime* runtime) noexcept {
 // bank while TLS still borrows an outgoing span or while a response is ready.
 void release_extended_body(RestClientRuntime* runtime) noexcept {
     const u32 kept = runtime->default_body_bytes;
+    // The decommit and the release discard the bytes of these pages: ordinary data of a signed-in client.
     if (runtime->body_committed > kept) {
-        // A taken response cleared its bytes already. Clear the bytes that a response in progress wrote.
-        const u32 written = minimum(runtime->response.http.body_bytes, runtime->body_committed);
-        if (written > kept)
-            secure_clear_bytes(runtime->default_body + kept, written - kept);
         pages_decommit(runtime->default_body + kept, runtime->body_committed - kept);
         runtime->body_committed = kept;
     }
@@ -557,7 +498,6 @@ void release_extended_body(RestClientRuntime* runtime) noexcept {
     if (runtime->decompression_capacity > maximum(kHandshakeOutputBytes, runtime->response_capacity))
         release_decompression(runtime);
     if (!runtime->extended_body) return;
-    secure_clear_bytes(runtime->extended_body, runtime->extended_body_bytes);
     pages_release(runtime->extended_body);
     runtime->extended_body = nullptr;
     runtime->extended_body_bytes = 0;
@@ -566,11 +506,7 @@ void release_extended_body(RestClientRuntime* runtime) noexcept {
 }
 
 void release_completed_response(RestClient* client, RestClientRuntime* runtime) noexcept {
-    TraceRecord line("consumed");
-    trace_identity(line, runtime, runtime->completed.request_id);
-    line.field("ready_hold_us", clock_microseconds(runtime->clock, runtime->ready_counter, clock_now()));
-    rest_trace(line.text);
-    // The published body size is the response's body size, so this erases the published body.
+    // The published body size is the response's body size, so a credential answer's published body is erased.
     erase_response_storage(runtime);
     reset_value<RestClientResponse>(&runtime->completed);
     const auto logout = read_acquire(&runtime->logout_request_id);
@@ -579,13 +515,13 @@ void release_completed_response(RestClient* client, RestClientRuntime* runtime) 
         runtime->logout_preempt_id = 0;
         runtime->logout_cancelled = false;
     }
-    InterlockedExchange64(&runtime->logout_request_id, 0);
+    write_release(&runtime->logout_request_id, 0);
     reset_value<RestTransaction>(&runtime->transaction);
     release_extended_body(runtime);
     event_reset(client->response_event);
-    InterlockedExchange64(&client->current_request_id, 0);
+    write_release(&client->current_request_id, 0);
     publish_phase(client, RestClientPhase::idle);
-    InterlockedExchange(&client->request_state, request_state_empty);
+    write_release(&client->request_state, request_state_empty);
 }
 
 void close_transport(RestClientRuntime* runtime) noexcept {
@@ -609,16 +545,13 @@ bool transaction_in_progress(const RestTransaction& transaction) noexcept {
 }
 
 bool end_transaction(RestTransaction* transaction, RestTransactionPhase phase) noexcept {
-    if (!transaction_in_progress(*transaction))
-        return false;
+    if (!transaction_in_progress(*transaction)) return false;
     transaction->phase = phase;
     return true;
 }
 
 u32 next_wait(const RestClientRuntime* runtime, u64 now_ms) noexcept {
-    if (runtime->stopping || runtime->draining) {
-        return INFINITE;
-    }
+    if (runtime->stopping || runtime->draining) return INFINITE;
     u64 deadline = runtime->rate_wait_until_ms;
     if (transaction_in_progress(runtime->transaction))
         deadline = earliest_deadline(deadline, runtime->transaction.deadline_ms);
@@ -627,25 +560,23 @@ u32 next_wait(const RestClientRuntime* runtime, u64 now_ms) noexcept {
 
 // What finalize_response knows of an answer that publish_completed turns into its metadata.
 struct RestAnswer {
-    RestRateObservation observation;
+    RestRatePause pause;
     ApiRejection rejection;
-    bool auth_limited, action_required;
+    bool action_required;
 };
 
-inline static void prepare_response_metadata(RestClientRuntime* runtime,
-                                      const RestRateObservation& observation,
-                                      RestClientResponse* completed) noexcept {
-    const RateLimitHeaders& rate = runtime->response.parsed_head.rate;
-    completed->rate = {rate.reset_after_ms, rate.retry_after_ms, rate.fields, rate.remaining};
-    completed->retry_at_ms = observation.retry_at_ms;
+inline static void prepare_response_metadata(RestClientRuntime* runtime, const RestRatePause& pause,
+                                             RestClientResponse* completed) noexcept {
+    completed->rate = {runtime->response.parsed_head.rate.retry_after_ms};
+    completed->retry_at_ms = pause.retry_at_ms;
     completed->body_bytes = runtime->response.http.body_bytes;
     completed->status_code = runtime->response.parsed_head.head.status_code;
     completed->content_type = runtime->response.parsed_head.representation.content_type;
     completed->content_encoding = runtime->response.parsed_head.representation.content_encoding;
     completed->body_kind = rest_classify_body(
         ConstSlice<u8>{runtime->response_body, runtime->response.http.body_bytes});
-    completed->rate_limited = observation.rate_limited;
-    completed->global_rate_limit = observation.global;
+    completed->rate_limited = pause.rate_limited;
+    completed->global_rate_limit = pause.global;
 }
 
 // Publishes the request's response: `error`, or the metadata of `answer`. The worker writes `completed` in
@@ -654,27 +585,17 @@ inline static void prepare_response_metadata(RestClientRuntime* runtime,
 static void publish_completed(RestClient* client, RestClientRuntime* runtime, RestClientError error,
                               u32 native_error, const RestAnswer* answer) noexcept {
     bool cancelled = false, active_cancel = false;
-    if (!network_client_begin_publish(client, &cancelled, &active_cancel)) {
-        return;
-    }
-    if (runtime->transaction.lease.active || runtime->endpoint_lease.generation)
-        cancel_rate_lease(runtime);
+    if (!network_client_begin_publish(client, &cancelled, &active_cancel)) return;
+    if (runtime->endpoint_lease.generation) cancel_rate_lease(runtime);
     RestClientResponse& response = runtime->completed;
     if (cancelled) {
         rest_transaction_cancel(&runtime->transaction);
         erase_response_storage(runtime);
         error = RestClientError::cancelled;
         native_error = ERROR_OPERATION_ABORTED;
-        if (active_cancel) {
-            close_transport(runtime);
-        }
+        if (active_cancel) close_transport(runtime);
     } else if (answer) {
-        prepare_response_metadata(runtime, answer->observation, &response);
-        // Auth challenge/error JSON need not have the rate-limit body schema.
-        // Preserve a verified 429 even without a deadline, so its owner can hold
-        // retries instead of interpreting a challenge or inventing a short delay.
-        if (answer->auth_limited)
-            response.rate_limited = true;
+        prepare_response_metadata(runtime, answer->pause, &response);
         response.rejection = answer->rejection;
         // Retry eligibility is shared by every request type, including typing,
         // edits, reactions and commands. Keep the raw rate headers for diagnostics.
@@ -692,10 +613,7 @@ static void publish_completed(RestClient* client, RestClientRuntime* runtime, Re
     }
     response.request_id = runtime->command.request_id;
     if (runtime->authorization == RestAuthorization::normal_user) {
-        response.diagnostics = {runtime->command.route.route_id,
-                                static_cast<u64>(read_acquire(&client->requests)),
-                                static_cast<u64>(read_acquire(&client->responses)) +
-                                    1,
+        response.diagnostics = {runtime->command.route.route_id, client->requests, client->responses + 1,
                                 runtime->command.route.method};
     }
     TraceRecord line("complete");
@@ -704,7 +622,15 @@ static void publish_completed(RestClient* client, RestClientRuntime* runtime, Re
     line.field("error", static_cast<u64>(response.error));
     line.field("native_error", response.native_error);
     line.field("elapsed_us", response.elapsed_us);
+    line.field("queue_us", runtime->queue_us);
+    line.field("ttfb_us", runtime->first_byte_counter ? clock_microseconds(runtime->clock, runtime->receive_counter,
+                                                                            runtime->first_byte_counter) : 0);
     line.field("transfer_decode_us", runtime->first_byte_counter ? clock_microseconds(runtime->clock, runtime->first_byte_counter, clock_now()) : 0);
+    if (!response.reused_connection) {
+        line.field("dns_us", runtime->dns_us);
+        line.field("tcp_us", runtime->tcp_us);
+        line.field("tls_us", runtime->tls_us);
+    }
     line.field("wire_bytes", runtime->wire_body_bytes);
     line.field("body_bytes", response.body_bytes);
     line.field("encoding", static_cast<u64>(runtime->wire_encoding));
@@ -724,11 +650,10 @@ static void publish_completed(RestClient* client, RestClientRuntime* runtime, Re
     const bool response_owns_shared_body = response.error == RestClientError::none &&
                                            response.body_bytes != 0;
     erase_command(runtime, !response_owns_shared_body);
-    increment_single_writer(&client->responses); // worker thread only
+    ++client->responses;
     publish_worker_phase(client, runtime, RestClientPhase::response_ready);
     runtime->trace_request_id = 0;
-    runtime->ready_counter = clock_now();
-    InterlockedExchange(&client->request_state, request_state_ready);
+    write_release(&client->request_state, request_state_ready);
     event_set(client->response_event);
 }
 
@@ -740,9 +665,7 @@ void publish_request_error(RestClient* client, RestClientRuntime* runtime,
 
 void begin_drain(RestClient* client, RestClientRuntime* runtime, RestClientError error,
                  u32 native_error, bool cancelled) noexcept {
-    if (runtime->draining || runtime->stopping) {
-        return;
-    }
+    if (runtime->draining || runtime->stopping) return;
     cancel_rate_lease(runtime);
     if (cancelled) {
         rest_transaction_cancel(&runtime->transaction);
@@ -759,8 +682,7 @@ void begin_drain(RestClient* client, RestClientRuntime* runtime, RestClientError
 // Retries a bodyless GET the way the client's `retries` option does: after 1 s, 2 s, 4 s, then 5 s (the mean of its
 // jittered backoff from 500 ms capped at 5 s), counting the failed tries in X-Failed-Requests.
 static bool schedule_retry(RestClient* client, RestClientRuntime* runtime, u64 now_ms) noexcept {
-    if (!runtime->command.retries_left || runtime->stopping)
-        return false;
+    if (!runtime->command.retries_left || runtime->stopping) return false;
     --runtime->command.retries_left;
     ++runtime->command.failed_requests;
     erase_response_storage(runtime);
@@ -779,33 +701,49 @@ static bool retryable_transport_error(RestClientError error) noexcept {
            error == RestClientError::send || error == RestClientError::receive || error == RestClientError::response;
 }
 
+// A request on a reused keep-alive connection that failed before any byte of its answer: the server had closed the
+// idle connection. It is sent once more, at once, on a new connection, as Chromium and hyper do; never after an
+// answer byte. A signed-out request's head is not written again, so it is not sent again.
+static bool resendable(const RestClientRuntime* runtime) noexcept {
+    return runtime->transaction.reused_connection && !runtime->transaction.answered && !runtime->user_auth_mode;
+}
+
 NetworkWorkerStep finish_drain(RestClient* client, RestClientRuntime* runtime) noexcept {
-    if (!tls_stream_drained(&runtime->transport)) {
-        return NetworkWorkerStep{INFINITE, false};
-    }
-    if (runtime->stopping) {
-        return NetworkWorkerStep{INFINITE, true};
-    }
+    if (!tls_stream_drained(&runtime->transport)) return NetworkWorkerStep{INFINITE, false};
+    if (runtime->stopping) return NetworkWorkerStep{INFINITE, true};
     const RestClientError error = runtime->pending_error;
     const u32 native_error = runtime->pending_native_error;
     runtime->pending_error = RestClientError::none;
     runtime->pending_native_error = 0;
     runtime->draining = false;
     const u64 now_ms = clock_monotonic_milliseconds();
+    if ((error == RestClientError::send || error == RestClientError::receive ||
+         error == RestClientError::response) && resendable(runtime)) {
+        erase_response_storage(runtime);
+        reset_value<RestTransaction>(&runtime->transaction);
+        runtime->waiting_for_peer = false;
+        runtime->rate_wait_until_ms = now_ms;
+        publish_worker_phase(client, runtime, RestClientPhase::rate_wait);
+        return NetworkWorkerStep{0, false};
+    }
     if (retryable_transport_error(error) && schedule_retry(client, runtime, now_ms))
         return NetworkWorkerStep{next_wait(runtime, now_ms), false};
     publish_request_error(client, runtime, error, native_error);
     return NetworkWorkerStep{INFINITE, false};
 }
 
+// Erases each committed span, except the body of a request that may be sent again (resendable): its first answer
+// byte erases that.
 static void request_plaintext_committed(void* opaque, ConstSlice<u8> committed) noexcept {
     auto* runtime = static_cast<RestClientRuntime*>(opaque);
     rest_transaction_commit_plaintext(&runtime->transaction, committed.count);
-    secure_clear_bytes(const_cast<u8*>(committed.data), committed.count);
+    const bool body = committed.data >= runtime->request_body &&
+                      committed.data < runtime->request_body + runtime->command.body_bytes;
+    if (!body || !resendable(runtime)) secure_clear_bytes(const_cast<u8*>(committed.data), committed.count);
 }
 
 // Commits the default body through `bytes` of the response capacity, in steps of 64 KiB. False when the system
-// refuses. A bank and the locked storage of a signed-out client are committed whole.
+// refuses. A bank and the secure storage of a signed-out client are committed whole.
 static bool commit_response_body(RestClientRuntime* runtime, u32 bytes) noexcept {
     constexpr u32 step = 64 * 1024;
     if (bytes <= runtime->body_committed || runtime->response_body != runtime->default_body ||
@@ -813,8 +751,7 @@ static bool commit_response_body(RestClientRuntime* runtime, u32 bytes) noexcept
         return true;
     bytes = minimum((minimum(bytes, runtime->response_capacity) + step - 1) & ~(step - 1),
                     kRestClientMaximumLargeResponseBytes);
-    if (bytes <= runtime->body_committed)
-        return true;
+    if (bytes <= runtime->body_committed) return true;
     if (!pages_commit(runtime->default_body + runtime->body_committed, bytes - runtime->body_committed))
         return false;
     runtime->body_committed = bytes;
@@ -824,34 +761,25 @@ static bool commit_response_body(RestClientRuntime* runtime, u32 bytes) noexcept
 TlsStreamReadAction response_plaintext_received(void* opaque, ConstSlice<u8> plaintext,
                                                 bool peer_closed) noexcept {
     auto* runtime = static_cast<RestClientRuntime*>(opaque);
-    if (plaintext.count && !runtime->first_byte_counter) {
-        runtime->first_byte_counter = clock_now();
-        TraceRecord line("first_byte");
-        trace_identity(line, runtime, runtime->trace_request_id);
-        line.field("ttfb_us", clock_microseconds(runtime->clock, runtime->receive_counter,
-                                                  runtime->first_byte_counter));
-        rest_trace(line.text);
+    if (plaintext.count && !runtime->transaction.answered) {
+        // The kept body of a resendable request goes before the answer may overwrite part of it.
+        if (resendable(runtime)) secure_clear_bytes(runtime->request_body, runtime->command.body_bytes);
+        runtime->transaction.answered = true;
     }
+    if (plaintext.count && !runtime->first_byte_counter) runtime->first_byte_counter = clock_now();
     // The decoder writes at most the received bytes to the body.
     if (!commit_response_body(runtime, runtime->response.http.body_bytes + plaintext.count)) {
         runtime->response_callback_failed = true;
         return TlsStreamReadAction::reject;
     }
     runtime->response_step = rest_response_feed(&runtime->response, plaintext, peer_closed);
-    if (!runtime->response_step.ok() ||
-        (runtime->response_step.state == RestResponseState::complete &&
-         runtime->response_step.extra_bytes != 0)) {
+    const bool complete = runtime->response_step.state == HttpResponseDecoderState::complete;
+    // A step that failed, bytes past a complete answer or a peer close before it end the response.
+    if (!runtime->response_step.ok() || (complete ? runtime->response_step.extra_bytes != 0 : peer_closed)) {
         runtime->response_callback_failed = true;
         return TlsStreamReadAction::reject;
     }
-    if (runtime->response_step.state == RestResponseState::complete) {
-        return TlsStreamReadAction::complete;
-    }
-    if (peer_closed) {
-        runtime->response_callback_failed = true;
-        return TlsStreamReadAction::reject;
-    }
-    return TlsStreamReadAction::continue_read;
+    return complete ? TlsStreamReadAction::complete : TlsStreamReadAction::continue_read;
 }
 
 TlsStreamEvent begin_resolution(RestClient* client, RestClientRuntime* runtime,
@@ -891,18 +819,22 @@ u32 write_request_head(RestClientRuntime* runtime) noexcept {
     const ConstSlice<u8> token = runtime->authorization == RestAuthorization::none
                                      ? ConstSlice<u8>{nullptr, 0}
                                      : secure_buffer_view(runtime->credential);
+    char installation[kRestUserInstallationMaximumBytes];
     const RestUserRequestHeaders user_headers{
         ConstSlice<u8>{runtime->user_super_properties, runtime->user_super_properties_bytes},
         Utf8View{runtime->user_locale, runtime->user_locale_bytes},
         Utf8View{runtime->user_timezone, runtime->user_timezone_bytes},
-        Utf8View{runtime->user_accept_language, runtime->user_accept_language_bytes}};
+        Utf8View{runtime->user_accept_language, runtime->user_accept_language_bytes},
+        {},
+        {installation, installation_id_copy({installation, sizeof(installation)})}};
     const bool normal_user = runtime->authorization == RestAuthorization::normal_user;
     CookieJar* const cookies = normal_user ? request_cookies(runtime) : nullptr;
     const u32 cookie_bytes =
         cookies ? cookie_jar_header(cookies, cookie_request(runtime), clock_unix_milliseconds(),
                                     {runtime->cookie_header, kCookieHeaderMaximumBytes})
                 : 0;
-    const RestRequestWriteResult written = write_rest_request_head(
+    // Every part was checked where it entered the client (submit, configuration, credential, cookie jar).
+    const RestRequestWriteResult written = rest_write_checked_request_head(
         RestRequestHead{ConstSlice<u8>{runtime->request_target, runtime->command.target_bytes},
                         token, runtime->command.body_bytes, runtime->command.route.method,
                         runtime->authorization, runtime->command.json_body,
@@ -916,13 +848,13 @@ u32 write_request_head(RestClientRuntime* runtime) noexcept {
         Slice<u8>{runtime->request_head, runtime->request_head_capacity});
     ReleaseSRWLockShared(runtime->credential_lock.native());
     secure_clear_bytes(runtime->cookie_header, cookie_bytes);
+    runtime->request_head_written = maximum(runtime->request_head_written, written.bytes);
     return written.ok() ? written.bytes : 0;
 }
 
 TlsStreamEvent begin_request_send(RestClient* client, RestClientRuntime* runtime) noexcept {
     // Recheck after DNS/TLS or a rate wait: a request can be accepted before a Gateway restriction applies.
-    if (reject_restricted_request(client, runtime))
-        return {0, TlsStreamEventKind::drained};
+    if (reject_restricted_request(client, runtime)) return {0, TlsStreamEventKind::drained};
     bool invalid_endpoint = false;
     bool deferred = false;
     {
@@ -930,10 +862,9 @@ TlsStreamEvent begin_request_send(RestClient* client, RestClientRuntime* runtime
         const u64 now_ms = clock_monotonic_milliseconds();
         const auto endpoint =
             endpoint_gate_recheck(runtime->endpoint_gate, runtime->endpoint_lease, now_ms);
-        const u64 reset = maximum(runtime->scheduler->global_reset_at_ms, endpoint.wait_until_ms);
+        const u64 reset = endpoint.wait_until_ms;
         invalid_endpoint = endpoint.kind == EndpointGateKind::error;
         if (invalid_endpoint || reset > now_ms) {
-            rest_rate_cancel(runtime->scheduler, &runtime->transaction.lease);
             endpoint_gate_release(runtime->endpoint_gate, &runtime->endpoint_lease, now_ms,
                                   invalid_endpoint);
             rate_changed(runtime);
@@ -944,10 +875,8 @@ TlsStreamEvent begin_request_send(RestClient* client, RestClientRuntime* runtime
         }
     }
     if (deferred) {
-        if (invalid_endpoint)
-            publish_request_error(client, runtime, RestClientError::request, 0);
-        else
-            publish_worker_phase(client, runtime, RestClientPhase::rate_wait);
+        if (invalid_endpoint) publish_request_error(client, runtime, RestClientError::request, 0);
+        else publish_worker_phase(client, runtime, RestClientPhase::rate_wait);
         return {0, TlsStreamEventKind::drained};
     }
     const u32 head_bytes = runtime->user_auth_mode ? runtime->command.head_bytes : write_request_head(runtime);
@@ -957,8 +886,8 @@ TlsStreamEvent begin_request_send(RestClient* client, RestClientRuntime* runtime
     }
     rest_transaction_begin_send(&runtime->transaction, head_bytes + runtime->command.body_bytes);
     runtime->response_callback_failed = false;
-    reset_value<RestResponseStep>(&runtime->response_step);
-    increment_single_writer(&client->requests); // worker thread only
+    reset_value(&runtime->response_step);
+    ++client->requests;
     publish_worker_phase(client, runtime, RestClientPhase::sending);
     ConstSlice<u8> spans[2]{ConstSlice<u8>{runtime->request_head, head_bytes}, {}};
     u32 span_count = 1;
@@ -974,30 +903,24 @@ TlsStreamEvent begin_request_send(RestClient* client, RestClientRuntime* runtime
 bool finalize_response(RestClient* client, RestClientRuntime* runtime, u64 now_ms) noexcept {
     const auto& head = runtime->response.parsed_head;
     if (head.head.status_code == 503) {
-        // The client holds the endpoint for the Retry-After seconds, or five seconds without a usable one.
-        const u64 hold_ms = (head.rate.fields & rate_limit_field_retry_after) && head.rate.retry_after_ms
-                                ? head.rate.retry_after_ms
-                                : kServiceUnavailableHoldMs;
-        // A trusted delay remains authoritative even when decoding its body
-        // fails. Terminal cleanup releases the reservation and wakes peers.
+        // The client holds the endpoint for the Retry-After seconds, or five seconds without a usable one. A trusted
+        // delay remains authoritative even when decoding its body fails. Terminal cleanup releases the reservation
+        // and wakes peers.
         RateLock guard(runtime);
-        if (!endpoint_gate_observe(runtime->endpoint_gate, runtime->endpoint_lease, deadline_after(now_ms, hold_ms)))
+        if (!endpoint_gate_observe(runtime->endpoint_gate, runtime->endpoint_lease,
+                                   rest_rate_pause(head, nullptr, now_ms).retry_at_ms))
             return false;
     }
     struct SessionRejection {
         RestClient* client;
         bool pending;
         void commit() noexcept {
-            if (!pending)
-                return;
+            if (!pending) return;
             InterlockedExchange(&client->authentication_rejected, 1);
-            if (client->shared)
-                InterlockedExchange(&client->shared->authentication_rejected, 1);
+            if (client->shared) InterlockedExchange(&client->shared->authentication_rejected, 1);
             pending = false;
         }
-        ~SessionRejection() noexcept {
-            commit();
-        }
+        ~SessionRejection() noexcept { commit(); }
     } session_rejection{client, runtime->authorization == RestAuthorization::normal_user &&
                                     runtime->response.parsed_head.head.status_code == 401 &&
                                     runtime->sent_credential_generation ==
@@ -1009,11 +932,10 @@ bool finalize_response(RestClient* client, RestClientRuntime* runtime, u64 now_m
         runtime->wire_encoding != RestContentEncoding::missing &&
         runtime->wire_encoding != RestContentEncoding::identity) {
         const bool gzip = runtime->wire_encoding == RestContentEncoding::gzip;
-        if (!gzip && runtime->wire_encoding != RestContentEncoding::deflate)
-            return false;
+        if (!gzip && runtime->wire_encoding != RestContentEncoding::deflate) return false;
         // A complete response follows the final TLS handshake send. Reuse its
-        // idle output as inflate scratch; copy/erase finishes on this worker
-        // before close/reconnect can clear or reuse the handshake buffer.
+        // idle output as inflate scratch; the inflate finishes on this worker
+        // before close/reconnect can reuse the handshake buffer.
         // Larger scratch needs retain a separately owned buffer; a signed-out
         // client keeps a locked one from start, as its answers carry credentials.
         // A scratch holds the configured capacity, or the wire bytes of a longer response.
@@ -1024,15 +946,13 @@ bool finalize_response(RestClient* client, RestClientRuntime* runtime, u64 now_m
             u8* scratch = runtime->handshake_output;
             if (scratch_bytes > kHandshakeOutputBytes) {
                 scratch = static_cast<u8*>(commit_pages(scratch_bytes));
-                if (!scratch)
-                    return false;
+                if (!scratch) return false;
             }
             runtime->decompression = scratch;
             runtime->decompression_capacity = scratch == runtime->handshake_output
                                                   ? kHandshakeOutputBytes : scratch_bytes;
         }
         const i64 begin = clock_now();
-        // The smaller wire bytes move to the scratch, and the body inflates into the response storage.
         copy_bytes(runtime->decompression, runtime->response_body, runtime->wire_body_bytes);
         // HTTP's deflate is the zlib format (RFC 9110 section 8.4.1.2).
         const DeflateInputSpan wire{runtime->decompression, runtime->wire_body_bytes};
@@ -1040,9 +960,8 @@ bool finalize_response(RestClient* client, RestClientRuntime* runtime, u64 now_m
         // through the last member's size first. A longer body commits the response capacity and inflates again.
         u32 output_bytes = runtime->response_capacity;
         if (runtime->response_body == runtime->default_body && !runtime->user_auth_mode) {
-            if (gzip && wire.bytes >= 4 &&
-                !commit_response_body(runtime, byte_load_le32(wire.data + wire.bytes - 4))) {
-                secure_clear_bytes(runtime->decompression, runtime->wire_body_bytes);
+            if (gzip && wire.bytes >= 4 && !commit_response_body(runtime, byte_load_le32(wire.data + wire.bytes - 4))) {
+                if (runtime->credential_answer) secure_clear_bytes(runtime->decompression, runtime->wire_body_bytes);
                 return false;
             }
             output_bytes = minimum(output_bytes, runtime->body_committed);
@@ -1058,9 +977,10 @@ bool finalize_response(RestClient* client, RestClientRuntime* runtime, u64 now_m
                 break;
             output_bytes = runtime->response_capacity;
         }
-        secure_clear_bytes(runtime->decompression, runtime->wire_body_bytes);
+        // A credential answer's wire bytes, and the output of its failed inflate, go.
+        if (answer_holds_credential(runtime)) secure_clear_bytes(runtime->decompression, runtime->wire_body_bytes);
         if (!inflated.ok()) {
-            secure_clear_bytes(runtime->response_body, output_bytes);
+            if (answer_holds_credential(runtime)) secure_clear_bytes(runtime->response_body, output_bytes);
             return false;
         }
         runtime->response.http.body_bytes = inflated.output_bytes;
@@ -1083,53 +1003,35 @@ bool finalize_response(RestClient* client, RestClientRuntime* runtime, u64 now_m
     // never cleared by a later valid elevation challenge.
     session_rejection.commit();
     const bool action_required = api_rejection_requires_action(rejection);
-    const bool auth_limited =
-        runtime->user_auth_mode && runtime->response.parsed_head.head.status_code == 429;
+    // A 429 holds its path (or, global, every request) until Retry-After, else the body's retry_after, else 5 s.
     RateLimitBodyResult rate_body{};
-    const RateLimitBodyResult* rate_body_pointer = nullptr;
-    if (runtime->response.parsed_head.head.status_code == 429) {
+    if (runtime->response.parsed_head.head.status_code == 429)
         rate_body =
             decode_rate_limit_body(Utf8View{reinterpret_cast<const char*>(runtime->response_body),
                                             runtime->response.http.body_bytes},
                                    Slice<u32>{runtime->rate_structural_scratch, kRateStructuralCount}, 8);
-        if (!rate_body.ok() && !action_required && !auth_limited &&
-            !(runtime->response.parsed_head.rate.fields & rate_limit_field_retry_after)) {
-            return false;
-        }
-        if (rate_body.ok())
-            rate_body_pointer = &rate_body;
-    }
-    RestRateObservation observation{};
-    // A verification challenge is terminal even if labelled 429 without a
-    // retry deadline. Preserve the actual HTTP response instead of hiding it
-    // behind a transport error. Genuine rate-limit headers still feed the scheduler.
-    if ((action_required || auth_limited) && runtime->response.parsed_head.head.status_code == 429 &&
-        !rate_body_pointer && !(runtime->response.parsed_head.rate.fields & rate_limit_field_retry_after))
-        cancel_rate_lease(runtime);
-    else {
+    const RestRatePause pause =
+        rest_rate_pause(runtime->response.parsed_head, rate_body.ok() ? &rate_body : nullptr, now_ms);
+    {
         RateLock guard(runtime);
-        observation = rest_rate_observe(runtime->scheduler, &runtime->transaction.lease,
-                                        runtime->response.parsed_head, rate_body_pointer, now_ms,
-                                        clock_unix_milliseconds());
+        if (pause.rate_limited &&
+            !endpoint_gate_observe(runtime->endpoint_gate, runtime->endpoint_lease, pause.retry_at_ms, pause.global))
+            return false;
         endpoint_gate_release(runtime->endpoint_gate, &runtime->endpoint_lease, now_ms);
         rate_changed(runtime);
     }
-    if (!observation.ok())
-        return false;
-    // The observation or the lease cancel ended the lease, and the stream read only while the transaction received.
+    // The release ended the lease, and the stream read only while the transaction received.
     runtime->transaction.phase = RestTransactionPhase::complete;
     runtime->transport_idle_since_ms = now_ms;
     ++runtime->connection_request_count;
-    if (!runtime->response.http.connection_reusable) {
-        close_transport(runtime);
-    }
+    if (!runtime->response.http.connection_reusable) close_transport(runtime);
     if (rest_retryable_status(runtime->response.parsed_head.head.status_code) &&
         schedule_retry(client, runtime, now_ms))
         return true;
-    const RestAnswer answer{observation, rejection, auth_limited, action_required};
+    const RestAnswer answer{pause, rejection, action_required};
     publish_completed(client, runtime, RestClientError::none, 0, &answer);
     return true;
 }
 
-} // namespace rest_client_detail
-} // namespace maicord
+}
+}

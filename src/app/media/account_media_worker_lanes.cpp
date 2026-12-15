@@ -18,7 +18,7 @@ AccountMediaRequestResult request_result(AccountMediaRequestState state,
     return result;
 }
 
-} // namespace account_media_worker_detail
+}
 namespace {
 
 // A looping video source that a lane's resident decoder plays in place: a
@@ -33,14 +33,14 @@ bool looping_video_key(MediaAssetKey key) noexcept {
 // A resident decoder that published no frame for this long no longer plays.
 constexpr u64 kLoopingVideoIdleMs = 1'500;
 
-} // namespace
+}
 namespace account_media_worker_detail {
 
 bool exact_local_request(const AccountMediaLocalPreviewRequest& request, bool uploaded) noexcept {
     return request.owner_scope && request.owner_generation &&
            request.key.kind == MediaAssetKind::local_draft_preview && media_asset_key_valid(request.key) &&
            (uploaded ? request.lease_serial != 0 : request.lease_serial == 0) &&
-           !request.reserved && !request.content.context && !request.content.ops && !request.content.bytes &&
+           !request.content.context && !request.content.ops && !request.content.bytes &&
            !request.path.data && !request.path.count && !request.snapshot.bytes &&
            !request.snapshot.identity.index && !request.snapshot.identity.last_write &&
            !request.snapshot.identity.volume && !request.snapshot.identity.reserved && !request.video_device;
@@ -52,7 +52,7 @@ bool exact_local_owner(const AccountMediaWorkItem& work, const AccountMediaLocal
            work.catalog_generation == request.owner_generation;
 }
 
-} // namespace account_media_worker_detail
+}
 namespace {
 
 // Only the lane worker calls this helper. An armed registration must first
@@ -74,47 +74,30 @@ bool finish_poster_release(AccountMediaWorkerLane* lane) noexcept {
     return stopped;
 }
 
-AccountMediaWorkerRetry* find_retry(AccountMediaWorker* worker, MediaAssetKey key) noexcept {
-    static_assert(kAccountMediaWorkerRetryCapacity % kAccountMediaWorkerRetryWays == 0);
-    constexpr u32 bucket_count = kAccountMediaWorkerRetryCapacity / kAccountMediaWorkerRetryWays;
-    static_assert((bucket_count & (bucket_count - 1u)) == 0);
-    const u32 begin =
-        (static_cast<u32>(media_asset_hash(key)) & (bucket_count - 1u)) * kAccountMediaWorkerRetryWays;
-    for (u32 index = begin; index < begin + kAccountMediaWorkerRetryWays; ++index) {
-        if (worker->retries[index].retry_at_ms != 0 &&
-            media_asset_key_equal(worker->retries[index].key, key)) {
-            return &worker->retries[index];
-        }
-    }
-    return nullptr;
-}
-
-void remember_retry(AccountMediaWorker* worker, MediaAssetKey key, u64 now_ms,
+// Without the lane's deadline, the retry waits the default minute.
+void remember_retry(AccountMediaWorker* worker, const MediaAssetKey& key, u64 now_ms,
                     const AccountMediaRequestResult& failure) noexcept {
-    const u64 retry_at_ms = failure.retry_at_ms;
-    AccountMediaWorkerRetry* slot = find_retry(worker, key);
-    if (!slot) {
-        constexpr u32 bucket_count = kAccountMediaWorkerRetryCapacity / kAccountMediaWorkerRetryWays;
-        const u32 begin =
-            (static_cast<u32>(media_asset_hash(key)) & (bucket_count - 1u)) * kAccountMediaWorkerRetryWays;
-        slot = &worker->retries[begin];
-        for (u32 index = begin; index < begin + kAccountMediaWorkerRetryWays; ++index) {
-            if (worker->retries[index].retry_at_ms == 0) {
-                slot = &worker->retries[index];
-                break;
-            }
-            if (worker->retries[index].retry_at_ms < slot->retry_at_ms) {
-                slot = &worker->retries[index];
-            }
-        }
+    account_media_failure_remember(&worker->retries, key,
+                                   failure.retry_at_ms ? failure.retry_at_ms
+                                                       : deadline_after(now_ms, kAccountMediaFailureRetryMs),
+                                   failure.video_failure);
+}
+// The same for a failed lane that a request for another key takes before any request for the failed key saw its
+// answer: the entry keeps the failure, and the next request for the key gets it once (retry_answer), so the pump
+// reports it as it reports any failure.
+void remember_unreported(AccountMediaWorker* worker, const MediaAssetKey& key, u64 now_ms,
+                         const AccountMediaRequestResult& failure) noexcept {
+    remember_retry(worker, key, now_ms, failure);
+    AccountMediaFailure* entry = account_media_failure_find(&worker->retries, key);
+    if (entry && failure.state != AccountMediaRequestState::retry_wait) {
+        entry->lost = true;
+        entry->lost_state = failure.state;
+        entry->lost_error = failure.error;
+        entry->lost_http_error = failure.http_error;
     }
-    slot->key = key;
-    slot->retry_at_ms =
-        retry_at_ms != 0 ? retry_at_ms : deadline_after(now_ms, kAccountMediaFailureRetryMs);
-    slot->video_failure = failure.video_failure;
 }
 
-} // namespace
+}
 namespace account_media_worker_detail {
 
 AccountMediaRequestResult retry_wait_until(u64 retry_at_ms) noexcept {
@@ -124,19 +107,26 @@ AccountMediaRequestResult retry_wait_until(u64 retry_at_ms) noexcept {
 }
 
 // A retained failure reports its video failure again: the pump marks a video without a decoder from it.
-AccountMediaRequestResult retry_wait_for(const AccountMediaWorkerRetry& retry) noexcept {
+AccountMediaRequestResult retry_wait_for(const AccountMediaFailure& retry) noexcept {
     AccountMediaRequestResult waiting = retry_wait_until(retry.retry_at_ms);
     waiting.video_failure = retry.video_failure;
     return waiting;
 }
+// What a request for a key in its retry wait gets: a failure that no request saw, once; else the wait.
+AccountMediaRequestResult retry_answer(AccountMediaFailure& retry) noexcept {
+    if (!retry.lost) return retry_wait_for(retry);
+    retry.lost = false;
+    AccountMediaRequestResult answer = request_result(retry.lost_state, retry.lost_error);
+    answer.http_error = retry.lost_http_error;
+    answer.retry_at_ms = retry.retry_at_ms;
+    answer.video_failure = retry.video_failure;
+    return answer;
+}
 
 bool same_work(const AccountMediaWorkItem& left, const AccountMediaWorkItem& right) noexcept {
-    if (left.kind != right.kind || !media_asset_key_equal(left.key, right.key)) {
-        return false;
-    }
-    if (left.kind == AccountMediaWorkKind::animation_advance) {
+    if (left.kind != right.kind || !media_asset_key_equal(left.key, right.key)) return false;
+    if (left.kind == AccountMediaWorkKind::animation_advance)
         return left.cache_generation == right.cache_generation && left.frame_index == right.frame_index;
-    }
     if (left.kind == AccountMediaWorkKind::attachment) {
         return left.source_message_id == right.source_message_id &&
                left.source_message_revision == right.source_message_revision && left.collection_track == right.collection_track;
@@ -156,7 +146,7 @@ bool same_work(const AccountMediaWorkItem& left, const AccountMediaWorkItem& rig
     return true;
 }
 
-} // namespace account_media_worker_detail
+}
 namespace {
 
 void release_local_source(AccountMediaWorkerLane* lane) noexcept {
@@ -180,17 +170,14 @@ struct LocalPreviewReader {
 };
 bool read_local_preview(void* opaque, u64 offset, Slice<u8> output) noexcept {
     auto& reader = *static_cast<LocalPreviewReader*>(opaque);
-    if (local_retired(reader.lane) || !output.count)
-        return false;
+    if (local_retired(reader.lane) || !output.count) return false;
     u32 done = 0;
     while (done < output.count) {
         if (reader.content.context) {
             const auto part = reader.content.ops->read(reader.content.context, offset + done,
                                                        {output.data + done, output.count - done});
-            if (!part.count || part.count > output.count - done)
-                return false;
-            if (part.data != output.data + done)
-                CopyMemory(output.data + done, part.data, part.count);
+            if (!part.count || part.count > output.count - done) return false;
+            if (part.data != output.data + done) CopyMemory(output.data + done, part.data, part.count);
             done += part.count;
             continue;
         }
@@ -202,40 +189,22 @@ bool read_local_preview(void* opaque, u64 offset, Slice<u8> output) noexcept {
     return true;
 }
 
-// The file handle and COM apartment of one local preview, released on every exit.
 struct LocalPreviewScope {
     HANDLE file = INVALID_HANDLE_VALUE;
     bool apartment = false;
     void close_file() noexcept {
-        if (file != INVALID_HANDLE_VALUE)
-            file_close(file);
+        if (file != INVALID_HANDLE_VALUE) file_close(file);
         file = INVALID_HANDLE_VALUE;
     }
     ~LocalPreviewScope() noexcept {
         close_file();
-        if (apartment)
-            thread_com_leave();
+        if (apartment) thread_com_leave();
     }
 };
 
 AccountMediaRequestResult execute_local_preview(AccountMediaWorkerLane* lane,
                                                 const AccountMediaWorkItem& work) noexcept {
-    if (local_retired(lane))
-        return request_result(AccountMediaRequestState::failed);
-    wchar_t path[kLocalDraftPreviewPathMaximum + 1]{};
-    const bool path_bytes_valid =
-        work.local_content.context
-            ? work.text_bytes == 0
-            : work.text_bytes != 0 && work.text_bytes % sizeof(wchar_t) == 0 &&
-                  work.text_bytes <= kLocalDraftPreviewPathMaximum * sizeof(wchar_t);
-    const u32 path_count = path_bytes_valid && !work.local_content.context
-                               ? static_cast<u32>(work.text_bytes / sizeof(wchar_t))
-                               : 0;
-    if (path_count)
-        copy_bytes(path, work.text, work.text_bytes);
-    const ConstSlice<wchar_t> local_path =
-        work.local_content.context || !path_bytes_valid ? ConstSlice<wchar_t>{}
-                                                        : ConstSlice<wchar_t>{path, path_count};
+    if (local_retired(lane)) return request_result(AccountMediaRequestState::failed);
     const AccountMediaLocalPreviewRequest request{
         work.local_content,
         work.local_snapshot,
@@ -243,7 +212,6 @@ AccountMediaRequestResult execute_local_preview(AccountMediaWorkerLane* lane,
         work.key,
         work.catalog_scope,
         work.catalog_generation,
-        0,
         work.video_device,
         0};
     const bool video = media_asset_catalog_format(work.key) == MediaAttachmentFormat::mp4;
@@ -306,15 +274,13 @@ AccountMediaRequestResult execute_local_preview(AccountMediaWorkerLane* lane,
                 work.local_content.ops->read(work.local_content.context, offset, {bytes + offset, count});
             valid = part.count && part.count <= count;
             if (valid) {
-                if (part.data != bytes + offset)
-                    CopyMemory(bytes + offset, part.data, part.count);
+                if (part.data != bytes + offset) CopyMemory(bytes + offset, part.data, part.count);
                 offset += part.count;
             }
         } else {
             u32 copied = 0;
             valid = file_read(scope.file, bytes + offset, count, &copied) && copied == count;
-            if (valid)
-                offset += copied;
+            if (valid) offset += copied;
         }
     }
     if (scope.file != INVALID_HANDLE_VALUE) {
@@ -324,10 +290,8 @@ AccountMediaRequestResult execute_local_preview(AccountMediaWorkerLane* lane,
     }
     AccountMediaRequestResult result =
         request_result(AccountMediaRequestState::failed, AccountMediaError::invalid_input);
-    if (valid && offset == work.local_snapshot.bytes && !local_retired(lane)) {
+    if (valid && offset == work.local_snapshot.bytes && !local_retired(lane))
         result = account_media_decode_local_preview(&lane->media, request, {bytes, offset});
-    }
-    SecureZeroMemory(bytes, static_cast<SIZE_T>(work.local_snapshot.bytes));
     pages_release(bytes);
     return result;
 }
@@ -358,7 +322,7 @@ AccountMediaRequestResult execute(AccountMediaWorkerLane* lane, AccountMediaWork
                 if (!lane.collection_titles) lane.collection_titles=static_cast<char*>(pages_reserve(capacity));
                 if (!lane.collection_titles) return false;
                 if (required>lane.collection_title_committed) {
-                    const u32 committed=(required+4095)&~4095u;
+                    const u32 committed=align_up<u32>(required, 4096u);
                     if (!pages_commit_at(lane.collection_titles, committed)) return false;
                     lane.collection_title_committed=committed;
                 }
@@ -380,18 +344,14 @@ AccountMediaRequestResult execute(AccountMediaWorkerLane* lane, AccountMediaWork
             fetched.retry_after_seconds ? u64{fetched.retry_after_seconds} * 1000 : kAccountMediaFailureRetryMs);
         return result;
     }
-    case AccountMediaWorkKind::local_draft_preview:
-        return execute_local_preview(lane, work);
+    case AccountMediaWorkKind::local_draft_preview: return execute_local_preview(lane, work);
     case AccountMediaWorkKind::static_asset:
         return account_media_request_static_asset(&lane->media, work.key, work.monotonic_now_ms,
                                                   work.unix_now_seconds);
-    case AccountMediaWorkKind::guild_icon: {
+    case AccountMediaWorkKind::guild_icon:
         // proxy_width carries the hash-addressed CDN size (zero: default).
-        const AccountMediaGuildIconRequest request{Utf8View{work.text, work.text_bytes}, work.key,
-                                                   {work.proxy_width, 0}};
-        return account_media_request_guild_icon(&lane->media, request, work.monotonic_now_ms,
-                                                work.unix_now_seconds);
-    }
+        return account_media_request_static_asset(&lane->media, work.key, work.monotonic_now_ms, work.unix_now_seconds,
+                                                  {work.text, work.text_bytes}, work.proxy_width);
     case AccountMediaWorkKind::attachment: {
         const AccountMediaAttachmentRequest request{Utf8View{work.text, work.text_bytes},
                                                     work.key,
@@ -400,7 +360,7 @@ AccountMediaRequestResult execute(AccountMediaWorkerLane* lane, AccountMediaWork
                                                     work.proxy_width,
                                                     work.proxy_height,
                                                     work.image_type,
-                                                    {work.progressive, work.list_formats, 0, work.collection_track},
+                                                    {work.progressive, work.list_formats, work.collection_track},
                                                     work.video_device};
         return account_media_request_attachment(&lane->media, request, work.monotonic_now_ms,
                                                 work.unix_now_seconds);
@@ -413,7 +373,6 @@ AccountMediaRequestResult execute(AccountMediaWorkerLane* lane, AccountMediaWork
                                                         work.proxy_width,
                                                         work.proxy_height,
                                                         media_asset_catalog_format(work.key),
-                                                        {0, 0, 0, 0},
                                                         work.video_device};
         return account_media_request_catalog_preview(&lane->media, request, work.monotonic_now_ms,
                                                      work.unix_now_seconds);
@@ -421,28 +380,13 @@ AccountMediaRequestResult execute(AccountMediaWorkerLane* lane, AccountMediaWork
     case AccountMediaWorkKind::animation_advance:
         return account_media_advance_animation(&lane->media, work.key, work.cache_generation,
                                                work.frame_index, work.unix_now_seconds);
-    default:
-        return request_result(AccountMediaRequestState::invalid, AccountMediaError::invalid_input);
+    default: return request_result(AccountMediaRequestState::invalid, AccountMediaError::invalid_input);
     }
 }
 
 AccountMediaRequestResult asynchronous_failure(const AccountMediaWorkerLane* lane) noexcept {
-    if (lane->media.last_failure.error != AccountMediaError::none) {
-        return lane->media.last_failure;
-    }
-    AccountMediaRequestResult failure =
-        request_result(AccountMediaRequestState::failed, AccountMediaError::client);
-    if (lane->media.client_started) {
-        const CdnClientResult status = cdn_client_status(&lane->media.client);
-        failure.client_error = status.error;
-        failure.retry_at_ms = deadline_after(
-            clock_monotonic_milliseconds(), account_media_detail::account_media_failure_retry_delay_ms(failure));
-        LogEvent("cdn_media_worker_failure")
-            .field("client_error", static_cast<u64>(status.error))
-            .error("native_error", status.native_error)
-            .write(LogLevel::warning, "media");
-    }
-    return failure;
+    if (lane->media.last_failure.error != AccountMediaError::none) return lane->media.last_failure;
+    return request_result(AccountMediaRequestState::failed, AccountMediaError::client);
 }
 
 inline bool wait_for_network(AccountMediaWorkerLane* lane, AccountMediaRequestResult* result) noexcept {
@@ -454,9 +398,7 @@ inline bool wait_for_network(AccountMediaWorkerLane* lane, AccountMediaRequestRe
         }
         HANDLE handles[2]{lane->owner->stop_event, notification};
         const DWORD waited = wait_any(handles, 2, lane->media.progressive_continue ? 0 : INFINITE);
-        if (waited == WAIT_OBJECT_0) {
-            return false;
-        }
+        if (waited == WAIT_OBJECT_0) return false;
         if (waited != WAIT_OBJECT_0 + 1 && waited != WAIT_TIMEOUT) {
             *result = asynchronous_failure(lane);
             return false;
@@ -475,8 +417,9 @@ inline bool wait_for_network(AccountMediaWorkerLane* lane, AccountMediaRequestRe
     return false;
 }
 
-inline void publish(AccountMediaWorkerLane* lane, const AccountMediaWorkItem& completed,
-             AccountMediaRequestResult result) noexcept {
+// The lane's command stays as it is until the lane is idle again: it names this output.
+inline void publish(AccountMediaWorkerLane* lane, AccountMediaRequestResult result) noexcept {
+    const AccountMediaWorkItem& completed = lane->command;
     if (completed.kind == AccountMediaWorkKind::local_draft_preview) {
         release_local_source(lane);
         if (local_retired(lane)) {
@@ -502,7 +445,6 @@ inline void publish(AccountMediaWorkerLane* lane, const AccountMediaWorkItem& co
         result.collection_track = collection.track;
         result.collection_more = collection.more;
     }
-    lane->completed = completed;
     lane->completed_result = result;
     store_phase(lane, AccountMediaWorkerPhase::output_ready);
     event_set(lane->owner->output_event);
@@ -513,7 +455,18 @@ u32 media_worker_entry(void* opaque) noexcept {
     lane->thread_id = current_thread_id();
     HANDLE handles[2]{lane->owner->stop_event, lane->command_event};
     for (;;) {
+#if defined(__ANDROID__)
+        // The documents of the picker's stickers go once this lane had no command for kPickerLottieIdleMs: the picker
+        // closed, or its stickers left the screen.
+        const DWORD waited =
+            wait_any(handles, 2, lane->media.picker_documents.count ? kPickerLottieIdleMs : INFINITE);
+        if (waited == WAIT_TIMEOUT) {
+            account_media_release_picker_documents(&lane->media);
+            continue;
+        }
+#else
         const DWORD waited = wait_any(handles, 2, INFINITE);
+#endif
         if (account_media_video_reserved(lane->owner, lane->index)) {
             bool stopped = false;
             if (account_media_video_dispatch(lane, &stopped)) {
@@ -542,16 +495,14 @@ u32 media_worker_entry(void* opaque) noexcept {
                 lane->poster_registered = false;
                 store_phase(lane, AccountMediaWorkerPhase::poster_releasing);
                 ReleaseSRWLockExclusive(lane->poster_lock.native());
-                if (finish_poster_release(lane))
-                    return 0;
+                if (finish_poster_release(lane)) return 0;
                 continue;
             }
             if (phase == AccountMediaWorkerPhase::poster_release_ready &&
                 (waited == WAIT_OBJECT_0 || waited == WAIT_OBJECT_0 + 1)) {
                 store_phase(lane, AccountMediaWorkerPhase::poster_releasing);
                 ReleaseSRWLockExclusive(lane->poster_lock.native());
-                if (finish_poster_release(lane))
-                    return 0;
+                if (finish_poster_release(lane)) return 0;
                 continue;
             }
             ReleaseSRWLockExclusive(lane->poster_lock.native());
@@ -579,6 +530,11 @@ u32 media_worker_entry(void* opaque) noexcept {
 
         // A new request cannot replace the command while this worker is busy.
         AccountMediaWorkItem& work = lane->command;
+        if (work.kind == AccountMediaWorkKind::release_video) {
+            account_media_release_video(&lane->media);
+            store_phase(lane, AccountMediaWorkerPhase::idle);
+            continue;
+        }
         account_media_release_audio_source(&lane->media);
         account_media_trim_scanlines(&lane->media);
         // Animation frames keep to the lane holding their source (see queue): other work ends the animation here.
@@ -586,8 +542,7 @@ u32 media_worker_entry(void* opaque) noexcept {
             account_media_release_lottie(&lane->media);
         // A composer poster was copied into the atlas when its frame was taken;
         // its decoder and sparse source never outlive the next lane command.
-        if (account_media_local_video_resident(&lane->media))
-            account_media_release_video(&lane->media);
+        if (account_media_local_video_resident(&lane->media)) account_media_release_video(&lane->media);
         release_poster_resources(lane);
         AccountMediaRequestResult result = execute(lane, work);
         if (result.state == AccountMediaRequestState::queued ||
@@ -600,11 +555,11 @@ u32 media_worker_entry(void* opaque) noexcept {
                 return 0;
             }
         }
-        publish(lane, work, result);
+        publish(lane, result);
     }
 }
 
-} // namespace
+}
 namespace account_media_worker_detail {
 
 // Lane 0 owns the encoded cache every lane shares; the other lanes bind to it.
@@ -612,8 +567,7 @@ AccountMediaRequestResult initialize_lane_media(AccountMediaWorker* worker,
                                                 AccountMediaWorkerLane& lane) noexcept {
     const AccountMediaRequestResult initialized =
         account_media_initialize(&lane.media, lane.index == 0 ? nullptr : &worker->lanes[0].media.cache);
-    if (!initialized.ok())
-        return initialized;
+    if (!initialized.ok()) return initialized;
     lane.initialized = true;
     lane.media.audio_cancelled = audio_source_cancelled;
     lane.media.audio_cancel_context = &lane;
@@ -626,8 +580,7 @@ AccountMediaRequestResult initialize_lane_media(AccountMediaWorker* worker,
 AccountMediaRequestResult start_lane(AccountMediaWorker* worker, AccountMediaWorkerLane& lane) noexcept {
     if (!lane.initialized) {
         const AccountMediaRequestResult initialized = initialize_lane_media(worker, lane);
-        if (!initialized.ok())
-            return initialized;
+        if (!initialized.ok()) return initialized;
     }
     if (!lane.thread) {
         lane.thread = thread_start(media_worker_entry, &lane, kAccountMediaWorkerStackBytes, nullptr);
@@ -637,13 +590,12 @@ AccountMediaRequestResult start_lane(AccountMediaWorker* worker, AccountMediaWor
     return request_result(AccountMediaRequestState::ready);
 }
 
-} // namespace account_media_worker_detail
+}
 namespace {
 
 void reclaim_leased_lanes(AccountMediaWorker* worker) noexcept {
     for (u32 index = 0; index < kAccountMediaDecodeLaneCount; ++index) {
-        if (account_media_video_reserved(worker, index))
-            continue;
+        if (account_media_video_reserved(worker, index)) continue;
         InterlockedCompareExchange(&worker->lanes[index].phase, phase_value(AccountMediaWorkerPhase::idle),
                                    phase_value(AccountMediaWorkerPhase::leased));
     }
@@ -654,7 +606,25 @@ bool collection_readable(AccountMediaWorkerPhase phase) noexcept {
         phase == AccountMediaWorkerPhase::output_ready || phase == AccountMediaWorkerPhase::selected_video;
 }
 
-} // namespace
+}
+// Only idle lanes: the UI thread reads an idle lane's decoder to pick lanes (queue), and the lane changes it only after
+// a command took it out of idle. A lane still holding an output keeps its decoder until a later call.
+void account_media_worker_release_videos(AccountMediaWorker* worker) noexcept {
+    if (!worker->initialized) return;
+    reclaim_leased_lanes(worker);
+    for (u32 index = 0; index < kAccountMediaDecodeLaneCount; ++index) {
+        AccountMediaWorkerLane& lane = worker->lanes[index];
+        const Mp4Decoder* decoder = lane.media.mp4_decoder;
+        if (account_media_video_reserved(worker, index) || load_phase(&lane) != AccountMediaWorkerPhase::idle ||
+            !decoder || !decoder->ready || !looping_video_key(lane.media.mp4_key))
+            continue;
+        lane.command.kind = AccountMediaWorkKind::release_video;
+        if (InterlockedCompareExchange(&lane.phase, phase_value(AccountMediaWorkerPhase::command_ready),
+                                       phase_value(AccountMediaWorkerPhase::idle)) ==
+            phase_value(AccountMediaWorkerPhase::idle))
+            event_set(lane.command_event);
+    }
+}
 namespace account_media_worker_detail {
 
 AccountMedia* collection_title_owner(AccountMediaWorker* worker, const AccountMediaCollectionTitleRequest& request,
@@ -666,8 +636,8 @@ AccountMedia* collection_title_owner(AccountMediaWorker* worker, const AccountMe
 }
 void collect_collection_titles(AccountMediaWorker* worker) noexcept {
     for (auto& lane : worker->lanes) {
-        if (load_phase(&lane) != AccountMediaWorkerPhase::output_ready || lane.completed.kind != AccountMediaWorkKind::collection_title) continue;
-        const auto& work = lane.completed;
+        if (load_phase(&lane) != AccountMediaWorkerPhase::output_ready || lane.command.kind != AccountMediaWorkKind::collection_title) continue;
+        const auto& work = lane.command;
         AccountMediaCollectionTitleRequest request{work.key, work.source_message_revision, work.collection_track};
         MediaTrackTitle title{}, cached{}; MediaTrackId id{}; u64 retry{};
         if (auto* owner=collection_title_owner(worker,request,&cached,&id,&retry); owner && media_track_id_equal(id,work.title_track)) {
@@ -697,20 +667,16 @@ void collect_collection_titles(AccountMediaWorker* worker) noexcept {
 }
 AccountMediaRequestResult queue(AccountMediaWorker* worker, const AccountMediaWorkItem& work) noexcept {
     if (!worker->initialized || work.kind == AccountMediaWorkKind::none ||
-        !media_asset_key_valid(work.key)) {
+        !media_asset_key_valid(work.key))
         return request_result(AccountMediaRequestState::invalid, AccountMediaError::invalid_input);
-    }
     if (account_media_worker_stop_requested(worker))
         return request_result(AccountMediaRequestState::failed, AccountMediaError::client);
     collect_collection_titles(worker);
-    AccountMediaWorkerRetry* retry = work.collection ? nullptr : find_retry(worker, work.key);
+    AccountMediaFailure* retry = work.collection ? nullptr : account_media_failure_find(&worker->retries, work.key);
     const u64 retry_now_ms =
         retry && work.monotonic_now_ms == 0 ? clock_monotonic_milliseconds() : work.monotonic_now_ms;
-    if (retry && retry_now_ms < retry->retry_at_ms)
-        return retry_wait_for(*retry);
-    if (retry) {
-        reset_value<AccountMediaWorkerRetry>(retry);
-    }
+    if (retry && retry_now_ms < retry->retry_at_ms) return retry_answer(*retry);
+    if (retry) reset_value<AccountMediaFailure>(retry);
     reclaim_leased_lanes(worker);
 
     bool poster_busy = false;
@@ -724,7 +690,7 @@ AccountMediaRequestResult queue(AccountMediaWorker* worker, const AccountMediaWo
             if (phase == AccountMediaWorkerPhase::selected_video ||
                 ((phase == AccountMediaWorkerPhase::working || phase == AccountMediaWorkerPhase::command_ready) &&
                  !same_work(lane.command, work))) return request_result(AccountMediaRequestState::busy);
-            if (phase == AccountMediaWorkerPhase::output_ready && !same_work(lane.completed, work) &&
+            if (phase == AccountMediaWorkerPhase::output_ready && !same_work(lane.command, work) &&
                 lane.completed_result.state == AccountMediaRequestState::ready) {
                 lane.media.frame_ready = false;
                 store_phase(&lane, AccountMediaWorkerPhase::idle); phase = AccountMediaWorkerPhase::idle;
@@ -737,19 +703,18 @@ AccountMediaRequestResult queue(AccountMediaWorker* worker, const AccountMediaWo
                 // waiter or the UI observes idle and admits the request below.
                 InterlockedExchange(&worker->poster_admission_waiter, 1);
                 phase = load_phase(&lane);
-                if (poster_phase(phase))
-                    return request_result(AccountMediaRequestState::pending);
+                if (poster_phase(phase)) return request_result(AccountMediaRequestState::pending);
             }
         }
         if (phase == AccountMediaWorkerPhase::output_ready &&
-            lane.completed.kind == AccountMediaWorkKind::local_draft_preview &&
+            lane.command.kind == AccountMediaWorkKind::local_draft_preview &&
             ReadAcquire(&lane.local_retired)) {
             lane.media.frame_ready = false;
             lane.completed_result = request_result(AccountMediaRequestState::failed);
             store_phase(&lane, AccountMediaWorkerPhase::idle);
             phase = AccountMediaWorkerPhase::idle;
         }
-        if (phase == AccountMediaWorkerPhase::output_ready && same_work(lane.completed, work)) {
+        if (phase == AccountMediaWorkerPhase::output_ready && same_work(lane.command, work)) {
             const AccountMediaRequestResult completed = lane.completed_result;
             if (completed.retry_at_ms == 0 || work.monotonic_now_ms < completed.retry_at_ms ||
                 completed.state == AccountMediaRequestState::ready) {
@@ -777,34 +742,27 @@ AccountMediaRequestResult queue(AccountMediaWorker* worker, const AccountMediaWo
             }
             if (InterlockedCompareExchange(&lane.phase, phase_value(AccountMediaWorkerPhase::idle),
                                            phase_value(AccountMediaWorkerPhase::output_ready)) ==
-                phase_value(AccountMediaWorkerPhase::output_ready)) {
+                phase_value(AccountMediaWorkerPhase::output_ready))
                 phase = AccountMediaWorkerPhase::idle;
-            }
         }
         if ((phase == AccountMediaWorkerPhase::command_ready ||
              phase == AccountMediaWorkerPhase::working) &&
-            same_work(lane.command, work)) {
+            same_work(lane.command, work))
             return request_result(AccountMediaRequestState::pending);
-        }
     }
 
     // Set this before the final idle-lane scan so the last cleanup cannot
     // finish between a failed admission scan and waiter publication.
-    if (poster_busy)
-        InterlockedExchange(&worker->poster_admission_waiter, 1);
+    if (poster_busy) InterlockedExchange(&worker->poster_admission_waiter, 1);
 
     if (work.kind == AccountMediaWorkKind::animation_advance) {
         for (u32 index = 0; index < kAccountMediaDecodeLaneCount; ++index) {
             AccountMediaWorkerLane& lane = worker->lanes[index];
-            if (poster_phase(load_phase(&lane)))
-                continue;
-            if (!account_media_video_matches(&lane.media, work.key, work.cache_generation)) {
-                continue;
-            }
+            if (poster_phase(load_phase(&lane))) continue;
+            if (!account_media_video_matches(&lane.media, work.key, work.cache_generation)) continue;
             if (load_phase(&lane) != AccountMediaWorkerPhase::idle)
                 return request_result(AccountMediaRequestState::busy);
-            if (const auto started = start_lane(worker, lane); !started.ok())
-                return started;
+            if (const auto started = start_lane(worker, lane); !started.ok()) return started;
             lane.command = work;
             if (InterlockedCompareExchange(&lane.phase, phase_value(AccountMediaWorkerPhase::command_ready),
                                            phase_value(AccountMediaWorkerPhase::idle)) !=
@@ -838,10 +796,10 @@ AccountMediaRequestResult queue(AccountMediaWorker* worker, const AccountMediaWo
             // Expired URLs and evicted animation sources need a normal
             // refresh/reload rather than a new negative-cache cooldown.
             const bool retain =
-                failure && (lane.completed.kind != AccountMediaWorkKind::animation_advance ||
+                failure && (lane.command.kind != AccountMediaWorkKind::animation_advance ||
                             completed.error == AccountMediaError::decode);
-            if (retain && !lane.completed.collection && (!completed.retry_at_ms || completed.retry_at_ms > reclaimed_at_ms))
-                remember_retry(worker, lane.completed.key, reclaimed_at_ms, lane.completed_result);
+            if (retain && !lane.command.collection && (!completed.retry_at_ms || completed.retry_at_ms > reclaimed_at_ms))
+                remember_unreported(worker, lane.command.key, reclaimed_at_ms, lane.completed_result);
             InterlockedCompareExchange(&lane.phase, phase_value(AccountMediaWorkerPhase::idle),
                                        phase_value(AccountMediaWorkerPhase::output_ready));
         }
@@ -849,9 +807,8 @@ AccountMediaRequestResult queue(AccountMediaWorker* worker, const AccountMediaWo
     // The reclaimed output may use another request kind for this same asset.
     // Its newly preserved cooldown must apply to this request as well.
     if (reclaimed_at_ms && !work.collection) {
-        retry = find_retry(worker, work.key);
-        if (retry && reclaimed_at_ms < retry->retry_at_ms)
-            return retry_wait_for(*retry);
+        retry = account_media_failure_find(&worker->retries, work.key);
+        if (retry && reclaimed_at_ms < retry->retry_at_ms) return retry_answer(*retry);
     }
 
     const bool animation = work.kind != AccountMediaWorkKind::collection_title &&
@@ -875,8 +832,7 @@ AccountMediaRequestResult queue(AccountMediaWorker* worker, const AccountMediaWo
         u64 oldest = ~0ull;
         for (u32 index = animation ? 0 : 1; index < kAccountMediaDecodeLaneCount; ++index) {
             const AccountMediaWorkerLane& lane = worker->lanes[index];
-            if (load_phase(&lane) != AccountMediaWorkerPhase::idle)
-                continue;
+            if (load_phase(&lane) != AccountMediaWorkerPhase::idle) continue;
             const Mp4Decoder* decoder = lane.media.mp4_decoder;
             if (!decoder || !decoder->ready || media_asset_key_equal(lane.media.mp4_key, work.key)) {
                 video_lane = index;
@@ -895,31 +851,33 @@ AccountMediaRequestResult queue(AccountMediaWorker* worker, const AccountMediaWo
     // first-idle order, where alternating sources re-parse on every frame.
     if (video_lane == kAccountMediaDecodeLaneCount && work.kind == AccountMediaWorkKind::animation_advance)
         video_lane = account_media_worker_animation_lane(worker, work.key);
+#if defined(__ANDROID__)
+    // Discord's Android client renders the frames of its picker's stickers one at a time on one thread. The picker's
+    // Lottie stickers share the last lane the same way: a frame that finds it busy is skipped (pump_due_animations).
+    if (work.kind == AccountMediaWorkKind::animation_advance && media_asset_picker_lottie(work.key))
+        video_lane = kAccountMediaDecodeLaneCount - 1;
+#endif
+    // Other work keeps to an idle lane whose keep-alive connection is open to its host: in first-idle order one lane
+    // alternated cdn.discordapp.com and media.discordapp.net and connected afresh at each change.
+    if (video_lane == kAccountMediaDecodeLaneCount && work.kind != AccountMediaWorkKind::animation_advance)
+        video_lane = account_media_worker_host_lane(worker, account_media_work_host(work), animation);
     for (u32 affinity = 0; affinity < 2; ++affinity)
         for (u32 order = 0; order < lane_count; ++order) {
             // Worker 0 is the latency reserve for animated media. Animated work
             // may spill into every idle worker; non-animated images use workers 1..3
             // so three large still decodes cannot delay the next emoji/PFP frame.
             const u32 index = animation ? order : order + 1;
-            if (video_lane != kAccountMediaDecodeLaneCount && index != video_lane)
-                continue;
+            if (video_lane != kAccountMediaDecodeLaneCount && index != video_lane) continue;
             AccountMediaWorkerLane& lane = worker->lanes[index];
             const bool same_origin =
                 (lane.command.key.kind == MediaAssetKind::regional_flag) == flag_origin;
-            if (same_origin != (affinity == 0))
-                continue;
-            if (load_phase(&lane) != AccountMediaWorkerPhase::idle) {
-                continue;
-            }
-            if (work.kind == AccountMediaWorkKind::local_draft_preview &&
-                worker->next_lease_serial == ~u64{0})
-                return request_result(AccountMediaRequestState::invalid, AccountMediaError::invalid_input);
-            if (const auto started = start_lane(worker, lane); !started.ok())
-                return started;
+            if (same_origin != (affinity == 0)) continue;
+            if (load_phase(&lane) != AccountMediaWorkerPhase::idle) continue;
+            if (const auto started = start_lane(worker, lane); !started.ok()) return started;
             lane.command = work;
             if (work.kind == AccountMediaWorkKind::local_draft_preview)
                 lane.command.lease_serial = ++worker->next_lease_serial;
-            InterlockedExchange(&lane.local_retired, 0);
+            WriteRelease(&lane.local_retired, 0); // The command's exchange below hands it to the lane.
             if (work.kind == AccountMediaWorkKind::local_draft_preview && work.local_content.context) {
                 upload_source_retain(work.local_content);
                 lane.local_retained = true;
@@ -940,5 +898,5 @@ AccountMediaRequestResult queue(AccountMediaWorker* worker, const AccountMediaWo
     return request_result(AccountMediaRequestState::busy);
 }
 
-} // namespace account_media_worker_detail
-} // namespace maicord
+}
+}

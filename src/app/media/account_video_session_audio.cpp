@@ -10,7 +10,7 @@ namespace maicord {
 namespace {
 
 static_assert(sizeof(Workspace) <= 84 * 1024);
-static_assert(sizeof(OpusWorkspace) <= 220 * 1024); // the decoder is part of it
+static_assert(sizeof(OpusWorkspace) <= 220 * 1024);
 static_assert(sizeof(PcmWorkspace) <= 84 * 1024);
 static_assert(sizeof(Mp3Workspace) <= 96 * 1024);
 
@@ -25,7 +25,7 @@ inline u64 source_total_frames(const AccountVideoSession& s) noexcept {
     return encoded_audio_total_frames(*s.encoded_metadata);
 }
 
-} // namespace
+}
 namespace account_video_session_detail {
 
 bool thread(const AccountVideoSession& s) noexcept {
@@ -53,39 +53,33 @@ void terminal(AccountVideoSession& s, AccountVideoError error, u32 native) noexc
     s.seeking = s.seek_pending = s.seek_start_pending = false;
     s.video_pending = s.audio_pending = false;
     s.status.seeking = s.status.buffering = false;
-    if (auto* audio = audio_owner(s))
-        media_audio_pause(audio);
+    if (auto* audio = audio_owner(s)) media_audio_pause(audio);
 }
 
-} // namespace account_video_session_detail
+}
 namespace {
 
 bool frame_count(i64 duration, u32 rate, u64* frames) noexcept {
-    if (duration < 0 || !rate)
-        return false;
+    if (duration < 0 || !rate) return false;
     const u64 time = static_cast<u64>(duration), seconds = time / 10000000, remainder = time % 10000000;
-    if (seconds > ~u64{0} / rate)
-        return false;
+    if (seconds > ~u64{0} / rate) return false;
     const u64 whole = seconds * rate, fraction = (remainder * rate + 9999999) / 10000000;
-    if (whole > ~u64{0} - fraction)
-        return false;
+    if (whole > ~u64{0} - fraction) return false;
     *frames = whole + fraction;
     return true;
 }
 
-} // namespace
+}
 namespace account_video_session_detail {
 
 u32 delay(i64 duration) noexcept {
-    if (duration <= 0)
-        return 0;
+    if (duration <= 0) return 0;
     const u64 ms = (static_cast<u64>(duration) + 9999) / 10000;
     return static_cast<u32>(minimum(ms, u64{INFINITE - 1}));
 }
 bool qpc(u64* now) noexcept {
     const i64 value = clock_now();
-    if (value < 0)
-        return false;
+    if (value < 0) return false;
     *now = static_cast<u64>(value);
     return true;
 }
@@ -103,7 +97,7 @@ void set_pending(AccountVideoSession& s, bool* flag, bool value) noexcept {
     }
 }
 
-} // namespace account_video_session_detail
+}
 namespace {
 
 bool audio_window(AccountVideoSession& s, Workspace& w) noexcept {
@@ -121,8 +115,6 @@ bool audio_window(AccountVideoSession& s, Workspace& w) noexcept {
         w.packet_count = w.demux.samples.sample_count;
         w.channels = w.demux.channels; w.frames_per_packet = w.demux.frames_per_packet;
     }
-    // Keep the audio clock through an absent track tail using the existing
-    // silence path. Trim all decoder preroll on the original PCM sample grid.
     Mp4AudioSampleWindow entire{};
     if (!mp4_audio_sample_window(w.timeline, 0, &entire)) return false;
     const i64 audio_target = minimum(s.seek_target, entire.duration_100ns);
@@ -131,7 +123,7 @@ bool audio_window(AccountVideoSession& s, Workspace& w) noexcept {
     const u64 packet = w.window.first_source_frame / w.frames_per_packet;
     // Opus needs 80 ms of packets before the target (RFC 7845 section 4.6).
     const u32 preroll = w.opus ? (kOggOpusSeekPrerollFrames + w.frames_per_packet - 1) / w.frames_per_packet
-                               : aac_decoder_seek_preroll_packets(w.frames_per_packet);
+                               : aac_seek_preroll_packets(w.frames_per_packet);
     w.packet_index = packet > preroll && packet - preroll < w.packet_count ? static_cast<u32>(packet - preroll) : 0;
     w.seek_pending = false;
     if (s.fragmented_audio) {
@@ -143,15 +135,15 @@ bool audio_window(AccountVideoSession& s, Workspace& w) noexcept {
     } else if (w.packet_index && mp4_demux_seek_sample(&w.demux.samples, w.packet_index) != Mp4DemuxError::none) return false;
     w.source_frames = u64{w.packet_index} * w.frames_per_packet;
     w.queued_frames = 0;
-    w.pending_frames = w.pending_offset = w.input_retries = w.preceding_frames = 0;
+    w.pending_frames = w.pending_offset = 0;
     w.silence_frames = minimum(w.window.leading_silence_frames, w.wanted_frames);
-    w.reading = w.draining = w.sealed = false;
+    w.sealed = false;
     w.decoded_end = !w.wanted_frames || w.window.first_source_frame == w.window.end_source_frame;
     s.audio_eof = false;
     return true;
 }
 
-} // namespace
+}
 namespace account_video_session_detail {
 
 // Received live media extends the existing sample window. Never reset the
@@ -179,7 +171,7 @@ bool live_window(AccountVideoSession& s) noexcept {
             window.first_source_frame != w.window.first_source_frame || window.end_source_frame < w.window.end_source_frame ||
             (w.sealed && wanted != w.wanted_frames)) return false;
         const u32 packets = s.fragmented_audio ? s.fragmented_audio->packet_count : w.packet_count;
-        if (packets < w.packet_count || ((w.draining || w.decoded_end) && packets != w.packet_count)) return false;
+        if (packets < w.packet_count || (w.decoded_end && packets != w.packet_count)) return false;
         w.timeline = timeline; w.window = window; w.packet_count = packets; w.wanted_frames = wanted;
         if (w.decoded_end && (w.queued_frames < wanted || movie.duration_complete)) set_pending(s, &s.audio_pending, false);
     }
@@ -187,27 +179,24 @@ bool live_window(AccountVideoSession& s) noexcept {
     return true;
 }
 
-} // namespace account_video_session_detail
+}
 namespace {
 
 bool opus_window(AccountVideoSession& s, OpusWorkspace& w) noexcept {
     w.demux = *opus_source(s);
     u64 frame{};
-    if (!frame_count(s.seek_target, kOggOpusSampleRate, &frame))
-        return false;
+    if (!frame_count(s.seek_target, kOggOpusSampleRate, &frame)) return false;
     frame = minimum(frame, w.demux.total_frames);
-    OggOpusSeekPoint point{};
-    const auto sought = ogg_opus_demux_seek(&w.demux, frame, &point, {w.packet, sizeof(w.packet)},
-                                            s.source_cancelled, s.source_cancel_context);
+    const auto sought = ogg_opus_demux_seek(&w.demux, frame, {w.packet, sizeof(w.packet)}, s.source_cancelled,
+                                            s.source_cancel_context);
     if (sought != OggOpusError::none) {
         terminal(s, AccountVideoError::demux, static_cast<u32>(sought));
         return false;
     }
-    if (w.demux.total_frames > ~u64{0} - w.demux.pre_skip)
-        return false;
+    if (w.demux.total_frames > ~u64{0} - w.demux.pre_skip) return false;
     w.first_frame = w.demux.pre_skip + frame;
     w.end_frame = w.demux.pre_skip + w.demux.total_frames;
-    w.source_frames = point.decoded_first_frame;
+    w.source_frames = w.demux.cursor.decoded_frame;
     w.wanted_frames = w.demux.total_frames - frame;
     w.queued_frames = w.pending_frames = w.pending_offset = 0;
     w.decoded_end = !w.wanted_frames;
@@ -216,7 +205,6 @@ bool opus_window(AccountVideoSession& s, OpusWorkspace& w) noexcept {
     s.video_seek_ready = false; // Even EOF must start a new audio epoch.
     return true;
 }
-// Opens the audio transport at the session's current epoch and start position.
 bool start_audio(AccountVideoSession& s, AudioQueue* w, u32 channels, u32 sample_rate) noexcept {
     MediaAudioConfig config{};
     config.pcm = {w->ring, 8192u * channels};
@@ -228,8 +216,7 @@ bool start_audio(AccountVideoSession& s, AudioQueue* w, u32 channels, u32 sample
     config.gain = s.source_gain;
     config.refill_event = config.status_event = s.lane_event;
     const auto started = media_audio_initialize(&w->audio, config);
-    if (!started.ok())
-        terminal(s, AccountVideoError::audio, started.native_error);
+    if (!started.ok()) terminal(s, AccountVideoError::audio, started.native_error);
     return started.ok();
 }
 bool opus_workspace(AccountVideoSession& s) noexcept {
@@ -242,19 +229,16 @@ bool opus_workspace(AccountVideoSession& s) noexcept {
     s.workspace = w;
     w->allocation_bytes = sizeof(OpusWorkspace);
     opus_decoder_start(&w->decoder, source->channels, source->output_gain_q8);
-    if (!start_audio(s, w, source->channels, kOggOpusSampleRate))
-        return false;
+    if (!start_audio(s, w, source->channels, kOggOpusSampleRate)) return false;
     if (!opus_window(s, *w)) {
-        if (s.status.error == AccountVideoError::none)
-            terminal(s, AccountVideoError::timestamp);
+        if (s.status.error == AccountVideoError::none) terminal(s, AccountVideoError::timestamp);
         return false;
     }
     return true;
 }
 bool pcm_window(AccountVideoSession& s, PcmWorkspace& w) noexcept {
     u64 frame{};
-    if (!frame_count(s.seek_target, source_rate(s), &frame))
-        return false;
+    if (!frame_count(s.seek_target, source_rate(s), &frame)) return false;
     w.first_frame = minimum(frame, source_total_frames(s));
     w.source_frames = w.first_frame;
     w.wanted_frames = source_total_frames(s) - w.first_frame;
@@ -276,11 +260,8 @@ bool pcm_window(AccountVideoSession& s, PcmWorkspace& w) noexcept {
     return true;
 }
 bool pcm_workspace(AccountVideoSession& s) noexcept {
-    constexpr u32 offset = (sizeof(Mp3Workspace) + kMp3DecoderStateAlignment - 1) &
-                          ~(kMp3DecoderStateAlignment - 1);
     const bool mp3 = s.status.kind == AccountPlaybackKind::mp3;
-    const u32 state_bytes = mp3 ? mp3_decoder_storage_bytes() : 0;
-    const u32 allocation = mp3 ? offset + state_bytes : sizeof(PcmWorkspace);
+    const u32 allocation = mp3 ? sizeof(Mp3Workspace) : sizeof(PcmWorkspace);
     auto* w = static_cast<PcmWorkspace*>(commit_pages(allocation));
     if (!w) {
         terminal(s, AccountVideoError::memory, thread_last_error());
@@ -289,8 +270,7 @@ bool pcm_workspace(AccountVideoSession& s) noexcept {
     s.workspace = w;
     w->allocation_bytes = allocation;
     if (mp3) {
-        auto& owner = *static_cast<Mp3Workspace*>(w);
-        mp3_decoder_initialize(&owner.decoder, reinterpret_cast<u8*>(w) + offset);
+        auto& owner = *static_cast<Mp3Workspace*>(w); // Its decoder is new: the pages are zeros.
         const auto indexed = mp3_stream_build_index(s.encoded_metadata->mp3, &owner.index,
             {owner.points, kMp3DefaultSeekPoints}, s.source_cancelled, s.source_cancel_context);
         if (indexed != Mp3Error::none) {
@@ -298,26 +278,21 @@ bool pcm_workspace(AccountVideoSession& s) noexcept {
             return false;
         }
     }
-    if (!start_audio(s, w, encoded_audio_channels(*s.encoded_metadata), source_rate(s)))
-        return false;
+    if (!start_audio(s, w, encoded_audio_channels(*s.encoded_metadata), source_rate(s))) return false;
     if (!pcm_window(s, *w)) {
-        if (s.status.error == AccountVideoError::none)
-            terminal(s, AccountVideoError::timestamp);
+        if (s.status.error == AccountVideoError::none) terminal(s, AccountVideoError::timestamp);
         return false;
     }
     return true;
 }
 
-} // namespace
+}
 namespace account_video_session_detail {
 
 bool workspace(AccountVideoSession& s) noexcept {
-    if (s.workspace)
-        return true;
-    if (s.status.kind == AccountPlaybackKind::ogg_opus)
-        return opus_workspace(s);
-    if (pcm_backed(s))
-        return pcm_workspace(s);
+    if (s.workspace) return true;
+    if (s.status.kind == AccountPlaybackKind::ogg_opus) return opus_workspace(s);
+    if (pcm_backed(s)) return pcm_workspace(s);
     Mp4FragmentAudioFormat format{};
     // One block of the pump holds one packet: 20 ms of Opus fits, and the longest Opus packet does not.
     if (s.fragmented_audio && (!mp4_fragment_audio_format(*s.fragmented_audio, &format) ||
@@ -325,7 +300,18 @@ bool workspace(AccountVideoSession& s) noexcept {
         terminal(s, AccountVideoError::decoder);
         return false;
     }
-    const u32 allocation = format.opus ? kWorkspaceOpusOffset + sizeof(OpusPackets) : sizeof(Workspace);
+    const auto asc = s.fragmented_audio ? format.configuration : mp4_audio_demux_asc(s.audio_metadata);
+    const u32 rate = s.fragmented_audio ? format.sample_rate : s.audio_metadata.sample_rate;
+    const u32 channels = s.fragmented_audio ? format.channels : s.audio_metadata.channels;
+    AacConfiguration configuration{};
+    if (!format.opus && (!aac_configuration_decode(asc, &configuration) || configuration.sample_rate != rate ||
+                         configuration.channels != channels)) {
+        terminal(s, AccountVideoError::decoder);
+        return false;
+    }
+    // The decoder lives behind the workspace, in the same pages.
+    const u32 allocation = static_cast<u32>(kWorkspaceDecoderOffset +
+                                            (format.opus ? sizeof(OpusPackets) : aac_state_bytes(configuration)));
     auto* w = static_cast<Workspace*>(commit_pages(allocation));
     if (!w) {
         terminal(s, AccountVideoError::memory, thread_last_error());
@@ -333,18 +319,12 @@ bool workspace(AccountVideoSession& s) noexcept {
     }
     s.workspace = w;
     w->allocation_bytes = allocation;
-    const auto asc = s.fragmented_audio ? format.configuration : mp4_audio_demux_asc(s.audio_metadata);
-    const u32 rate = s.fragmented_audio ? format.sample_rate : s.audio_metadata.sample_rate;
-    const u32 channels = s.fragmented_audio ? format.channels : s.audio_metadata.channels;
+    u8* const decoder = reinterpret_cast<u8*>(w) + kWorkspaceDecoderOffset;
     if (format.opus) {
-        w->opus = reinterpret_cast<OpusPackets*>(reinterpret_cast<u8*>(w) + kWorkspaceOpusOffset);
+        w->opus = reinterpret_cast<OpusPackets*>(decoder);
         opus_decoder_start(&w->opus->decoder, channels, format.gain_q8);
     } else {
-        const auto decoder = aac_decoder_initialize(&w->decoder, asc, rate, channels);
-        if (!decoder.ok()) {
-            terminal(s, AccountVideoError::decoder, static_cast<u32>(decoder.native_status));
-            return false;
-        }
+        w->aac = aac_initialize(decoder, configuration);
     }
     if (!start_audio(s, w, channels, rate)) return false;
     if (!audio_window(s, *w)) {
@@ -354,14 +334,12 @@ bool workspace(AccountVideoSession& s) noexcept {
     return true;
 }
 bool drop_frame(AccountVideoSession& s) noexcept {
-    if (!s.held)
-        return true;
+    if (!s.held) return true;
     if (!mp4_decoder_acknowledge_frame(s.video)) {
         terminal(s, AccountVideoError::decoder);
         return false;
     }
     s.held = s.published = false;
-    s.status.frame_pending = false;
     reset_value(&s.held_frame);
     return true;
 }
@@ -370,8 +348,7 @@ bool request_audio_state(AccountVideoSession& s) noexcept {
     // clock. This avoids advancing audio while the GPU is still in preroll.
     const bool play =
         account_video_audio_should_play(s.desired_play && !data_pending(s), s.seeking, s.video_seek_ready);
-    if (play == s.workspace->requested_play)
-        return true;
+    if (play == s.workspace->requested_play) return true;
     const auto value = play ? media_audio_play(audio_owner(s)) : media_audio_pause(audio_owner(s));
     if (!value.ok()) {
         terminal(s, AccountVideoError::audio, value.native_error);
@@ -394,8 +371,7 @@ bool video_seek(AccountVideoSession& s, i64 target) noexcept {
                                   : s.video->native.demux_error == Mp4DemuxError::data_pending ? Mp4DemuxError::data_pending
                                                                                            : Mp4DemuxError::invalid_input)
                               : mp4_decoder_seek(s.video, video_target, &point);
-    if (sought != Mp4DemuxError::none && sought != Mp4DemuxError::data_pending)
-        return false;
+    if (sought != Mp4DemuxError::none && sought != Mp4DemuxError::data_pending) return false;
     // The IDR payload has not arrived: service retries once it has.
     s.seek_pending = sought == Mp4DemuxError::data_pending;
     s.seek_start_pending = start;
@@ -403,10 +379,8 @@ bool video_seek(AccountVideoSession& s, i64 target) noexcept {
     return true;
 }
 bool reset(AccountVideoSession& s, i64 target) noexcept {
-    if (s.published || s.playback_epoch == ~u64{0})
-        return false;
-    if (!drop_frame(s))
-        return false;
+    if (s.published) return false;
+    if (!drop_frame(s)) return false;
     s.picture_seek = false;
     if (standalone(s)) {
         u64 frame{}, stamp{};
@@ -416,8 +390,7 @@ bool reset(AccountVideoSession& s, i64 target) noexcept {
             stamp > static_cast<u64>(kLimit))
             return false;
         target = static_cast<i64>(stamp);
-    } else if (s.video && !s.picture_off && !video_seek(s, target))
-        return false;
+    } else if (s.video && !s.picture_off && !video_seek(s, target)) return false;
     s.video_pending = s.audio_pending = false;
     s.video_started = true;
     ++s.playback_epoch;
@@ -428,8 +401,7 @@ bool reset(AccountVideoSession& s, i64 target) noexcept {
     // A hidden picture stays ended with nothing to show first; picture_on seeks it later.
     s.video_seek_ready = s.picture_off;
     // Audio-only AAC (m4a) shares the MP4 audio path without a picture track.
-    if (standalone(s) || !s.video || s.picture_off)
-        s.video_eof = true;
+    if (standalone(s) || !s.video || s.picture_off) s.video_eof = true;
     s.seeking = s.status.seeking = true;
     s.status.ended = false;
     s.status.clock_valid = false;
@@ -445,15 +417,8 @@ bool reset(AccountVideoSession& s, i64 target) noexcept {
             mp3_decoder_reset(&static_cast<Mp3Workspace*>(s.workspace)->decoder);
         } else if (!standalone(s)) {
             auto& w = *static_cast<Workspace*>(s.workspace);
-            if (w.opus) {
-                opus_decoder_reset(&w.opus->decoder);
-                w.opus->pending = false;
-            }
-            const auto flushed = w.opus ? AacDecodeResult{} : aac_decoder_flush(&w.decoder);
-            if (!flushed.ok()) {
-                terminal(s, AccountVideoError::decoder, static_cast<u32>(flushed.native_status));
-                return false;
-            }
+            if (w.opus) opus_decoder_reset(&w.opus->decoder);
+            else aac_reset(w.aac);
         }
         const auto audio = media_audio_reset(owner, s.playback_epoch, target);
         if (!audio.ok()) {
@@ -466,8 +431,7 @@ bool reset(AccountVideoSession& s, i64 target) noexcept {
                                 ? opus_window(s, *static_cast<OpusWorkspace*>(s.workspace))
                                 : audio_window(s, *static_cast<Workspace*>(s.workspace));
         if (!window) {
-            if (s.status.error == AccountVideoError::none)
-                terminal(s, AccountVideoError::timestamp);
+            if (s.status.error == AccountVideoError::none) terminal(s, AccountVideoError::timestamp);
             return false;
         }
     }
@@ -487,20 +451,17 @@ void refresh(AccountVideoSession& s) noexcept {
             s.status.clock_valid = observation.clock_valid;
             s.status.volume_valid = observation.volume_valid;
             s.status.applied_volume = a.applied_volume;
-            if (!current)
-                s.status.buffering = s.desired_play || s.seeking;
+            if (!current) s.status.buffering = s.desired_play || s.seeking;
             if (current) {
                 const bool ended = observation.ended;
                 if (a.clock_valid)
                     s.status.position_100ns =
                         minimum(s.status.duration_100ns, maximum(i64{0}, a.presentation_time_100ns));
-                else if (s.seeking)
-                    s.status.position_100ns = s.seek_target;
+                else if (s.seeking) s.status.position_100ns = s.seek_target;
                 const bool primed = a.written_frames || !s.workspace->wanted_frames;
                 const bool native_ready = s.desired_play ? (a.playing && a.clock_valid) || ended : a.paused;
-                if (s.seeking && s.video_seek_ready && primed && native_ready) {
+                if (s.seeking && s.video_seek_ready && primed && native_ready)
                     s.seeking = s.status.seeking = false;
-                }
                 s.audio_eof = ended;
                 s.status.buffering = a.buffering || s.seeking;
                 const float wanted = s.status.muted ? 0 : s.status.desired_volume;
@@ -537,10 +498,8 @@ void refresh(AccountVideoSession& s) noexcept {
             s.seeking = s.status.seeking = false;
             s.qpc_origin = s.seek_target;
             s.status.position_100ns = s.seek_target;
-            if (!qpc(&s.qpc_anchor))
-                terminal(s, AccountVideoError::clock);
-            else
-                s.status.clock_valid = true;
+            if (!qpc(&s.qpc_anchor)) terminal(s, AccountVideoError::clock);
+            else s.status.clock_valid = true;
         }
         s.status.buffering = s.seeking;
         s.status.volume_valid = false;
@@ -548,7 +507,6 @@ void refresh(AccountVideoSession& s) noexcept {
             s.status.observed_command = s.status.desired_command;
     }
     if (data_pending(s) && s.status.error == AccountVideoError::none) {
-        // Keep the requested transport visible while the network catches up.
         s.status.buffering = true;
         if (s.desired_play) {
             s.status.playing = true;
@@ -563,42 +521,30 @@ void refresh(AccountVideoSession& s) noexcept {
     }
     // Native pause acknowledgement can arrive later. It must not resurrect a
     // spinner for a source that has already failed permanently.
-    if (s.status.error != AccountVideoError::none)
-        s.status.seeking = s.status.buffering = false;
+    if (s.status.error != AccountVideoError::none) s.status.seeking = s.status.buffering = false;
 }
 
-} // namespace account_video_session_detail
+}
 namespace {
 
-// The pump's decoder: the platform AAC decoder, or MaiCord's Opus decoder for a source of Opus packets. An Opus
-// packet decodes at once into the block the pump writes next, and the read gives that block its packet's time.
-AacDecodeResult decoder_submit(Workspace& w, ConstSlice<u8> packet, i64 time, u64 duration) noexcept {
-    if (!w.opus)
-        return aac_decoder_submit(&w.decoder, packet, time, duration);
+// The pump's decoder: MaiCord's AAC decoder, or its Opus decoder for a source of Opus packets. One packet decodes into
+// w.pcm (frames_per_packet frames); false when the AAC decoder rejects it, with its error in `native`.
+bool decode(Workspace& w, ConstSlice<u8> packet, u32* native) noexcept {
+    if (w.aac) {
+        const AacError error = aac_decode(w.aac, packet, w.pcm);
+        *native = static_cast<u32>(error);
+        return error == AacError::none;
+    }
     auto& o = *w.opus;
-    if (o.pending)
-        return {AacDecodeError::need_output};
     const Slice<i16> work{o.pcm16, sizeof(o.pcm16) / 2};
     u32 frames = opus_decode_float(&o.decoder, packet, work, w.pcm);
     if (!frames) {
         // A packet the decoder rejects is concealed like a lost one: the timeline keeps its length.
         frames = opus_decode_lost(&o.decoder, {}, w.frames_per_packet, work);
-        for (u32 i = 0; i < frames * w.channels; ++i)
-            w.pcm[i] = o.pcm16[i] / 32768.0f;
+        for (u32 i = 0; i < frames * w.channels; ++i) w.pcm[i] = o.pcm16[i] / 32768.0f;
     }
-    if (frames != w.frames_per_packet)
-        return {AacDecodeError::input};
-    o.time = time;
-    o.pending = true;
-    return {};
-}
-AacDecodedBlock decoder_read(Workspace& w) noexcept {
-    if (!w.opus)
-        return aac_decoder_read(&w.decoder, {reinterpret_cast<u8*>(w.pcm), sizeof(w.pcm)});
-    if (!w.opus->pending)
-        return {w.draining ? AacDecodeError::end_of_stream : AacDecodeError::need_input};
-    w.opus->pending = false;
-    return {AacDecodeError::none, 0, w.frames_per_packet * w.channels * 4u, w.frames_per_packet, w.opus->time, true};
+    *native = 0;
+    return frames == w.frames_per_packet;
 }
 bool write(AccountVideoSession& s, Workspace& w, u32 frames, u32 offset) noexcept {
     const auto value = media_audio_write(&w.audio, s.playback_epoch,
@@ -614,46 +560,8 @@ bool write(AccountVideoSession& s, Workspace& w, u32 frames, u32 offset) noexcep
     if (!s.video) s.video_seek_ready = true;
     return true;
 }
-bool output(AccountVideoSession& s, Workspace& w) noexcept {
-    const auto block = decoder_read(w);
-    if (block.error == AacDecodeError::need_input) {
-        w.reading = false;
-        if (w.draining) {
-            terminal(s, AccountVideoError::decoder, static_cast<u32>(E_UNEXPECTED));
-            return false;
-        }
-        return true;
-    }
-    if (block.error == AacDecodeError::end_of_stream) {
-        w.decoded_end = true;
-        w.reading = false;
-        if (w.source_frames < w.window.end_source_frame) {
-            terminal(s, AccountVideoError::timestamp);
-        }
-        return s.status.error == AccountVideoError::none;
-    }
-    if (!block.ok()) {
-        terminal(s, AccountVideoError::decoder, static_cast<u32>(block.native_status));
-        return false;
-    }
-    Mp4AudioFrameTimeBounds bounds{};
-    const bool mapped = mp4_audio_frame_time_bounds_100ns(w.timeline, w.source_frames, &bounds);
-    const i64 expected = bounds.floor_100ns;
-    bool matches =
-        mapped && account_video_audio_timestamp_within_bounds(block.presentation_time_100ns, bounds);
-    if (mapped && !matches && w.preceding_frames && w.preceding_frames <= w.source_frames) {
-        i64 preceding{};
-        if (mp4_audio_frame_time_100ns(w.timeline, w.source_frames - w.preceding_frames, &preceding))
-            matches =
-                account_video_audio_timestamp_matches(block.presentation_time_100ns, expected, preceding,
-                                                      w.preceding_frames, w.timeline.sample_rate);
-    }
-    if (!block.timestamp_valid || !mapped || !matches ||
-        block.frames > u64{w.packet_count} * w.frames_per_packet - w.source_frames) {
-        terminal(s, AccountVideoError::timestamp);
-        return false;
-    }
-    const u64 end = w.source_frames + block.frames,
+void place(Workspace& w) noexcept {
+    const u64 end = w.source_frames + w.frames_per_packet,
               first = maximum(w.source_frames, w.window.first_source_frame),
               last = minimum(end, w.window.end_source_frame);
     if (last > first) {
@@ -661,17 +569,14 @@ bool output(AccountVideoSession& s, Workspace& w) noexcept {
         w.pending_frames = static_cast<u32>(last - first);
     }
     w.source_frames = end;
-    w.preceding_frames = block.frames;
-    return true;
 }
 
-} // namespace
+}
 namespace account_video_session_detail {
 
 bool audio_service(AccountVideoSession& s, bool (*cancelled)(void*) noexcept, void* context,
                    bool* interrupted) noexcept {
-    if (!workspace(s))
-        return false;
+    if (!workspace(s)) return false;
     auto& w = *static_cast<Workspace*>(s.workspace);
     if (w.seek_pending) {
         const auto sought = mp4_fragment_audio_seek(s.fragmented_audio, w.packet_index);
@@ -679,8 +584,8 @@ bool audio_service(AccountVideoSession& s, bool (*cancelled)(void*) noexcept, vo
         if (sought != Mp4DemuxError::none) { terminal(s, AccountVideoError::demux, static_cast<u32>(sought)); return false; }
         w.seek_pending = false; set_pending(s, &s.audio_pending, false);
     }
-    u32 packets{}, calls{}, writes{};
-    while (packets < 8 && calls < 24 && writes < 4 && s.status.error == AccountVideoError::none) {
+    u32 packets{}, writes{};
+    while (packets < 8 && writes < 4 && s.status.error == AccountVideoError::none) {
         if (cancelled && cancelled(context)) {
             *interrupted = true;
             return true;
@@ -691,8 +596,7 @@ bool audio_service(AccountVideoSession& s, bool (*cancelled)(void*) noexcept, vo
             break;
         }
         if (w.pending_frames) {
-            if (!a.free_frames)
-                return false;
+            if (!a.free_frames) return false;
             const u32 frames = static_cast<u32>(minimum<u64>(
                 minimum(kMediaAudioMaximumWriteFrames, minimum(a.free_frames, w.pending_frames)),
                 w.wanted_frames - w.queued_frames));
@@ -700,25 +604,20 @@ bool audio_service(AccountVideoSession& s, bool (*cancelled)(void*) noexcept, vo
                 w.pending_frames = 0;
                 continue;
             }
-            if (!write(s, w, frames, w.pending_offset))
-                return false;
+            if (!write(s, w, frames, w.pending_offset)) return false;
             w.pending_offset += frames;
             w.pending_frames -= frames;
             ++writes;
             continue;
         }
         if (w.silence_frames || (w.decoded_end && w.queued_frames < w.wanted_frames)) {
-            if (!a.free_frames)
-                return false;
+            if (!a.free_frames) return false;
             const u64 remaining = w.silence_frames ? w.silence_frames : w.wanted_frames - w.queued_frames;
             const u32 frames = static_cast<u32>(
                 minimum<u64>(minimum(a.free_frames, kMediaAudioMaximumWriteFrames), remaining));
-            for (u32 i = 0; i < frames * w.channels; ++i)
-                w.pcm[i] = 0;
-            if (!write(s, w, frames, 0))
-                return false;
-            if (w.silence_frames)
-                w.silence_frames -= frames;
+            for (u32 i = 0; i < frames * w.channels; ++i) w.pcm[i] = 0;
+            if (!write(s, w, frames, 0)) return false;
+            if (w.silence_frames) w.silence_frames -= frames;
             ++writes;
             continue;
         }
@@ -738,12 +637,6 @@ bool audio_service(AccountVideoSession& s, bool (*cancelled)(void*) noexcept, vo
             }
             return false;
         }
-        if (w.reading) {
-            ++calls;
-            if (!output(s, w))
-                break;
-            continue;
-        }
         if (u64{w.packet_index} * w.frames_per_packet >= w.window.end_source_frame ||
             w.packet_index == w.packet_count) {
             if (s.status.live && s.fragmented_audio) {
@@ -756,29 +649,26 @@ bool audio_service(AccountVideoSession& s, bool (*cancelled)(void*) noexcept, vo
             if (s.fragmented_audio && mp4_fragment_audio_seek(s.fragmented_audio, w.packet_count) != Mp4DemuxError::none) {
                 terminal(s, AccountVideoError::demux); break;
             }
-            const auto value = w.opus ? AacDecodeResult{} : aac_decoder_drain(&w.decoder);
-            if (!value.ok()) {
-                terminal(s, AccountVideoError::decoder, static_cast<u32>(value.native_status));
-                break;
+            w.decoded_end = true;
+            if (w.source_frames < w.window.end_source_frame) {
+                terminal(s, AccountVideoError::timestamp); break;
             }
-            w.draining = w.reading = true;
-            ++calls;
             continue;
         }
         const auto before = w.demux;
-        ConstSlice<u8> bytes{}; i64 start{}; u64 duration{};
+        ConstSlice<u8> bytes{}; u64 duration{};
         Mp4DemuxError error{};
         if (s.fragmented_audio) {
             Mp4FragmentAudioPacket packet{};
             error = mp4_fragment_audio_peek(s.fragmented_audio, &packet);
             if (error == Mp4DemuxError::none && packet.first_source_frame != u64{w.packet_index} * w.frames_per_packet)
                 error = Mp4DemuxError::malformed;
-            bytes = packet.bytes; start = packet.presentation_time_100ns; duration = packet.duration_100ns;
+            bytes = packet.bytes; duration = packet.duration_100ns;
         } else {
             const auto unit = mp4_audio_demux_next(&w.demux);
             error = unit.error; bytes = unit.bytes;
             if (unit.ok() && !mp4_demux_available(before.samples, unit.bytes)) error = Mp4DemuxError::data_pending;
-            i64 end{};
+            i64 start{}, end{};
             if (error == Mp4DemuxError::none && (unit.sample_index != w.packet_index ||
                 !mp4_audio_frame_time_100ns(w.timeline, u64{w.packet_index} * w.frames_per_packet, &start) ||
                 !mp4_audio_frame_time_100ns(w.timeline, (u64{w.packet_index} + 1) * w.frames_per_packet, &end) || end <= start))
@@ -792,33 +682,22 @@ bool audio_service(AccountVideoSession& s, bool (*cancelled)(void*) noexcept, vo
         if (error != Mp4DemuxError::none || !duration) {
             terminal(s, AccountVideoError::timestamp); break;
         }
-        const auto value = decoder_submit(w, bytes, start, duration);
-        if (value.error == AacDecodeError::need_output) {
-            w.demux = before;
-            w.reading = true;
-            ++calls;
-            if (++w.input_retries > 2) {
-                terminal(s, AccountVideoError::decoder, static_cast<u32>(value.native_status));
-                break;
-            }
-            continue;
-        }
-        if (!value.ok()) {
-            terminal(s, AccountVideoError::decoder, static_cast<u32>(value.native_status));
+        u32 native{};
+        if (!decode(w, bytes, &native)) {
+            terminal(s, AccountVideoError::decoder, native);
             break;
         }
         if (s.fragmented_audio && !mp4_fragment_audio_commit(s.fragmented_audio)) {
             terminal(s, AccountVideoError::demux); break;
         }
         ++w.packet_index;
-        w.input_retries = 0;
-        w.reading = true;
+        place(w);
         ++packets;
     }
     return s.status.error == AccountVideoError::none;
 }
 
-} // namespace account_video_session_detail
+}
 namespace {
 
 enum class OutputStep : u8 { proceed, again, stop, interrupted };
@@ -826,16 +705,14 @@ enum class OutputStep : u8 { proceed, again, stop, interrupted };
 // PCM (the workspace's `pcm`) and sealing the stream. stop leaves the pass (waiting or failed); again repeats it.
 OutputStep output_step(AccountVideoSession& s, AudioQueue& w, const float* pcm, u32 channels,
                        bool (*cancelled)(void*) noexcept, void* context, u32* writes) noexcept {
-    if (cancelled && cancelled(context))
-        return OutputStep::interrupted;
+    if (cancelled && cancelled(context)) return OutputStep::interrupted;
     const auto audio = media_audio_status(&w.audio);
     if (audio.error != MediaAudioError::none) {
         terminal(s, audio_failure(audio.error), audio.native_error);
         return OutputStep::stop;
     }
     if (w.pending_frames) {
-        if (!audio.free_frames)
-            return OutputStep::stop;
+        if (!audio.free_frames) return OutputStep::stop;
         const u32 frames = minimum(kMediaAudioMaximumWriteFrames, minimum(audio.free_frames, w.pending_frames));
         const auto written = media_audio_write(&w.audio, s.playback_epoch,
                                                {pcm + w.pending_offset * channels, frames * channels});
@@ -851,8 +728,7 @@ OutputStep output_step(AccountVideoSession& s, AudioQueue& w, const float* pcm, 
         ++*writes;
         return OutputStep::again;
     }
-    if (!w.decoded_end)
-        return OutputStep::proceed;
+    if (!w.decoded_end) return OutputStep::proceed;
     if (w.queued_frames != w.wanted_frames) {
         terminal(s, AccountVideoError::timestamp);
     } else if (!w.sealed) {
@@ -867,13 +743,12 @@ OutputStep output_step(AccountVideoSession& s, AudioQueue& w, const float* pcm, 
     return OutputStep::stop;
 }
 
-} // namespace
+}
 namespace account_video_session_detail {
 
 bool pcm_service(AccountVideoSession& s, bool (*cancelled)(void*) noexcept, void* context,
                  bool* interrupted) noexcept {
-    if (!workspace(s))
-        return false;
+    if (!workspace(s)) return false;
     auto& w = *static_cast<PcmWorkspace*>(s.workspace);
     const u32 channels = encoded_audio_channels(*s.encoded_metadata);
     u32 blocks{}, writes{};
@@ -883,10 +758,8 @@ bool pcm_service(AccountVideoSession& s, bool (*cancelled)(void*) noexcept, void
             *interrupted = true;
             return true;
         }
-        if (step == OutputStep::stop)
-            return false;
-        if (step == OutputStep::again)
-            continue;
+        if (step == OutputStep::stop) return false;
+        if (step == OutputStep::again) continue;
         if (s.source_cancelled && s.source_cancelled(s.source_cancel_context)) {
             *interrupted = true;
             return true;
@@ -899,26 +772,19 @@ bool pcm_service(AccountVideoSession& s, bool (*cancelled)(void*) noexcept, void
                 w.decoded_end = true;
                 continue;
             }
-            if (!packet.ok() || !packet.duration_frames || packet.duration_frames > kMp3MaximumFrames ||
-                packet.trim_front_frames > packet.duration_frames ||
-                packet.trim_back_frames > packet.duration_frames - packet.trim_front_frames ||
-                packet.decoded_first_frame > ~u64{0} - packet.duration_frames) {
-                terminal(s, AccountVideoError::demux, static_cast<u32>(packet.error));
-                break;
-            }
             if (cancelled && cancelled(context)) {
                 mp3.demux = before;
                 *interrupted = true;
                 return true;
             }
-            const auto decoded = mp3_decoder_decode(&mp3.decoder, packet.bytes, w.pcm);
+            const auto decoded = mp3_decoder_decode(&mp3.decoder, packet, w.pcm);
             ++blocks;
             const u32 frames = packet.duration_frames - packet.trim_front_frames - packet.trim_back_frames;
             if (decoded.error == Mp3Error::need_preroll && !frames) {
                 w.source_frames = packet.decoded_first_frame + packet.duration_frames;
                 continue;
             }
-            if (!decoded.ok() || decoded.frames != packet.duration_frames) {
+            if (!decoded.ok()) {
                 terminal(s, AccountVideoError::decoder, static_cast<u32>(decoded.error));
                 break;
             }
@@ -948,8 +814,7 @@ bool pcm_service(AccountVideoSession& s, bool (*cancelled)(void*) noexcept, void
 }
 bool opus_service(AccountVideoSession& s, bool (*cancelled)(void*) noexcept, void* context,
                   bool* interrupted) noexcept {
-    if (!workspace(s))
-        return false;
+    if (!workspace(s)) return false;
     auto& w = *static_cast<OpusWorkspace*>(s.workspace);
     u32 packets{}, writes{};
     while (packets < 8 && writes < 4 && s.status.error == AccountVideoError::none) {
@@ -958,10 +823,8 @@ bool opus_service(AccountVideoSession& s, bool (*cancelled)(void*) noexcept, voi
             *interrupted = true;
             return true;
         }
-        if (step == OutputStep::stop)
-            return false;
-        if (step == OutputStep::again)
-            continue;
+        if (step == OutputStep::stop) return false;
+        if (step == OutputStep::again) continue;
         const auto before = w.demux;
         const auto packet = ogg_opus_demux_next(&w.demux, {w.packet, sizeof(w.packet)});
         if (packet.error == OggOpusError::end_of_stream) {
@@ -983,15 +846,13 @@ bool opus_service(AccountVideoSession& s, bool (*cancelled)(void*) noexcept, voi
         // A packet the decoder rejects is concealed like a lost one: the timeline keeps its length.
         const Slice<i16> out{w.pcm16, kOpusDecoderMaximumFrames * 2};
         u32 decoded = opus_decode(&w.decoder, packet.bytes, out);
-        if (!decoded)
-            decoded = opus_decode_lost(&w.decoder, {}, packet.duration_frames, out);
+        if (!decoded) decoded = opus_decode_lost(&w.decoder, {}, packet.duration_frames, out);
         ++packets;
         if (decoded != packet.duration_frames) {
             terminal(s, AccountVideoError::decoder);
             break;
         }
-        for (u32 i = 0; i < decoded * w.demux.channels; ++i)
-            w.pcm[i] = w.pcm16[i] / 32768.0f;
+        for (u32 i = 0; i < decoded * w.demux.channels; ++i) w.pcm[i] = w.pcm16[i] / 32768.0f;
         const u64 first = maximum(w.first_frame, packet.decoded_first_frame + packet.trim_front_frames);
         const u64 last = minimum(w.end_frame, packet.decoded_first_frame + packet.duration_frames -
                                                   packet.trim_back_frames);
@@ -1004,7 +865,7 @@ bool opus_service(AccountVideoSession& s, bool (*cancelled)(void*) noexcept, voi
     return s.status.error == AccountVideoError::none;
 }
 
-} // namespace account_video_session_detail
+}
 
 AccountVideoAudioObservation account_video_audio_observation(const MediaAudioStatus& a,
                                                              u64 epoch) noexcept {
@@ -1019,41 +880,17 @@ AccountVideoAudioObservation account_video_audio_observation(const MediaAudioSta
 bool account_video_audio_should_play(bool desired, bool seeking, bool ready) noexcept {
     return desired && (!seeking || ready);
 }
-bool account_video_audio_timestamp_within_bounds(i64 native,
-                                                 const Mp4AudioFrameTimeBounds& bounds) noexcept {
-    const i64 floor = bounds.floor_100ns, ceil = bounds.ceil_100ns;
-    return ceil >= floor && (ceil == floor || (floor < kLimit && ceil == floor + 1)) &&
-           (native == floor || native == ceil);
-}
-bool account_video_audio_timestamp_matches(i64 native, i64 exact, i64 preceding, u32 frames,
-                                           u32 rate) noexcept {
-    if (native == exact)
-        return true;
-    if (!frames || frames > kAacDecoderMaximumOutputBytes / 4 || rate < 8000 || rate > 48000)
-        return false;
-    const i64 duration = static_cast<i64>(u64{frames} * 10000000 / rate);
-    if (preceding > kLimit - duration)
-        return false;
-    const i64 decomposed = preceding + duration;
-    // floor(a+b)-floor(a)-floor(b) is exactly0 or1, including signed a.
-    // Require the actual preceding source interval's decomposition; accepting
-    // +/-1 generally would hide unrelated offset or repeated-rounding drift.
-    return decomposed < kLimit && exact == decomposed + 1 && native == decomposed;
-}
 AccountVideoFrameDue account_video_frame_due(i64 pts, u64 duration, i64 position) noexcept {
     if (position < 0 || !duration || duration > static_cast<u64>(kLimit) ||
         (pts >= 0 && duration > static_cast<u64>(kLimit - pts)))
         return AccountVideoFrameDue::invalid;
     const i64 end = pts + static_cast<i64>(duration);
-    if (end <= position)
-        return AccountVideoFrameDue::expired;
-    if (pts > position)
-        return AccountVideoFrameDue::future;
+    if (end <= position) return AccountVideoFrameDue::expired;
+    if (pts > position) return AccountVideoFrameDue::future;
     return AccountVideoFrameDue::ready;
 }
 bool account_video_qpc_position(i64 origin, u64 anchor, u64 now, u64 frequency, i64* position) noexcept {
-    if (origin < 0 || now < anchor)
-        return false;
+    if (origin < 0 || now < anchor) return false;
     u64 elapsed{};
     if (!media_audio_clock_time(now - anchor, frequency, &elapsed) ||
         elapsed > static_cast<u64>(kLimit - origin))
@@ -1094,8 +931,7 @@ AccountVideoResult account_video_session_initialize(AccountVideoSession* s, Mp4D
     auto error = fragmented_audio ? Mp4DemuxError::none : mp4_audio_demux_initialize(&audio, source, audio_availability);
     // A codec without a decoder here (ALAC, AC-3, LPCM, spatial APAC) plays
     // the picture silently, as a browser does; a broken audio table still fails.
-    if (error == Mp4DemuxError::unsupported)
-        error = Mp4DemuxError::no_audio;
+    if (error == Mp4DemuxError::unsupported) error = Mp4DemuxError::no_audio;
     if (error != Mp4DemuxError::none && error != Mp4DemuxError::no_audio)
         return result(AccountVideoError::unsupported_audio, static_cast<u32>(error));
     i64 duration = static_cast<i64>(movie.duration_us * 10);
@@ -1107,8 +943,7 @@ AccountVideoResult account_video_session_initialize(AccountVideoSession* s, Mp4D
         duration = maximum(duration, window.duration_100ns);
     }
     const i64 frequency = clock_initialize().frequency;
-    if (frequency <= 0)
-        return result(AccountVideoError::clock);
+    if (frequency <= 0) return result(AccountVideoError::clock);
     const auto begun = begin_session(s, id, event, duration, frequency);
     s->video = video;
     s->audio_metadata = audio;
@@ -1128,8 +963,7 @@ AccountVideoResult account_video_session_initialize_fragment_audio(AccountVideoS
     if (!mp4_audio_sample_window(audio->timeline, 0, &window) || window.duration_100ns <= 0)
         return result(AccountVideoError::timestamp);
     const i64 frequency = clock_initialize().frequency;
-    if (frequency <= 0)
-        return result(AccountVideoError::clock);
+    if (frequency <= 0) return result(AccountVideoError::clock);
     const auto begun = begin_session(s, id, event, window.duration_100ns, frequency);
     s->fragmented_audio = audio;
     s->video_eof = true;
@@ -1157,16 +991,13 @@ AccountVideoResult account_video_session_initialize_audio(AccountVideoSession* s
     }
     const bool movie = kind == AccountPlaybackKind::mp4;
     const i64 frequency = clock_initialize().frequency;
-    if (movie && frequency <= 0)
-        return result(AccountVideoError::clock);
+    if (movie && frequency <= 0) return result(AccountVideoError::clock);
     const auto begun = begin_session(s, id, event, static_cast<i64>(duration), movie ? frequency : 0);
     s->encoded_metadata = metadata;
     s->status.kind = kind;
     s->video_eof = true;
-    // No picture decoder: the AAC workspace and its sample window drive playback.
-    if (movie)
-        copy_value(&s->audio_metadata, metadata->m4a);
+    if (movie) copy_value(&s->audio_metadata, metadata->m4a);
     return begun;
 }
 
-} // namespace maicord
+}

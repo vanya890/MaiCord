@@ -22,6 +22,10 @@ struct MlsKeyPackage {
     u64 user_id;
     u8 reference[kMlsHashBytes];
 };
+// MLS 1.0 / ciphersuite 2 KeyPackage against the DAVE profile (mls_leaf_check_dave,
+// mls_key_package_extensions_dave), distinct init and leaf keys, then the three
+// points and both labeled signatures, and the KeyPackageRef. user_id comes from
+// the credential; the caller matches it to the users it recognizes.
 // verify=false is only for exact bytes already authenticated by a proposal
 // reference; it still enforces structure and recomputes the reference.
 MlsStatus mls_key_package_parse(KdfSha256Workspace& kdf, ConstSlice<u8> input, bool verify,
@@ -71,10 +75,8 @@ MlsStatus mls_group_info_verify_confirmation(KdfSha256Workspace& kdf, const MlsG
 
 struct MlsTranscript {
     u8 confirmed[kMlsHashBytes], interim[kMlsHashBytes];
-    bool has_confirmed;
 };
-MlsStatus mls_transcript_initial(KdfSha256Workspace& kdf, MlsTranscript* transcript,
-                                 const u8* tag) noexcept;
+// The confirmed hash is null at epoch 0, where it is empty (RFC 9420 11).
 MlsStatus mls_transcript_join(KdfSha256Workspace& kdf, MlsTranscript* transcript, const u8* confirmed,
                               const u8* tag) noexcept;
 
@@ -103,8 +105,6 @@ struct MlsProposalCache {
 };
 MlsStatus mls_proposal_cache_init(MlsProposalCache* cache, u64 group_id, u64 epoch, Slice<u8> storage,
                                   Slice<MlsProposalCacheEntry> entries) noexcept;
-void mls_proposal_cache_reset(MlsProposalCache* cache, u64 group_id, u64 epoch) noexcept;
-void mls_proposal_cache_clear(MlsProposalCache* cache) noexcept;
 // One DAVE opcode-27 batch (append or revoke), applied transactionally.
 // Adds for users outside the recognized set fail with member_removed.
 MlsStatus mls_proposal_cache_apply(KdfSha256Workspace& kdf, MlsProposalCache* cache, ConstSlice<u8> input,
@@ -130,7 +130,6 @@ struct MlsTreeKemPrivate {
     u8 leaf_private[kMlsScalarBytes], leaf_public[kMlsPointBytes];
     u8 path_secrets[kMlsTreeMaxDepth + 1][kMlsHashBytes];
     u8 update_secret[kMlsHashBytes];
-    bool has_update_secret, initialized;
 };
 u32 mls_treekem_scratch_bytes(const MlsRatchetTree& tree) noexcept;
 MlsStatus mls_treekem_joiner_init(KdfSha256Workspace& kdf, MlsTreeKemPrivate* state,
@@ -154,7 +153,7 @@ MlsStatus mls_treekem_update_prepare(KdfSha256Workspace& kdf, MlsTreeKemPrivate*
 MlsStatus mls_treekem_encap(KdfSha256Workspace& kdf, const MlsTreeKemPrivate& prepared,
                             const MlsRatchetTree& merged, const MlsUpdatePath& stub,
                             ConstSlice<u32> joiners, ConstSlice<u8> group_context, Slice<u8> scratch,
-                            Slice<u8> output, u32* written, MlsUpdatePath* path) noexcept;
+                            Slice<u8> output, u32* written) noexcept;
 MlsStatus mls_treekem_decap(KdfSha256Workspace& kdf, MlsTreeKemPrivate* next,
                             const MlsTreeKemPrivate& current, const MlsRatchetTree& merged,
                             const MlsUpdatePath& path, u32 committer, ConstSlice<u32> joiners,
@@ -163,7 +162,7 @@ MlsStatus mls_treekem_decap(KdfSha256Workspace& kdf, MlsTreeKemPrivate* next,
 // Member Commit in a PublicMessage (DAVE never uses PrivateMessage).
 struct MlsCommit {
     u64 group_id, epoch;
-    u32 sender_leaf, reference_count;
+    u32 sender_leaf;
     ConstSlice<u8> references; // ProposalOrRef vector body (references only).
     MlsUpdatePath path;
     const u8* confirmation_tag;
@@ -187,14 +186,11 @@ struct MlsSuccessor {
     MlsEpochSecrets epoch;
     MlsTranscript transcript;
     u32 joiner_count;
-    bool initialized;
 };
-// An own Commit just authored: its successor epoch plus what the Welcome needs.
 struct MlsLocalCommit {
     MlsSuccessor successor;
-    ConstSlice<u8> references; // ProposalOrRef vector body inside the message buffer.
-    u32 sender_leaf, message_bytes;
-    bool has_path, initialized;
+    u32 message_bytes;
+    bool has_path;
 };
 // Caller-owned arenas for one successor; the tree outputs and scratch must be
 // distinct from each other and from every input.
@@ -203,9 +199,11 @@ struct MlsCommitBuffers {
     Slice<u32> joiners;
     Slice<u8> proposal_tree, merged_tree, next_context;
 };
+// The proposals are the cache's views: mls_proposal_cache_resolve_all for an own
+// Commit, mls_proposal_cache_resolve of commit.references for a received one.
 MlsStatus mls_commit_create_local(KdfSha256Workspace& kdf, MlsLocalCommit* local,
                                   const MlsSuccessor& current, ConstSlice<MlsProposal> proposals,
-                                  const u8* leaf_secret, const P256Key& signing, bool force_path,
+                                  const u8* leaf_secret, const P256Key& signing,
                                   ConstSlice<u8> external_sender, const MlsCommitBuffers& buffers,
                                   Slice<u8> message) noexcept;
 MlsStatus mls_commit_apply_remote(KdfSha256Workspace& kdf, MlsSuccessor* successor,
@@ -219,11 +217,7 @@ MlsStatus mls_welcome_write(KdfSha256Workspace& kdf, const MlsLocalCommit& local
                             const P256Key& signing, Slice<u8> group_info_scratch, Slice<u8> output,
                             u32* written) noexcept;
 
-enum class MlsPending : u8 {
-    none,
-    local,
-    remote
-};
+enum class MlsPending : u8 { none, local, remote };
 // Group state machine. Tree/context/message arenas stay caller-owned; this
 // object owns compact secrets, views and transition bookkeeping. At most one
 // transition is pending, so a remote candidate shares `staged` with a local
@@ -276,4 +270,4 @@ MlsStatus mls_group_stage_commit(KdfSha256Workspace& kdf, MlsGroup* group, u16 t
                                  const MlsCommitBuffers& buffers) noexcept;
 MlsStatus mls_group_execute(MlsGroup* group, u16 transition_id) noexcept;
 const MlsSuccessor* mls_group_pending_successor(const MlsGroup& group) noexcept;
-} // namespace maicord
+}

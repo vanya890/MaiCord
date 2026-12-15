@@ -20,21 +20,9 @@ struct GoLiveCommand;
 struct GoLiveSnapshot;
 inline constexpr u32 kGatewayGoLiveCommands = 8;
 struct GatewayClient;
-struct RestClient;
-struct RestClientResponse;
-struct RestClientSubmitResult;
-enum class GatewaySelfStatusError : u8 {
-    none,
-    unavailable,
-    settings,
-    transport,
-    rejected,
-    out_of_date
-};
 struct GatewayClientSelfStatusSnapshot {
-    u64 profile_id, self_user_id, revision, settings_revision;
-    GatewayUserStatus status, confirmed_status;
-    GatewaySelfStatusError last_error;
+    u64 profile_id, self_user_id, revision;
+    GatewayUserStatus status;
     bool available, authoritative, pending;
     // Saved settings without a status: unconfirmed, but a status choice may be saved.
     bool settings_known;
@@ -42,21 +30,11 @@ struct GatewayClientSelfStatusSnapshot {
     bool idle;
 };
 GatewayClientSelfStatusSnapshot gateway_client_self_status_snapshot(const GatewayClient*) noexcept;
-RestClientSubmitResult gateway_client_self_status_submit(GatewayClient*, RestClient*,
-                                                         u64 profile_id, u64 self_user_id,
-                                                         SelfStatusSettingsOperation operation,
-                                                         GatewayUserStatus status, u64 request_id,
-                                                         u64 unix_now_ms) noexcept;
-bool gateway_client_self_status_complete(GatewayClient*, u64 profile_id, u64 self_user_id, u64 request_id,
-                                         const RestClientResponse*, Utf8View response_body) noexcept;
-// Custom status (StatusSettings field 2) of the observed settings group; false
-// while the group is not authoritative.
-bool gateway_client_custom_status_snapshot(const GatewayClient*, SelfCustomStatus* output) noexcept;
-// Replaces (null clears) the custom status with a settings-proto PATCH that
-// keeps the rest of the status group. Completes through self_status_complete.
-RestClientSubmitResult gateway_client_custom_status_submit(GatewayClient*, RestClient*,
-                                                           u64 profile_id, u64 self_user_id,
-                                                           const SelfCustomStatus*, u64 request_id) noexcept;
+// The status group (settings-proto/1 group 11) that the settings store holds: the user's edit at once, the server's
+// when a save settled. The session publishes its status, custom status and shared game. False for another account
+// or a malformed group.
+bool gateway_client_self_status_observe(GatewayClient*, u64 profile_id, u64 self_user_id,
+                                        ConstSlice<u8> group) noexcept;
 // "Share my activity" (StatusSettings.show_current_game) as last observed.
 struct GatewayActivitySharing {
     bool known, share;
@@ -69,13 +47,7 @@ static_assert(sizeof(GatewayActivitySharing) == 8);
 // output receives the sharing setting. Returns false for invalid input.
 bool gateway_client_local_presence(GatewayClient*, const GatewayLocalPresence* input,
                                    GatewayActivitySharing* output) noexcept;
-// Wakes the worker after the client's focus changed in its session metadata.
 void gateway_client_activity_changed(GatewayClient*) noexcept;
-// Sets show_current_game with a settings-proto PATCH that keeps the rest of
-// the status group. Completes through self_status_complete.
-RestClientSubmitResult gateway_client_activity_sharing_submit(GatewayClient*, RestClient*,
-                                                              u64 profile_id, u64 self_user_id, bool share,
-                                                              u64 request_id) noexcept;
 AccountRequirement gateway_client_required_action(const GatewayClient* client) noexcept;
 
 struct GatewayClient {
@@ -88,7 +60,6 @@ struct GatewayClient {
     volatile LONG close_code;
     volatile LONG required_action;
     volatile LONG64 hello_elapsed_us;
-    volatile LONG64 frecency_settings_revision;
 };
 
 // Resume state is profile-bound and contains only the one user session.
@@ -104,14 +75,23 @@ struct GatewayUserSessionSnapshot {
 // Normal-user path. A successful start consumes the complete normal_user
 // profile and binds the WebSocket to the v9 ETF zstd-stream endpoint policy;
 // commands go out as ETF.
-// Invalid or failed synchronous startup leaves the profile unchanged.
+// Invalid or failed synchronous startup leaves the profile unchanged. A null endpoint is Discord's (tests give a
+// loopback one).
 GatewayClientResult gateway_client_start_user(GatewayClient* client, AccountProfile* profile,
                                               const GatewayUserClientConfiguration* configuration,
-                                              const GatewayEndpoint* gateway_endpoint,
-                                              const GatewayUserSessionSnapshot* session) noexcept;
+                                              const GatewayEndpoint* gateway_endpoint) noexcept;
 // Process-wide: this launch signed in interactively, so no identify of it is the
 // fast-connect one (the desktop page fast-connects only when it loads with a stored token).
 void gateway_user_launch_signed_in() noexcept;
+#if defined(MAICORD_ACCOUNT_IMAGE)
+// Process-wide: an account image (account_image.hpp) equals `session` at its sequence, still resumable. The first
+// HELLO of profile_id's client takes the offer and RESUMEs the session instead of an IDENTIFY. The withdraw drops an
+// offer no HELLO took and tells whether one took it. `self_status` is the status the session published
+// (GatewayUserStatus + 1), zero when unknown.
+void gateway_user_offer_resume(u64 profile_id, u64 self_user_id, const GatewayResumeState& session,
+                               u8 self_status) noexcept;
+bool gateway_user_withdraw_resume() noexcept;
+#endif
 // A token a READY handed out (AUTH_TOKEN_REFRESH, the bit 8 capability) moves into the
 // empty `output`; the worker already identifies and resumes with it. False when none
 // is waiting. The owner hands it to REST and saves it with the profile.
@@ -144,9 +124,9 @@ bool gateway_client_request_guild_members(GatewayClient*, const GatewayGuildMemb
 // Queues Request Channel Info (opcode 43) for a guild's voice channel statuses
 // and start times; false when it was already asked this session or is queued.
 bool gateway_client_request_channel_info(GatewayClient*, u64 guild_id) noexcept;
-void gateway_client_cancel_guild_member_request(GatewayClient*) noexcept;
-// Retires only name-query interest, including server-rejected replay authority.
-void gateway_client_cancel_guild_member_query(GatewayClient*) noexcept;
+// Retires the unsent visible-author batch, or with `query` only the name-query interest (including
+// server-rejected replay authority).
+void gateway_client_cancel_guild_member_request(GatewayClient*, bool query) noexcept;
 
 // UI-thread APIs, with the same stop/join exclusion as the observer APIs above.
 // No capture is enabled here. Credentials-ready is not a connected voice call.
@@ -178,7 +158,7 @@ struct GatewayVideoFrames {
     void* context;
     void (*bind_keyframes)(void* context, VideoKeyframeRequester requester) noexcept;
 };
-bool gateway_client_set_video_frames(GatewayClient* client, const GatewayVideoFrames& frames) noexcept;
+void gateway_client_set_video_frames(GatewayClient* client, const GatewayVideoFrames& frames) noexcept;
 // True when the current runtime already holds frames whose context is `context`.
 bool gateway_client_has_video_frames(const GatewayClient* client, const void* context) noexcept;
 // Installs the soundboard mixer into this runtime's call playback (a new
@@ -203,7 +183,32 @@ bool gateway_client_go_live_snapshot(const GatewayClient* client, GoLiveSnapshot
 // with; they must outlive it. A new session starts without them.
 bool gateway_client_set_go_live_backend(GatewayClient* client, void* context) noexcept;
 bool gateway_client_has_go_live_backend(const GatewayClient* client) noexcept;
+#if defined(MAICORD_CAMERA_SEND)
+struct CameraProducer;
+// The call's camera producers (app/voice/camera_send.hpp's table over its context) this runtime's camera stream sends
+// from; they must outlive it. A new session starts without them.
+bool gateway_client_set_camera(GatewayClient* client, const CameraProducer* producer, void* context) noexcept;
+bool gateway_client_has_camera(const GatewayClient* client) noexcept;
+#endif
 // UI-thread request; transport teardown and fresh identify run on the worker.
 GatewayStateRecoveryResult gateway_client_request_fresh_state(GatewayClient* client) noexcept;
+#if defined(MAICORD_ACCOUNT_IMAGE)
+// Connect now: the app is in front again. A reconnect that waits starts at once with its backoff
+// reset; a live connection sends a heartbeat at once and reconnects (resuming) when no ACK comes within 5 s. The next
+// HELLO beats at once. UI-thread request; false without a running worker.
+bool gateway_client_connect_now(GatewayClient* client) noexcept;
+// The processor is awake and the radio is up (Android: Stay connected's alarm, or the default network became
+// active): a heartbeat at least half an interval old goes now (gateway_lifecycle_beat_early), and the worker looks at
+// its deadlines, which its wait does not count while the processor sleeps. UI-thread request.
+void gateway_client_beat_early(GatewayClient* client) noexcept;
+// The app went to the background (`background`) or came back to the front: in the background the worker sends op 37
+// frames that empty every guild the session subscribed to, but for `parked`, the member list it parks past its end
+// (GatewayParkedList), and holds the desired frames; in front they go again. UI-thread request.
+void gateway_client_set_background(GatewayClient* client, bool background, const GatewayParkedList& parked) noexcept;
+// The coming stop is an account switch's: the worker closes with 4000 instead of a sign-out's empty close frame, so the
+// session stays resumable (Userdoccers, Gateway "Initiating a Disconnect": only 1000 and 1001 invalidate it). UI-thread
+// request, before the stop.
+void gateway_client_park(GatewayClient* client) noexcept;
+#endif
 
-} // namespace maicord
+}

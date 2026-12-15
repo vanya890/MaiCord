@@ -1,7 +1,6 @@
 #pragma once
 
 #include "maicord/ui/widgets/icon.hpp"
-#include "maicord/ui/core/paint.hpp"
 #include "maicord/ui/text/presentation.hpp"
 #include "maicord/ui/core/transition.hpp"
 
@@ -50,7 +49,6 @@ struct UiUnreadBannerScene {
     u32 revision;
     u16 label_bytes;
     UiUnreadBannerAction hovered;
-    // Notice card (ui_unread_banner_set_notice).
     UiRect notice, notice_icon, notice_title_rect, notice_text_rect, notice_primary_rect, notice_secondary_rect;
     UiMotionTransition notice_motion;
     u64 notice_id;
@@ -59,6 +57,13 @@ struct UiUnreadBannerScene {
     u8 notice_title_bytes, notice_text_bytes, notice_primary_bytes, notice_secondary_bytes;
     bool notice_warning, notice_busy;
     UiIcon notice_glyph;
+#if defined(MAICORD_TOUCH_SHELL)
+    // Older messages loading at the timeline's start: a spinner below the bars (the host bumps the revision).
+    bool older_loading;
+    u8 spinner_phase;
+    // The touch shell (host-set): Jump to Present is Discord's square with its arrow alone, at the bottom right.
+    bool touch;
+#endif
 };
 
 // "12 new messages since 3:04 PM"; estimated counts gain a "+" suffix.
@@ -104,6 +109,5 @@ UiUnreadBannerAction ui_unread_banner_hit_test(const UiUnreadBannerScene&, float
 bool ui_unread_banner_set_hover(UiUnreadBannerScene*, UiUnreadBannerAction) noexcept;
 bool ui_unread_banner_paint(const UiUnreadBannerScene&, const Theme&, PaintStream*) noexcept;
 bool ui_unread_banner_text_output(const UiUnreadBannerScene&, const Theme&, UiTextOutput*) noexcept;
-void ui_unread_banner_clear(UiUnreadBannerScene*) noexcept;
 
 } // namespace maicord

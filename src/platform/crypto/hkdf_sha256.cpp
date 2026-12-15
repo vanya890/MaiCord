@@ -1,19 +1,18 @@
-#include "kdf_internal.hpp"
+#include "maicord/platform/crypto/hkdf_sha256.hpp"
 #include "maicord/core/memory.hpp"
 #include "maicord/sys/crypto.hpp"
 
 namespace maicord {
-using namespace kdf_internal;
+#include "kdf_shared.inc"
 namespace {
 NTSTATUS feed(void* hash, ConstSlice<u8> bytes) noexcept {
     return bytes.count ? BCryptHashData(hash, const_cast<u8*>(bytes.data), bytes.count, 0) : 0;
 }
 KdfResult calculate(KdfSha256Workspace& workspace, ConstSlice<u8> key, ConstSlice<ConstSlice<u8>> parts,
-                    Slice<u8> output, bool expand, bool keyed = true, ConstSlice<u8> prefix = {}) noexcept {
+                    Slice<u8> output, bool expand, bool keyed, ConstSlice<u8> prefix) noexcept {
     // The callers' spans are their own arrays, disjoint from each other and from the workspace, and a hash or HMAC
-    // output holds 32 bytes: only a workspace whose initialization failed is refused.
-    if (!workspace.storage.data)
-        return result(KdfError::not_initialized);
+    // output holds 32 bytes: only a workspace whose initialization failed is refused. An expansion is one block.
+    if (!workspace.storage.data) return result(KdfError::not_initialized);
     const u32 wanted = expand ? output.count : 32;
     void* hash = nullptr;
     // An explicit zero-length key still means HMAC, not an unkeyed hash.
@@ -21,31 +20,16 @@ KdfResult calculate(KdfSha256Workspace& workspace, ConstSlice<u8> key, ConstSlic
     NTSTATUS status = BCryptCreateHash(keyed ? BCRYPT_HMAC_SHA256_ALG_HANDLE : BCRYPT_SHA256_ALG_HANDLE,
                                        &hash, workspace.storage.data, workspace.storage.capacity,
                                        keyed ? (key.count ? const_cast<u8*>(key.data) : &empty) : nullptr,
-                                       key.count, BCRYPT_HASH_REUSABLE_FLAG);
+                                       key.count, 0);
     u8 block[32]{};
-    u32 done = 0;
-    if (status >= 0) {
-        for (u32 index = 1; done != wanted; ++index) {
-            if (expand && done)
-                status = feed(hash, {block, 32});
-            if (status >= 0 && prefix.count)
-                status = feed(hash, prefix);
-            for (u32 part = 0; status >= 0 && part != parts.count; ++part)
-                status = feed(hash, parts.data[part]);
-            const u8 counter = static_cast<u8>(index);
-            if (expand && status >= 0)
-                status = feed(hash, {&counter, 1});
-            if (status >= 0)
-                status = BCryptFinishHash(hash, block, 32, 0);
-            if (status < 0)
-                break;
-            const u32 bytes = minimum(32u, wanted - done);
-            copy_bytes(output.data + done, block, bytes);
-            done += bytes;
-        }
-    }
-    if (hash)
-        BCryptDestroyHash(hash);
+    if (status >= 0 && prefix.count) status = feed(hash, prefix);
+    for (u32 part = 0; status >= 0 && part != parts.count; ++part) status = feed(hash, parts.data[part]);
+    // T(1) = HMAC(PRK, info | 0x01), RFC 5869 section 2.3.
+    static constexpr u8 first = 1;
+    if (expand && status >= 0) status = feed(hash, {&first, 1});
+    if (status >= 0) status = BCryptFinishHash(hash, block, 32, 0);
+    if (status >= 0) copy_bytes(output.data, block, wanted);
+    if (hash) BCryptDestroyHash(hash);
     SecureZeroMemory(block, sizeof(block));
     SecureZeroMemory(workspace.storage.data, workspace.storage.capacity);
     if (status < 0) {
@@ -68,24 +52,11 @@ KdfResult kdf_sha256_initialize(KdfSha256Workspace* workspace) noexcept {
         bytes = maximum(bytes, needed);
     }
     const auto allocated = secure_buffer_initialize(&workspace->storage, bytes);
-    if (!allocated.ok())
-        return result(KdfError::storage, 0, static_cast<i32>(allocated.native_error));
+    if (!allocated.ok()) return result(KdfError::storage, 0, static_cast<i32>(allocated.native_error));
     workspace->storage.bytes = bytes;
     return result(KdfError::none);
 }
 void kdf_sha256_release(KdfSha256Workspace* workspace) noexcept {
     secure_buffer_release(&workspace->storage);
-}
-KdfResult sha256(KdfSha256Workspace& workspace, ConstSlice<ConstSlice<u8>> parts,
-                 Slice<u8> output) noexcept {
-    return calculate(workspace, {}, parts, output, false, false);
-}
-KdfResult hmac_sha256_prefixed(KdfSha256Workspace& workspace, ConstSlice<u8> key, ConstSlice<u8> prefix,
-                               ConstSlice<ConstSlice<u8>> parts, Slice<u8> output) noexcept {
-    return calculate(workspace, key, parts, output, false, true, prefix);
-}
-KdfResult hkdf_sha256_expand(KdfSha256Workspace& workspace, ConstSlice<u8> prk,
-                             ConstSlice<ConstSlice<u8>> info, Slice<u8> output) noexcept {
-    return calculate(workspace, prk, info, output, true);
 }
 } // namespace maicord

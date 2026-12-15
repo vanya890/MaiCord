@@ -6,9 +6,10 @@
 
 namespace maicord {
 struct GatewayEventDecodeResult;
-// VOICE_SERVER_UPDATE supplies an authority, not a URL. Ports 80/443 are
-// normalized to secure port 443.
-GatewayEndpointError voice_gateway_endpoint(Utf8View authority, GatewayEndpoint* output) noexcept;
+// VOICE_SERVER_UPDATE supplies an authority, not a URL. Some voice servers add a
+// routing path ("host:443/route"), which the WebSocket target keeps; a query or
+// fragment is invalid. Ports 80/443 are normalized to secure port 443.
+GatewayEndpointError voice_gateway_endpoint(Utf8View server, GatewayEndpoint* output) noexcept;
 
 struct VoiceGatewayEnvelope {
     JsonValue data;
@@ -29,18 +30,12 @@ struct VoiceGatewayBinary {
 };
 // Server binary frames: big-endian uint16 sequence, uint8 opcode, payload.
 bool voice_gateway_decode_binary(ConstSlice<u8> input, VoiceGatewayBinary* output) noexcept;
-// Client binary frames have only an opcode prefix, with no sequence header.
-GatewayCommandWriteResult voice_gateway_write_binary(u8 opcode, ConstSlice<u8> payload,
-                                                     Slice<u8> output) noexcept;
 
 struct VoiceGatewaySession {
     u64 server_id, channel_id;
     Utf8View session_id, token;
 };
-enum class VoiceStreamType : u8 {
-    video,
-    screen
-};
+enum class VoiceStreamType : u8 { video, screen };
 // Requested send stream ("rid" is a decimal string on the wire: "100" full,
 // "50" simulcast low layer). SSRCs are assigned by the server.
 struct VoiceIdentifyStream {

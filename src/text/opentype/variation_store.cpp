@@ -7,7 +7,6 @@
 namespace maicord {
 using namespace sfnt_read;
 
-// Once per table of a variable font, before any delta: compiled for size.
 __attribute__((minsize)) SfntStatus variation_index_map_open(ConstSlice<u8> table,u32 at,VariationIndexMap* output,u32 work,u32* work_used) noexcept {
     WorkReport report{work,work,work_used};
     reset_value(output);
@@ -57,11 +56,10 @@ SfntStatus item_variation_data(const ItemVariationStore& store,u16 outer,ItemVar
     result.deltas=view(store.table,start,result.item_count*result.stride);
     *output=result;return SfntStatus::ok;
 }
-// Once per table of a variable font, before any delta: compiled for size.
 __attribute__((minsize))
 SfntStatus item_variation_store_open(ConstSlice<u8> table,u32 at,ItemVariationStore* output,u32 work,u32* work_used) noexcept {
     WorkReport report{work,work,work_used};
-    if(!output)return SfntStatus::invalid_input;reset_value(output);
+    reset_value(output);
     if(!span(table,at,8))return SfntStatus::truncated;
     if(r16(table,at)!=1)return SfntStatus::unsupported;
     const u32 region_offset=r32(table,at+2),count=r16(table,at+6);
@@ -92,12 +90,11 @@ SfntStatus item_variation_store_open(ConstSlice<u8> table,u32 at,ItemVariationSt
 
 #pragma float_control(precise,on,push)
 #pragma clang fp contract(off)
-// Once per instance and table: compiled for size.
 __attribute__((minsize)) SfntStatus variation_instance_prepare(const ItemVariationStore& store,ConstSlice<double> coordinates,
                                      Slice<double> storage,VariationInstance* output,u32 work,VariationCoordinatePrecision precision) noexcept {
     reset_value(output);
-    if(!store.table.data || coordinates.count!=store.axis_count || (coordinates.count && !coordinates.data))return SfntStatus::invalid_input;
-    if(storage.count<store.region_count || (store.region_count && !storage.data))return SfntStatus::output_too_small;
+    if(!store.table.data || coordinates.count!=store.axis_count)return SfntStatus::invalid_input;
+    if(storage.count<store.region_count)return SfntStatus::output_too_small;
     for(u32 i=0;i<coordinates.count;++i)if(!(coordinates[i]>=-1 && coordinates[i]<=1))return SfntStatus::invalid_input;
     for(u32 region=0;region<store.region_count;++region) {
         if(!work)return SfntStatus::resource_limit;--work;

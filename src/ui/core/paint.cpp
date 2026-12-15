@@ -5,11 +5,9 @@ namespace maicord {
 bool paint_stream_push_focus(PaintStream* stream, const UiWidgetManager& owner,
                              const Color& color) noexcept {
     UiRect bounds{};
-    if (!ui_widget_manager_context_anchor(owner, &bounds))
-        return true;
+    if (!ui_widget_manager_context_anchor(owner, &bounds)) return true;
     const float half_extent = minimum(ui_rect_width(bounds), ui_rect_height(bounds)) * 0.5f;
-    if (!paint_stream_push_clip(stream, bounds))
-        return false;
+    if (!paint_stream_push_clip(stream, bounds)) return false;
     const bool painted = paint_stream_push_rounded_border(stream, bounds, Color{}, color, minimum(4.0f, half_extent), minimum(2.0f, half_extent));
     const bool popped = paint_stream_pop_clip(stream);
     return painted && popped;
@@ -19,9 +17,8 @@ bool paint_stream_initialize(PaintStream* stream, u32 initial_capacity) noexcept
     if (stream->quad_storage.arena.base || stream->quads || initial_capacity == 0 ||
         initial_capacity > kMaxPaintQuads ||
         !stable_storage_initialize(&stream->quad_storage, kMaxPaintQuads, initial_capacity,
-                                   sizeof(PaintQuad), alignof(PaintQuad))) {
+                                   sizeof(PaintQuad)))
         return false;
-    }
     stream->quads = stable_storage_data<PaintQuad>(stream->quad_storage);
     stream->quad_capacity = stream->quad_storage.capacity;
     return true;
@@ -40,9 +37,7 @@ void paint_stream_release(PaintStream* stream) noexcept {
 }
 
 bool paint_stream_reset(PaintStream* stream, float right, float bottom) noexcept {
-    if (!stream->quads && !paint_stream_initialize(stream)) {
-        return false;
-    }
+    if (!stream->quads && !paint_stream_initialize(stream)) return false;
     stream->count = 0;
     stream->clip_count = 1;
     stream->batch_count = 0;
@@ -68,12 +63,8 @@ bool paint_stream_push_clip(PaintStream* stream, const UiRect& rectangle) noexce
     const PaintClip& parent = stream->clips[stream->clip_stack[stream->clip_depth - 1]];
     PaintClip clip{maximum(rectangle.left, parent.left), maximum(rectangle.top, parent.top),
                    minimum(rectangle.right, parent.right), minimum(rectangle.bottom, parent.bottom)};
-    if (clip.right < clip.left) {
-        clip.right = clip.left;
-    }
-    if (clip.bottom < clip.top) {
-        clip.bottom = clip.top;
-    }
+    if (clip.right < clip.left) clip.right = clip.left;
+    if (clip.bottom < clip.top) clip.bottom = clip.top;
     const u16 index = static_cast<u16>(stream->clip_count++);
     stream->clips[index] = clip;
     stream->clip_stack[stream->clip_depth++] = index;
@@ -84,11 +75,10 @@ bool paint_stream_push_clip(PaintStream* stream, float left, float top, float ri
     return paint_stream_push_clip(stream, UiRect{left, top, right, bottom});
 }
 
+// Every pop follows a push_clip on the same stream, which reads it.
 bool paint_stream_pop_clip(PaintStream* stream) noexcept {
-    if (!stream || stream->clip_depth <= 1) {
-        if (stream) {
-            ++stream->rejected;
-        }
+    if (stream->clip_depth <= 1) {
+        ++stream->rejected;
         return false;
     }
     --stream->clip_depth;
@@ -113,15 +103,12 @@ bool paint_stream_push_rounded_border(PaintStream* stream, const UiRect& rectang
         ++stream->rejected;
         return false;
     }
-    if (left >= right || top >= bottom) {
-        return true;
-    }
+    if (left >= right || top >= bottom) return true;
     const u16 clip_index = stream->clip_stack[stream->clip_depth - 1];
     const PaintClip& clip = stream->clips[clip_index];
     if ((clip.left >= clip.right) | (clip.top >= clip.bottom) | (right <= clip.left) | (bottom <= clip.top) |
-        (left >= clip.right) | (top >= clip.bottom)) {
+        (left >= clip.right) | (top >= clip.bottom))
         return true;
-    }
     if (stream->count >= stream->quad_capacity) {
         if (!stable_storage_grow(&stream->quad_storage, stream->count + 1u)) {
             ++stream->rejected;
@@ -184,24 +171,30 @@ bool paint_stream_push(PaintStream* stream, float left, float top, float right, 
     return paint_stream_push_rounded_border(stream, UiRect{left, top, right, bottom}, color, color, 0.0f, 0.0f);
 }
 
+namespace {
+// One rounded rectangle that the ui shader draws as `kind` (a negative border width) with its two values.
+bool push_kind(PaintStream* stream, const UiRect& rectangle, const Color& fill, const Color& border, float radius,
+               float kind, float x = 0, float y = 0) noexcept {
+    const u32 before = stream->count;
+    if (!paint_stream_push_rounded_border(stream, rectangle, fill, border, radius, 0.0f)) return false;
+    if (stream->count != before) {
+        auto& quad = stream->quads[before];
+        quad.border_width = kind;
+        quad.reserved_x = x;
+        quad.reserved_y = y;
+    }
+    return true;
+}
+} // namespace
+
 bool paint_stream_push_line(PaintStream* stream, UiPoint a, UiPoint b, float width,
                             const Color& color) noexcept {
     if (!(paint_coordinate_valid(a.x) & paint_coordinate_valid(a.y) & paint_coordinate_valid(b.x) &
           paint_coordinate_valid(b.y) & (width > 0) & (width <= kMaximumPaintCoordinate)))
         return false;
     const float r = width * .5f, pad = r + 1;
-    const u32 first = stream->count;
-    if (!paint_stream_push(stream, minimum(a.x, b.x) - pad, minimum(a.y, b.y) - pad,
-                           maximum(a.x, b.x) + pad, maximum(a.y, b.y) + pad, color))
-        return false;
-    if (stream->count != first) {
-        auto& quad = stream->quads[first];
-        quad.radius = r;
-        quad.border_width = -1;
-        quad.reserved_x = (b.x - a.x) * .5f;
-        quad.reserved_y = (b.y - a.y) * .5f;
-    }
-    return true;
+    return push_kind(stream, {minimum(a.x, b.x) - pad, minimum(a.y, b.y) - pad, maximum(a.x, b.x) + pad,
+                              maximum(a.y, b.y) + pad}, color, color, r, -1, (b.x - a.x) * .5f, (b.y - a.y) * .5f);
 }
 
 bool paint_stream_push_edge_strip(PaintStream* stream, const UiRect& shape, float width, const Color& color,
@@ -211,15 +204,12 @@ bool paint_stream_push_edge_strip(PaintStream* stream, const UiRect& shape, floa
         return false;
     }
     const u32 before = stream->count;
-    if (!paint_stream_push(stream, shape.left, shape.top, minimum(shape.left + width, shape.right), shape.bottom,
-                           color))
+    const float shape_width = shape.right - shape.left;
+    if (!push_kind(stream, {shape.left, shape.top, minimum(shape.left + width, shape.right), shape.bottom}, color,
+                   color, 0, kPaintEdgeStripMode, shape_width))
         return false;
-    if (stream->count != before) {
-        auto& quad = stream->quads[before];
-        quad.radius = minimum(radius, minimum(shape.right - shape.left, shape.bottom - shape.top) * .5f);
-        quad.border_width = kPaintEdgeStripMode;
-        quad.reserved_x = shape.right - shape.left;
-    }
+    if (stream->count != before)
+        stream->quads[before].radius = minimum(radius, minimum(shape_width, shape.bottom - shape.top) * .5f);
     return true;
 }
 
@@ -229,66 +219,43 @@ bool paint_stream_push_banner_glow(PaintStream* stream, const UiRect& rectangle,
         ++stream->rejected;
         return false;
     }
-    const u32 before = stream->count;
-    if (!paint_stream_push_rounded(stream, rectangle, outer, radius))
-        return false;
-    if (stream->count != before) {
-        auto& quad = stream->quads[before];
-        quad.border = inner;
-        quad.border_width = kPaintBannerGlowMode;
-        quad.reserved_x = gradient_height;
-    }
-    return true;
+    return push_kind(stream, rectangle, outer, inner, radius, kPaintBannerGlowMode, gradient_height);
+}
+
+bool paint_stream_push_shadow(PaintStream* stream, const UiRect& surface, const Color& plate, float radius, float step,
+                              float plates, float drop) noexcept {
+    const float grow = step * plates;
+    return push_kind(stream, {surface.left - grow, surface.top - grow + drop, surface.right + grow,
+                              surface.bottom + grow + drop}, plate, plate, radius + grow, -12, step, plates);
 }
 
 bool paint_stream_push_sv_square(PaintStream* stream, const UiRect& rectangle, const Color& hue, float radius) noexcept {
-    const u32 before = stream->count;
-    if (!paint_stream_push_rounded(stream, rectangle, hue, radius))
-        return false;
-    if (stream->count != before)
-        stream->quads[before].border_width = -4;
-    return true;
+    return push_kind(stream, rectangle, hue, hue, radius, -4);
 }
 
 bool paint_stream_push_hue_strip(PaintStream* stream, const UiRect& rectangle, float radius) noexcept {
-    const u32 before = stream->count;
-    if (!paint_stream_push_rounded(stream, rectangle, {1, 1, 1, 1}, radius))
-        return false;
-    if (stream->count != before)
-        stream->quads[before].border_width = -5;
-    return true;
+    return push_kind(stream, rectangle, {1, 1, 1, 1}, {1, 1, 1, 1}, radius, -5);
 }
 
 bool paint_stream_push_palette_gradient(PaintStream* stream, const UiRect& rectangle, const BackgroundTheme& theme,
                                         float radius) noexcept {
-    if (!background_theme_valid(theme))
-        return false;
+    if (!background_theme_valid(theme)) return false;
     Color from = color_from_rgb24(theme.colors[0]);
-    if (theme.color_count == 1)
-        return paint_stream_push_rounded(stream, rectangle, from, radius);
+    if (theme.color_count == 1) return paint_stream_push_rounded(stream, rectangle, from, radius);
     float direction_x{}, direction_y{};
-    if (!ui_background_direction(theme.angle_degrees, &direction_x, &direction_y))
-        return false;
+    if (!ui_background_direction(theme.angle_degrees, &direction_x, &direction_y)) return false;
     const u32 before = stream->count, batches = stream->batch_count;
     const u32 tail_count = batches ? stream->batches[batches - 1].quad_count : 0;
+    const float last = static_cast<float>(theme.color_count - 1);
     for (u32 i = 0; i + 1 < theme.color_count; ++i) {
         const Color to = color_from_rgb24(theme.colors[i + 1]);
-        const u32 next = stream->count;
-        if (!paint_stream_push_rounded(stream, rectangle, from, radius)) {
+        if (!push_kind(stream, rectangle, {from.red, from.green, from.blue, static_cast<float>(i) / last},
+                       {to.red, to.green, to.blue, static_cast<float>(i + 1) / last}, radius, -6, direction_x,
+                       direction_y)) {
             stream->count = before;
             stream->batch_count = batches;
-            if (batches)
-                stream->batches[batches - 1].quad_count = tail_count;
+            if (batches) stream->batches[batches - 1].quad_count = tail_count;
             return false;
-        }
-        if (stream->count != next) {
-            auto& quad = stream->quads[next];
-            quad.border = to;
-            quad.fill.alpha = static_cast<float>(i) / (theme.color_count - 1);
-            quad.border.alpha = static_cast<float>(i + 1) / (theme.color_count - 1);
-            quad.border_width = -6;
-            quad.reserved_x = direction_x;
-            quad.reserved_y = direction_y;
         }
         from = to;
     }
@@ -297,15 +264,7 @@ bool paint_stream_push_palette_gradient(PaintStream* stream, const UiRect& recta
 
 bool paint_stream_push_gradient(PaintStream* stream, const UiRect& rectangle, const Color& first, const Color& last,
                                 float radius) noexcept {
-    const u32 before = stream->count;
-    if (!paint_stream_push_rounded(stream, rectangle, first, radius))
-        return false;
-    if (stream->count != before) {
-        auto& quad = stream->quads[before];
-        quad.border = last;
-        quad.border_width = -2;
-    }
-    return true;
+    return push_kind(stream, rectangle, first, last, radius, -2);
 }
 
 } // namespace maicord

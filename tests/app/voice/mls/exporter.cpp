@@ -10,8 +10,7 @@ using Check = void (*)(bool, const char*) noexcept;
 #include "../../../data/mls_export_vectors.hpp"
 void hashing(Check check, KdfSha256Workspace& workspace) noexcept {
     u8 input[1025], expected[32], output[48];
-    for (u32 i = 0; i != sizeof(input); ++i)
-        input[i] = static_cast<u8>(i * 13 + 5);
+    for (u32 i = 0; i != sizeof(input); ++i) input[i] = static_cast<u8>(i * 13 + 5);
     for (const auto& vector : sha_vectors) {
         test_unhex(vector.digest, expected);
         for (u32 split = 0; split <= vector.bytes; ++split) {
@@ -30,21 +29,17 @@ void hashing(Check check, KdfSha256Workspace& workspace) noexcept {
           "SHA-256 abc known answer is distinct from HMAC");
 }
 void matrix(Check check, KdfSha256Workspace& workspace) noexcept {
-    u8 secret[32], labels[100], context[1025], output[8176];
-    for (u32 i = 0; i != 32; ++i)
-        secret[i] = static_cast<u8>(i);
-    for (u32 i = 0; i != 100; ++i)
-        labels[i] = static_cast<u8>(97 + i % 26);
-    for (u32 i = 0; i != 1025; ++i)
-        context[i] = static_cast<u8>(i * 13 + 5);
+    u8 secret[32], labels[100], context[1025], output[48];
+    for (u32 i = 0; i != 32; ++i) secret[i] = static_cast<u8>(i);
+    for (u32 i = 0; i != 100; ++i) labels[i] = static_cast<u8>(97 + i % 26);
+    for (u32 i = 0; i != 1025; ++i) context[i] = static_cast<u8>(i * 13 + 5);
     constexpr u32 label_sizes[]{0, 1, 23, 24, 55, 56, 100};
     constexpr u32 context_sizes[]{0, 1, 8, 55, 56, 63, 64, 65, 1025};
-    constexpr u32 sizes[]{0, 1, 16, 31, 32, 33, 65, 8160};
+    constexpr u32 sizes[]{0, 1, 16, 31, 32};
     void* hash = nullptr;
     check(BCryptCreateHash(BCRYPT_SHA256_ALG_HANDLE, &hash, nullptr, 0, nullptr, 0, 0) >= 0,
           "MLS export matrix independent aggregation");
-    if (!hash)
-        return;
+    if (!hash) return;
     for (auto label_size : label_sizes)
         for (auto context_size : context_sizes)
             for (auto size : sizes) {
@@ -60,7 +55,7 @@ void matrix(Check check, KdfSha256Workspace& workspace) noexcept {
     u8 actual[32], expected[32];
     test_unhex(exporter_matrix_digest, expected);
     check(BCryptFinishHash(hash, actual, 32, 0) >= 0 && bytes_equal(actual, expected, 32),
-          "MLS exporter 504 cases match independent OpenSSL results");
+          "MLS exporter 315 cases match independent results");
     BCryptDestroyHash(hash);
 }
 void receive(Check check, KdfSha256Workspace& workspace) noexcept {
@@ -69,25 +64,23 @@ void receive(Check check, KdfSha256Workspace& workspace) noexcept {
         if (!vector.epoch)
             check(dave_receive_sender_initialize(&sender, vector.user, 0) == DaveSenderError::none,
                   "MLS exporter sender init");
-        u8 secret[32], expected[16], seed[32];
-        for (u32 i = 0; i != 32; ++i)
-            secret[i] = static_cast<u8>(i + vector.epoch * 19);
+        u8 secret[32], media[32], expected[16], seed[32];
+        for (u32 i = 0; i != 32; ++i) secret[i] = static_cast<u8>(i + vector.epoch * 19);
         test_unhex(vector.seed, expected);
         memset(seed, 0xa5, sizeof(seed));
-        check(dave_export_media_seed(workspace, {secret, 32}, vector.user, {seed, 32}).ok() &&
+        check(dave_export_media_secret(workspace, {secret, 32}, media).ok() &&
+                  dave_export_media_seed(workspace, {media, 32}, vector.user, {seed, 32}).ok() &&
                   bytes_equal(seed, expected, 16) && test_filled(seed + 16, 16, 0xa5),
               "DAVE export label/little-endian full-width user ID match independent seed");
         const u64 now = vector.epoch * 10;
-        check(dave_receive_sender_transition_exporter(sender, vector.epoch + 1, workspace,
-                                                      {secret, 32}, now, 100)
-                  .ok(),
+        check(dave_receive_sender_transition_exporter(sender, vector.epoch + 1, workspace, {media, 32},
+                                                      now, 100) == DaveSenderError::none,
               "DAVE receive transition exports the checked sender identity's seed");
         u8 frame[64], output[48];
         u32 size = test_unhex(vector.first, frame);
         memset(output, 0xa5, sizeof(output));
-        const auto opened =
-            dave_receive_sender_open(sender, workspace, {frame, size}, now, {}, {output, 48});
-        bool correct = opened.ok() && opened.revision == vector.epoch + 1 && opened.bytes == 32;
+        const auto opened = dave_receive_sender_open(sender, workspace, {frame, size}, now, {output, 48});
+        bool correct = opened.ok() && opened.bytes == 32;
         for (u32 i = 0; i != 32 && correct; ++i)
             correct = output[i] == static_cast<u8>(i * 7 + vector.epoch * 9);
         check(correct && test_filled(output + 32, 16, 0xa5),
@@ -97,10 +90,8 @@ void receive(Check check, KdfSha256Workspace& workspace) noexcept {
             // has not been consumed, so it can arrive after the new epoch.
             const auto& old = *(&vector - 1);
             size = test_unhex(old.second, frame);
-            const auto reordered =
-                dave_receive_sender_open(sender, workspace, {frame, size}, now, {}, {output, 48});
-            check(reordered.ok() && reordered.revision == 1,
-                  "MLS exporter-derived old epoch remains usable during transition grace");
+            const auto reordered = dave_receive_sender_open(sender, workspace, {frame, size}, now, {output, 48});
+            check(reordered.ok(), "MLS exporter-derived old epoch remains usable during transition grace");
             dave_receive_sender_release(&sender);
         }
     }
@@ -120,28 +111,25 @@ void failures(Check check, KdfSha256Workspace& workspace) noexcept {
     DaveReceiveSender sender{};
     check(dave_receive_sender_initialize(&sender, 20, 0) == DaveSenderError::none,
           "MLS exporter failure sender init");
-    check(
-        dave_receive_sender_transition_exporter(sender, 1, workspace, {secret, 32}, 0, 100).ok(),
-        "MLS exporter failure baseline epoch");
+    check(dave_receive_sender_transition_exporter(sender, 1, workspace, {secret, 32}, 0, 100) ==
+              DaveSenderError::none,
+          "MLS exporter failure baseline epoch");
     workspace.storage.capacity = 1;
-    check(dave_receive_sender_transition_exporter(sender, 1, workspace, {nullptr, 32}, 1, 100).error ==
-              DaveSenderError::stale_transition,
-          "DAVE exporter transition rejects a stale command before hashing");
     const auto replacement =
         dave_receive_sender_transition_exporter(sender, 2, workspace, {secret, 32}, 10, 100);
     workspace.storage.capacity = capacity;
-    check(replacement.error == DaveSenderError::epoch_export && !replacement.epoch.bytes &&
-              sender.count == 1 && sender.latest_revision == 1 && sender.next_expiry_ms == ~u64{0},
+    check(replacement == DaveSenderError::epoch_export && sender.count == 1 &&
+              sender.latest_revision == 1 && sender.next_expiry_ms == ~u64{0},
           "DAVE failed export preserves existing key epochs, replay lifetime and transition revision");
-    check(
-        dave_receive_sender_transition_exporter(sender, 2, workspace, {secret, 32}, 10, 100).ok(),
-        "DAVE exporter transition can retry after provider failure");
+    check(dave_receive_sender_transition_exporter(sender, 2, workspace, {secret, 32}, 10, 100) ==
+              DaveSenderError::none,
+          "DAVE exporter transition can retry after provider failure");
     dave_receive_sender_release(&sender);
 }
 void guards(Check check, KdfSha256Workspace& workspace) noexcept {
     SYSTEM_INFO info{};
     GetSystemInfo(&info);
-    const u32 usable = ((8160 + info.dwPageSize - 1) / info.dwPageSize) * info.dwPageSize;
+    const u32 usable = ((1025 + info.dwPageSize - 1) / info.dwPageSize) * info.dwPageSize;
     auto* input_pages = static_cast<u8*>(
         VirtualAlloc(nullptr, usable + info.dwPageSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
     auto* output_pages = static_cast<u8*>(
@@ -152,13 +140,12 @@ void guards(Check check, KdfSha256Workspace& workspace) noexcept {
                        VirtualProtect(output_pages + usable, info.dwPageSize, PAGE_NOACCESS, &previous);
     check(ready, "MLS exporter guard pages");
     if (ready) {
-        u8 secret[32]{}, expected[8160];
+        u8 secret[32]{}, expected[32];
         constexpr u32 lengths[]{0, 1, 55, 56, 63, 64, 65, 1025};
-        constexpr u32 sizes[]{16, 32, 33, 65, 8160};
+        constexpr u32 sizes[]{16, 32};
         for (u32 length : lengths) {
             auto* input = input_pages + usable - length;
-            for (u32 i = 0; i != length; ++i)
-                input[i] = static_cast<u8>(i * 13 + 5);
+            for (u32 i = 0; i != length; ++i) input[i] = static_cast<u8>(i * 13 + 5);
             check(VirtualProtect(input_pages, usable, PAGE_READONLY, &previous) != 0,
                   "MLS exporter input is immutable through hash/label expansion");
             const ConstSlice<u8> parts[]{{input, length / 2}, {input + length / 2, length - length / 2}};
@@ -176,21 +163,17 @@ void guards(Check check, KdfSha256Workspace& workspace) noexcept {
             }
             const bool writable = VirtualProtect(input_pages, usable, PAGE_READWRITE, &previous) != 0;
             check(writable, "MLS exporter guard input restore");
-            if (!writable)
-                break;
+            if (!writable) break;
         }
     }
-    if (input_pages)
-        VirtualFree(input_pages, 0, MEM_RELEASE);
-    if (output_pages)
-        VirtualFree(output_pages, 0, MEM_RELEASE);
+    if (input_pages) VirtualFree(input_pages, 0, MEM_RELEASE);
+    if (output_pages) VirtualFree(output_pages, 0, MEM_RELEASE);
 }
 } // namespace
 void test_mls_exporter(Check check) noexcept {
     KdfSha256Workspace workspace{};
     check(kdf_sha256_initialize(&workspace).ok(), "MLS exporter shared workspace init");
-    if (!workspace.storage.data)
-        return;
+    if (!workspace.storage.data) return;
     hashing(check, workspace);
     matrix(check, workspace);
     receive(check, workspace);

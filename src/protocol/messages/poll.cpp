@@ -1,6 +1,5 @@
 #include "maicord/protocol/messages/poll.hpp"
 #include "maicord/protocol/encoding/json_ids.hpp"
-#include "maicord/protocol/http/rest_route.hpp"
 #include "maicord/protocol/encoding/writer.hpp"
 
 namespace maicord {
@@ -63,27 +62,27 @@ bool voters_member(void* opaque,JsonString name,JsonValue value) noexcept {
 PollWriteResult write_poll_request(const PollRequest& request,
     Slice<u8> target_output,Slice<u8> body_output) noexcept {
     PollWriteResult result{};
-    RouteWriter route{};
+    ProtocolWriter route{target_output,0};
     ProtocolWriter payload{body_output,0};
     const bool refresh=request.operation==PollOperation::refresh;
     const bool voters=request.operation==PollOperation::voters;
     // GET /channels/{c}/messages/{m} is bot-only (403, code 20002). A user
     // reads one message with /messages?limit=1&around={m}, an array whose
     // element must match {m}.
-    bool okay=route_writer_initialize(&route,target_output) &&
-        route_write(&route,"/api/v9/channels/",request.channel_id,
-                    refresh ? utf8_literal("/messages?limit=1&around=") : utf8_literal("/polls/"),request.message_id);
+    bool okay=protocol_write(&route,"/api/v9/channels/",request.channel_id,
+                             refresh ? utf8_literal("/messages?limit=1&around=") : utf8_literal("/polls/"),
+                             request.message_id);
     if (voters) {
-        okay=okay && route_write(&route,"/answers/",request.answer_id,"?limit=",request.limit) &&
-            (!request.after_user_id || route_write(&route,"&after=",request.after_user_id)) &&
-            route_write(&route,"&type=2");
+        okay=okay && protocol_write(&route,"/answers/",request.answer_id,"?limit=",request.limit) &&
+            (!request.after_user_id || protocol_write(&route,"&after=",request.after_user_id)) &&
+            protocol_write(&route,"&type=2");
         result.method=RestMethod::get; result.route_id=kPollVotersRouteId;
     } else if (refresh) {
         result.method=RestMethod::get; result.route_id=kPollMessageRouteId;
     } else {
         // The web client votes with String(answer_id) values (its selection set holds the string ids and
         // parseInt()s them only for analytics), so the body carries decimal strings.
-        okay=okay && route_write(&route,"/answers/@me") && protocol_write(&payload,"{\"answer_ids\":[");
+        okay=okay && protocol_write(&route,"/answers/@me") && protocol_write(&payload,"{\"answer_ids\":[");
         for (u32 i=0;okay && i<request.answer_count;++i)
             okay=(!i || protocol_write(&payload,',')) && protocol_write(&payload,snowflake_text(request.answer_ids[i]));
         okay=okay && protocol_write(&payload,"]}");
@@ -92,7 +91,7 @@ PollWriteResult write_poll_request(const PollRequest& request,
     if (!okay) {
         result.error=PollWriteError::output_capacity; return result;
     }
-    result.target_bytes=route.bytes; result.body_bytes=payload.used;
+    result.target_bytes=route.used; result.body_bytes=payload.used;
     return result;
 }
 PollMessageDecodeResult decode_poll_message(Utf8View input,
@@ -103,26 +102,21 @@ PollMessageDecodeResult decode_poll_message(Utf8View input,
         result.error=PollDecodeError::invalid_input; return result;
     }
     const auto scan=json_scan_structurals_avx1(input,scratch);
-    if (!scan.ok()) {
-        result.error=PollDecodeError::scan; result.scan_error=scan.error;
-        result.error_offset=scan.error_offset; return result;
-    }
+    if (!scan.ok()) { result.error=PollDecodeError::scan; return result; }
     const JsonIndexedDocument document{input,{scratch.data,scan.count}};
     MessagePage page{&document,depth,expected_message,{},false,false};
     const auto read=json_visit_root_array(input,document.structurals,depth,page_message,&page);
     MessageMembers& members=page.members;
     if (!read.ok() || page.failed) {
-        result.error=members.error==PollDecodeError::none?PollDecodeError::json:members.error;
-        result.read_error=read.error; result.error_offset=read.ok()?0:read.error_offset; return result;
+        result.error=members.error==PollDecodeError::none?PollDecodeError::json:members.error; return result;
     }
     if (!members.channel_seen || !members.message_seen || members.channel!=expected_channel ||
         members.message!=expected_message) { result.error=PollDecodeError::identity; return result; }
     if (!members.poll_seen) { result.error=PollDecodeError::poll; return result; }
     GatewayMessagePoll decoded;
-    result.poll=gateway_decode_message_poll(members.poll,document,depth,text,&result.text_bytes,
-                                           poll_scratch,&decoded,true);
-    if (!result.poll.ok()) {
-        result.error=PollDecodeError::poll; result.error_offset=result.poll.error_offset; return result;
+    u32 text_bytes=0;
+    if (!gateway_decode_message_poll(members.poll,document,depth,text,&text_bytes,poll_scratch,&decoded,true).ok()) {
+        result.error=PollDecodeError::poll; return result;
     }
     *output=decoded;
     return result;
@@ -134,22 +128,13 @@ PollVotersDecodeResult decode_poll_voters(Utf8View input,Slice<u32> page_scratch
         result.error=PollDecodeError::invalid_input; return result;
     }
     const auto scan=json_scan_structurals_avx1(input,page_scratch);
-    if (!scan.ok()) {
-        result.error=PollDecodeError::scan; result.scan_error=scan.error;
-        result.error_offset=scan.error_offset; return result;
-    }
+    if (!scan.ok()) { result.error=PollDecodeError::scan; return result; }
     VoterMembers members{};
     const auto read=json_visit_root_object(input,{page_scratch.data,scan.count},depth,voters_member,&members);
-    if (!read.ok() || !members.seen) {
-        result.error=PollDecodeError::json; result.read_error=read.error;
-        result.error_offset=read.ok()?0:read.error_offset; return result;
-    }
+    if (!read.ok() || !members.seen) { result.error=PollDecodeError::json; return result; }
     result.users=decode_reaction_users(members.users.source,page_scratch,depth,
         {users.data,minimum(users.count,kReactionUsersMaximumPage)},text);
-    if (!result.users.ok()) {
-        result.error=PollDecodeError::users;
-        result.error_offset=members.users.source_offset+result.users.error_offset;
-    }
+    if (!result.users.ok()) result.error=PollDecodeError::users;
     return result;
 }
 } // namespace maicord

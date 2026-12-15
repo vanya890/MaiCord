@@ -1,8 +1,6 @@
 #pragma once
 // Shared by the accessibility servers (accessibility.cpp on Windows, linux/accessibility.cpp) and their parts
 // (accessibility_*.cpp); private to them.
-#include "maicord/core/memory.hpp"
-
 #include "../chat/composer/attachments_state.hpp"
 #include "../shell/state.hpp"
 #include "../../render/d3d11/renderer_interaction_state.hpp"
@@ -10,7 +8,6 @@
 #include "maicord/ui/accessibility/scenes.hpp"
 #include "maicord/ui/shell/connection_status.hpp"
 #include "../account/account_ui_runtime.hpp"
-
 
 namespace maicord::app_detail {
 namespace accessibility_detail {}
@@ -29,7 +26,6 @@ enum AccessSurface : u8 {
     surface_settings,
     surface_login,
     surface_friends,
-    // Overlays.
     surface_quick,
     surface_search,
     surface_pins,
@@ -92,7 +88,6 @@ struct StatusObserver {
     u64 quick_summary, search_summary;
     u32 failed_count;
     u32 toast_serial;
-    MessageComposerPhase composer_phase;
     // The connection indicator's last announced state.
     UiConnectionStatus connection;
     bool voice_connected;
@@ -148,6 +143,10 @@ inline u64 access_event_key(const UiAccessTree& tree, u32 node) noexcept {
 void announce_status(const UiAccessTree& tree, u64 now_ms) noexcept;
 // Nobody listens: the next announcements start from the then-current state, silently.
 void forget_status() noexcept;
+#if defined(__ANDROID__)
+// Android: the screen reader reads `text` out (src/app/android/accessibility.cpp).
+void android_announce(Utf8View text) noexcept;
+#endif
 
-} // namespace accessibility_detail
-} // namespace maicord::app_detail
+}
+}

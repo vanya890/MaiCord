@@ -1,0 +1,37 @@
+name: Missing Discord feature
+description: Something the official client does that MaiCord doesn't (yet), or does differently.
+labels: [parity]
+type: Feature
+body:
+  - type: textarea
+    id: feature
+    attributes:
+      label: What does the official client do?
+      description: Describe the feature or behavior. Screenshots of the official client with test accounts help.
+    validations:
+      required: true
+  - type: textarea
+    id: maicord
+    attributes:
+      label: What does MaiCord do instead?
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: MaiCord version
+      placeholder: v0.9.0
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Windows or Linux
+      description: Only when the difference is on one system; on Linux add the distribution and desktop.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checklist
+      options:
+        - label: I searched existing issues labeled `parity`.
+          required: true

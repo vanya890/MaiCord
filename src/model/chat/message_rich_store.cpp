@@ -5,17 +5,10 @@ namespace maicord {
 namespace message_rich_store_detail {
 
 // Only recipient add/remove system messages retain their mentioned user.
-constexpr bool system_target_type(u16 type) noexcept {
-    return type == 1 || type == 2;
-}
-
+constexpr bool system_target_type(u16 type) noexcept { return type == 1 || type == 2; }
 
 template <typename... Strings> bool visit_all(StringVisitor visitor, void* context, Strings*... values) noexcept {
     return (visitor(context, values) && ...);
-}
-
-bool walk_embed_media_strings(MessageRichEmbedMedia* media, StringVisitor visitor, void* context) noexcept {
-    return visit_all(visitor, context, &media->url, &media->proxy_url, &media->content_type, &media->description);
 }
 
 // Item arrays live in fixed-size side blocks: per array kind, a small class and a class holding the
@@ -40,12 +33,12 @@ static_assert(__builtin_offsetof(MessageRichRecord, component_count) -
                   __builtin_offsetof(MessageRichRecord, reaction_count) == 5);
 
 // Shared zero items that an empty array points at; never written.
-alignas(8) MessageRichReaction g_no_reactions[kGatewayMessageReactionMaximum];
-alignas(8) MessageRichAttachment g_no_attachments[kGatewayMessageAttachmentMaximum];
-alignas(8) MessageRichEmbed g_no_embeds[kGatewayMessageEmbedMaximum];
-alignas(8) MessageRichEmbedField g_no_fields[kGatewayMessageEmbedFieldMaximum];
-alignas(8) MessageRichSticker g_no_stickers[kGatewayMessageStickerMaximum];
-alignas(8) MessageRichComponent g_no_components[kGatewayMessageComponentMaximum];
+alignas(8) static MessageRichReaction g_no_reactions[kGatewayMessageReactionMaximum];
+alignas(8) static MessageRichAttachment g_no_attachments[kGatewayMessageAttachmentMaximum];
+alignas(8) static MessageRichEmbed g_no_embeds[kGatewayMessageEmbedMaximum];
+alignas(8) static MessageRichEmbedField g_no_fields[kGatewayMessageEmbedFieldMaximum];
+alignas(8) static MessageRichSticker g_no_stickers[kGatewayMessageStickerMaximum];
+alignas(8) static MessageRichComponent g_no_components[kGatewayMessageComponentMaximum];
 void* const kNoItems[kMessageRichSideKinds] = {g_no_reactions, g_no_attachments, g_no_embeds,
                                                g_no_fields,    g_no_stickers,    g_no_components};
 
@@ -57,42 +50,7 @@ void* block_of(const MessageRichRecord& record, u32 kind) noexcept {
 void set_block(MessageRichRecord* record, u32 kind, void* block) noexcept {
     copy_bytes(reinterpret_cast<u8*>(&record->reactions) + kind * kPointerBytes, &block, kPointerBytes);
 }
-u32 count_of(const MessageRichRecord& record, u32 kind) noexcept {
-    return (&record.reaction_count)[kind];
-}
-
-// The strings of one array item, in storage order; `item` points at an item of `kind`.
-bool walk_item(u32 kind, void* item, StringVisitor visitor, void* context) noexcept {
-    switch (kind) {
-    case kind_reaction:
-        return visitor(context, &static_cast<MessageRichReaction*>(item)->name);
-    case kind_attachment: {
-        auto* value = static_cast<MessageRichAttachment*>(item);
-        return visit_all(visitor, context, &value->filename, &value->title, &value->description,
-                         &value->content_type, &value->url, &value->waveform);
-    }
-    case kind_embed: {
-        auto* value = static_cast<MessageRichEmbed*>(item);
-        return visit_all(visitor, context, &value->title, &value->description, &value->url, &value->author_name,
-                         &value->footer_text, &value->author_url, &value->author_icon, &value->footer_icon,
-                         &value->provider_name, &value->provider_url) &&
-               walk_embed_media_strings(&value->image, visitor, context) &&
-               walk_embed_media_strings(&value->thumbnail, visitor, context) &&
-               walk_embed_media_strings(&value->video, visitor, context);
-    }
-    case kind_field: {
-        auto* value = static_cast<MessageRichEmbedField*>(item);
-        return visit_all(visitor, context, &value->name, &value->value);
-    }
-    case kind_sticker:
-        return visitor(context, &static_cast<MessageRichSticker*>(item)->name);
-    default: {
-        auto* value = static_cast<MessageRichComponent*>(item);
-        return visit_all(visitor, context, &value->label, &value->content, &value->custom_id, &value->url,
-                         &value->emoji_name);
-    }
-    }
-}
+u32 count_of(const MessageRichRecord& record, u32 kind) noexcept { return (&record.reaction_count)[kind]; }
 
 // The strings outside the item arrays: interaction, thread, target, snapshot or reference.
 bool walk_head_strings(MessageRichRecord* record, u32 fields, StringVisitor visitor, void* context) noexcept {
@@ -100,8 +58,7 @@ bool walk_head_strings(MessageRichRecord* record, u32 fields, StringVisitor visi
         !visit_all(visitor, context, &record->interaction.user_name, &record->interaction.user_avatar_hash,
                    &record->interaction.command_name))
         return false;
-    if ((fields & gateway_message_field_thread) && !visitor(context, &record->thread.name))
-        return false;
+    if ((fields & gateway_message_field_thread) && !visitor(context, &record->thread.name)) return false;
     if ((fields & gateway_message_field_mentions) && !visitor(context, &record->system.target_name))
         return false;
     if (record->forwarded_snapshot_child && (fields & gateway_message_field_message_snapshots) &&
@@ -113,16 +70,13 @@ bool walk_head_strings(MessageRichRecord* record, u32 fields, StringVisitor visi
 }
 
 bool walk_strings(MessageRichRecord* record, u32 fields, StringVisitor visitor, void* context) noexcept {
-    if (!walk_head_strings(record, fields, visitor, context))
-        return false;
+    if (!walk_head_strings(record, fields, visitor, context)) return false;
     #pragma clang loop unroll(disable)
     for (u32 kind = 0; kind < kMessageRichSideKinds; ++kind) {
-        if (!(fields & kKindFields[kind]))
-            continue;
+        if (!(fields & kKindFields[kind])) continue;
         u8* item = static_cast<u8*>(block_of(*record, kind));
         for (u32 index = 0, count = count_of(*record, kind); index < count; ++index, item += kItemBytes[kind])
-            if (!walk_item(kind, item, visitor, context))
-                return false;
+            if (!walk_item(kind, item, visitor, context)) return false;
     }
     return true;
 }
@@ -165,20 +119,16 @@ inline u32 block_items(const MessageRichSide& side, u32 kind, const void* block)
 }
 
 void release_block(MessageRichSide* side, u32 kind, void* block) noexcept {
-    if (slab_owns(side->slabs[kind][0], block))
-        slab_give(&side->slabs[kind][0], block);
-    else if (slab_owns(side->slabs[kind][1], block))
-        slab_give(&side->slabs[kind][1], block);
+    if (slab_owns(side->slabs[kind][0], block)) slab_give(&side->slabs[kind][0], block);
+    else if (slab_owns(side->slabs[kind][1], block)) slab_give(&side->slabs[kind][1], block);
 }
 
 // A block for `count` items: `current` when it already fits, the shared empty items for none, else a
 // fresh zeroed block (*fresh) in the smallest fitting class. Null when none can be committed.
 void* fit_block(MessageRichSide* side, u32 kind, void* current, u32 count, bool* fresh) noexcept {
     *fresh = false;
-    if (count == 0)
-        return kNoItems[kind];
-    if (count <= block_items(*side, kind, current))
-        return current;
+    if (count == 0) return kNoItems[kind];
+    if (count <= block_items(*side, kind, current)) return current;
     void* block = slab_take(&side->slabs[kind][count <= kSmallItems[kind] ? 0 : 1]);
     *fresh = block != nullptr;
     return block;
@@ -194,8 +144,7 @@ struct ArrayPlan {
 void discard_plan(MessageRichSide* side, const ArrayPlan& plan) noexcept {
     #pragma clang loop unroll(disable)
     for (u32 kind = 0; kind < kMessageRichSideKinds; ++kind)
-        if (plan.replace[kind] && plan.fresh[kind])
-            release_block(side, kind, plan.block[kind]);
+        if (plan.replace[kind] && plan.fresh[kind]) release_block(side, kind, plan.block[kind]);
 }
 
 inline bool plan_arrays(MessageRichSide* side, const MessageRichRecord& record, const GatewayMessageEvent& input,
@@ -206,8 +155,7 @@ inline bool plan_arrays(MessageRichSide* side, const MessageRichRecord& record, 
     #pragma clang loop unroll(disable)
     for (u32 kind = 0; kind < kMessageRichSideKinds; ++kind) {
         plan->replace[kind] = (fields & kKindFields[kind]) != 0;
-        if (!plan->replace[kind])
-            continue;
+        if (!plan->replace[kind]) continue;
         plan->block[kind] = fit_block(side, kind, block_of(record, kind), counts[kind], &plan->fresh[kind]);
         if (!plan->block[kind]) {
             plan->replace[kind] = false;
@@ -222,8 +170,7 @@ inline void commit_plan(MessageRichSide* side, MessageRichRecord* record, const 
     #pragma clang loop unroll(disable)
     for (u32 kind = 0; kind < kMessageRichSideKinds; ++kind) {
         void* const previous = block_of(*record, kind);
-        if (!plan.replace[kind] || previous == plan.block[kind])
-            continue;
+        if (!plan.replace[kind] || previous == plan.block[kind]) continue;
         set_block(record, kind, plan.block[kind]);
         release_block(side, kind, previous);
     }
@@ -262,11 +209,10 @@ inline bool side_initialize(MessageRichSide* side, u32 records) noexcept {
     for (u32 kind = 0; kind < kMessageRichSideKinds; ++kind) {
 #pragma clang loop unroll(disable)
         for (u32 large = 0; large < 2; ++large) {
-            if (large && kSmallItems[kind] == kLargeItems[kind])
-                continue;
+            if (large && kSmallItems[kind] == kLargeItems[kind]) continue;
             MessageRichSlab& slab = side->slabs[kind][large];
             slab.block_bytes = (large ? kLargeItems[kind] : kSmallItems[kind]) * kItemBytes[kind];
-            if (!stable_storage_initialize(&slab.storage, records + 1, 0, slab.block_bytes, 8)) {
+            if (!stable_storage_initialize(&slab.storage, records + 1, 0, slab.block_bytes)) {
                 side_release(side);
                 return false;
             }
@@ -291,18 +237,18 @@ struct TotalContext {
     u64 total;
 };
 
+// Whether a nonempty string lies in the used part of the active bank.
+bool string_in_bank(const MessageRichStore& store, const MessageRichString& value) noexcept {
+    const u32 base = bank_base(store);
+    return value.offset >= base && value.offset <= base + store.text_used &&
+           value.bytes <= base + store.text_used - value.offset;
+}
+
 // The store validated each string when it wrote it, and a sum of 16-bit lengths cannot wrap.
 bool total_string(void* opaque, MessageRichString* value) noexcept {
     auto* context = static_cast<TotalContext*>(opaque);
-    if (value->bytes == 0) {
-        return value->offset == 0;
-    }
-    const MessageRichStore& store = *context->store;
-    const u32 base = bank_base(store);
-    if (value->offset < base || value->offset > base + store.text_used ||
-        value->bytes > base + store.text_used - value->offset) {
-        return false;
-    }
+    if (value->bytes == 0) return value->offset == 0;
+    if (!string_in_bank(*context->store, *value)) return false;
     context->total += value->bytes;
     return true;
 }
@@ -315,17 +261,11 @@ struct RelocateContext {
 
 bool relocate_string(void* opaque, MessageRichString* value) noexcept {
     auto* context = static_cast<RelocateContext*>(opaque);
-    if (value->bytes == 0) {
-        return value->offset == 0;
-    }
+    if (value->bytes == 0) return value->offset == 0;
     MessageRichStore& store = *context->store;
-    const u32 source_base = bank_base(store);
     const u32 capacity = bank_capacity(store);
-    if (value->offset < source_base || value->offset > source_base + store.text_used ||
-        value->bytes > source_base + store.text_used - value->offset || context->cursor > capacity ||
-        value->bytes > capacity - context->cursor) {
+    if (!string_in_bank(store, *value) || context->cursor > capacity || value->bytes > capacity - context->cursor)
         return false;
-    }
     copy_bytes(store.text + context->destination_base + context->cursor, store.text + value->offset, value->bytes);
     value->offset = context->destination_base + context->cursor;
     context->cursor += value->bytes;
@@ -335,16 +275,11 @@ bool relocate_string(void* opaque, MessageRichString* value) noexcept {
 // The store writes every order entry, and each names an occupied slot below record_extent, so a probe reads
 // just the id and needs no bounds or occupancy test.
 SearchResult find_record(const MessageRichStore& store, u64 message_id, u32 low, u32 high) noexcept {
-    while (low < high) {
-        const u32 middle = low + (high - low) / 2;
-        if (store.records[store.order[middle]].message_id < message_id)
-            low = middle + 1;
-        else
-            high = middle;
-    }
-    if (low < store.count && store.records[store.order[low]].message_id == message_id)
-        return SearchResult{low, store.order[low], true};
-    return SearchResult{low, 0, false};
+    const u32 at = sorted_lower_bound(high, [&](u32 i) noexcept {
+        return store.records[store.order[i]].message_id < message_id; }, low);
+    if (at < store.count && store.records[store.order[at]].message_id == message_id)
+        return SearchResult{at, store.order[at], true};
+    return SearchResult{at, 0, false};
 }
 
 // First unoccupied slot at or after `from` (wrapping), other than `skip`; 0xFFFF when none.
@@ -352,8 +287,7 @@ u32 free_slot(const MessageRichStore& store, u32 from, u32 skip) noexcept {
     for (u32 pass = 0; pass < 2; ++pass) {
         const u32 end = pass ? minimum(from, store.record_extent) : store.record_extent;
         for (u32 index = pass ? 0 : from; index < end; ++index)
-            if (!store.records[index].occupied && index != skip)
-                return index;
+            if (!store.records[index].occupied && index != skip) return index;
     }
     return 0xFFFFu;
 }
@@ -362,26 +296,18 @@ bool compact_excluding(MessageRichStore* store, u16 target_slot, bool has_target
                        u32 replaced_fields) noexcept {
     TotalContext total{store, 0};
     for (u32 slot = 0; slot < store->record_extent; ++slot) {
-        if (!store->records[slot].occupied)
-            continue;
+        if (!store->records[slot].occupied) continue;
         const u32 fields = has_target && slot == target_slot ? kRichFields & ~replaced_fields : kRichFields;
-        if (!walk_strings(&store->records[slot], fields, total_string, &total)) {
-            return false;
-        }
+        if (!walk_strings(&store->records[slot], fields, total_string, &total)) return false;
     }
     const u32 capacity = bank_capacity(*store);
-    if (total.total > capacity) {
-        return false;
-    }
+    if (total.total > capacity) return false;
     const u8 destination_bank = store->active_bank == 0 ? 1 : 0;
     RelocateContext relocate{store, static_cast<u32>(destination_bank) * capacity, 0};
     for (u32 slot = 0; slot < store->record_extent; ++slot) {
-        if (!store->records[slot].occupied)
-            continue;
+        if (!store->records[slot].occupied) continue;
         const u32 fields = has_target && slot == target_slot ? kRichFields & ~replaced_fields : kRichFields;
-        if (!walk_strings(&store->records[slot], fields, relocate_string, &relocate)) {
-            return false;
-        }
+        if (!walk_strings(&store->records[slot], fields, relocate_string, &relocate)) return false;
     }
     store->active_bank = destination_bank;
     store->text_used = relocate.cursor;
@@ -393,9 +319,7 @@ bool compact_excluding(MessageRichStore* store, u16 target_slot, bool has_target
 // Callers bound the item counts first, so a sum of 16-bit lengths cannot wrap. Every producer hands valid UTF-8:
 // the JSON reader validates network strings, and local events copy validated store text.
 bool add_bytes(u64* total, const Utf8View& value) noexcept {
-    if ((!value.data && value.bytes != 0) || value.bytes > 0xFFFFu) {
-        return false;
-    }
+    if (value.bytes > 0xFFFFu) return false;
     *total += value.bytes;
     return true;
 }
@@ -410,9 +334,7 @@ bool validate_embed_media(const GatewayMessageEmbedMedia& media, u64* desired_by
 }
 
 bool validate_attachments(ConstSlice<GatewayMessageAttachment> attachments, u64* desired_bytes) noexcept {
-    if (attachments.count > kGatewayMessageAttachmentMaximum ||
-        (!attachments.data && attachments.count))
-        return false;
+    if (attachments.count > kGatewayMessageAttachmentMaximum) return false;
     for (u32 index = 0; index < attachments.count; ++index) {
         const auto& item = attachments[index];
         if (!item.id ||
@@ -464,8 +386,7 @@ bool validate_input(const GatewayMessageEvent& input, u32 fields, u64* desired_b
             return false;
         }
     }
-    if (!validate_attachments(input.attachments, desired_bytes))
-        return false;
+    if (!validate_attachments(input.attachments, desired_bytes)) return false;
     for (u32 index = 0; index < input.embeds.count; ++index) {
         const GatewayMessageEmbed& item = input.embeds[index];
         if (item.field_begin > input.embed_fields.count ||
@@ -487,26 +408,22 @@ bool validate_input(const GatewayMessageEvent& input, u32 fields, u64* desired_b
     for (u32 index = 0; index < input.stickers.count; ++index) {
         if (input.stickers[index].id == 0 || input.stickers[index].format_type == 0 ||
             input.stickers[index].format_type > 4 ||
-            !add_bytes(desired_bytes, input.stickers[index].name)) {
+            !add_bytes(desired_bytes, input.stickers[index].name))
             return false;
-        }
     }
     for (u32 index = 0; index < input.components.count; ++index) {
         const GatewayMessageComponent& item = input.components[index];
         if (item.type == 0 || (item.parent != 0xFFFFu && item.parent >= index) ||
             (item.has_accent_color && item.accent_color > 0xFFFFFFu) ||
-            !add_all(desired_bytes, item.label, item.content, item.custom_id, item.url, item.emoji_name)) {
+            !add_all(desired_bytes, item.label, item.content, item.custom_id, item.url, item.emoji_name))
             return false;
-        }
     }
     return true;
 }
 
 MessageRichString store_string(MessageRichStore* store, const Utf8View& value_view, bool* truncated) noexcept {
     const Utf8View value = value_view; // the store is written below
-    if (value.bytes == 0) {
-        return MessageRichString{};
-    }
+    if (value.bytes == 0) return MessageRichString{};
     const u32 capacity = bank_capacity(*store);
     if (value.bytes > 0xFFFFu || store->text_used > capacity || value.bytes > capacity - store->text_used) {
         *truncated = true;
@@ -538,10 +455,8 @@ bool count_wasted(void* opaque, MessageRichString* value) noexcept {
 }
 
 inline void clear_replaced(MessageRichRecord* record, u32 fields) noexcept {
-    if ((fields & gateway_message_field_interaction) != 0)
-        reset_value(&record->interaction);
-    if ((fields & gateway_message_field_thread) != 0)
-        reset_value(&record->thread);
+    if ((fields & gateway_message_field_interaction) != 0) reset_value(&record->interaction);
+    if ((fields & gateway_message_field_thread) != 0) reset_value(&record->thread);
     if ((fields & gateway_message_field_mentions) != 0) {
         record->system.target_user_id = 0;
         reset_value(&record->system.target_name);
@@ -550,25 +465,9 @@ inline void clear_replaced(MessageRichRecord* record, u32 fields) noexcept {
         record->system.call_ended_ms = 0;
         record->system.call_present = record->system.call_ended = record->system.call_participated = false;
     }
-    if ((fields & kReferenceFields) != 0) {
-        reset_value<MessageRichReference>(&record->reference);
-    }
-    if ((fields & gateway_message_field_reactions) != 0) {
-        record->reaction_count = 0;
-    }
-    if ((fields & gateway_message_field_attachments) != 0) {
-        record->attachment_count = 0;
-    }
-    if ((fields & gateway_message_field_embeds) != 0) {
-        record->embed_count = 0;
-        record->embed_field_count = 0;
-    }
-    if ((fields & gateway_message_field_sticker_items) != 0) {
-        record->sticker_count = 0;
-    }
-    if ((fields & gateway_message_field_components) != 0) {
-        record->component_count = 0;
-    }
+    if ((fields & kReferenceFields) != 0) reset_value<MessageRichReference>(&record->reference);
+    for (u32 kind = 0; kind < kMessageRichSideKinds; ++kind)
+        if (fields & kKindFields[kind]) (&record->reaction_count)[kind] = 0;
 }
 
 bool record_has_content(const MessageRichRecord& record) noexcept {
@@ -579,23 +478,14 @@ bool record_has_content(const MessageRichRecord& record) noexcept {
            record.component_count != 0 || (record.truncations & ~gateway_message_rich_truncated_text) != 0;
 }
 
+// Each kind's truncation flag is bit `kind`.
+static_assert(gateway_message_rich_truncated_reactions == 1u << kind_reaction &&
+              gateway_message_rich_truncated_embed_fields == 1u << kind_field &&
+              gateway_message_rich_truncated_components == 1u << kind_component);
 inline u32 replaced_truncation_mask(u32 fields) noexcept {
     u32 mask = 0;
-    if ((fields & gateway_message_field_reactions) != 0) {
-        mask |= gateway_message_rich_truncated_reactions;
-    }
-    if ((fields & gateway_message_field_attachments) != 0) {
-        mask |= gateway_message_rich_truncated_attachments;
-    }
-    if ((fields & gateway_message_field_embeds) != 0) {
-        mask |= gateway_message_rich_truncated_embeds | gateway_message_rich_truncated_embed_fields;
-    }
-    if ((fields & gateway_message_field_sticker_items) != 0) {
-        mask |= gateway_message_rich_truncated_stickers;
-    }
-    if ((fields & gateway_message_field_components) != 0) {
-        mask |= gateway_message_rich_truncated_components;
-    }
+    for (u32 kind = 0; kind < kMessageRichSideKinds; ++kind)
+        mask |= fields & kKindFields[kind] ? 1u << kind : 0u;
     return mask;
 }
 
@@ -609,8 +499,7 @@ void copy_input(MessageRichStore* store, MessageRichRecord* record, const Gatewa
                                 input.snapshot.flags,
                                 input.snapshot.type,
                                 input.snapshot.present};
-        } else
-            record->has_forwarded_snapshot = input.snapshot.present;
+        } else record->has_forwarded_snapshot = input.snapshot.present;
     }
     if ((fields & gateway_message_field_thread) && input.thread.present) {
         record->thread.id = input.thread.id;
@@ -786,14 +675,12 @@ bool erase_snapshot_slot(MessageRichStore* store, u16 slot) noexcept {
 
 bool erase_slot(MessageRichStore* store, u32 order_index, u16 slot) noexcept {
     if (slot >= store->record_extent || order_index >= store->count ||
-        store->order[order_index] != slot || !store->records[slot].occupied) {
+        store->order[order_index] != slot || !store->records[slot].occupied)
         return false;
-    }
     u64 bytes = 0;
     if (!walk_strings(&store->records[slot], kRichFields, count_wasted, &bytes) ||
-        bytes > ~0u - store->text_wasted) {
+        bytes > ~0u - store->text_wasted)
         return false;
-    }
     if (store->records[slot].has_forwarded_snapshot &&
         !erase_snapshot_slot(store, store->records[slot].forwarded_snapshot_slot))
         return false;
@@ -813,14 +700,11 @@ bool initialize_store(MessageRichStore* store, MessageRichRecord* records, Stabl
                       u32 capacity, u32 record_extent, Slice<u16> order, Slice<u8> text,
                       u32 physical_capacity, bool sparse_text, bool keep_side) noexcept {
     MessageRichSide side = store->side;
-    if (!keep_side)
-        side_release(&side);
+    if (!keep_side) side_release(&side);
     reset_value<MessageRichStore>(store);
     store->side = side;
-    if (keep_side)
-        side_clear(&store->side);
-    else if (!side_initialize(&store->side, physical_capacity))
-        return false;
+    if (keep_side) side_clear(&store->side);
+    else if (!side_initialize(&store->side, physical_capacity)) return false;
     store->records = records;
     store->record_storage = record_storage;
     store->order = order.data;
@@ -830,26 +714,21 @@ bool initialize_store(MessageRichStore* store, MessageRichRecord* records, Stabl
     store->record_extent = record_extent;
     store->text_capacity = text.count;
     store->sparse_text = sparse_text;
-    for (u32 index = 0; index < record_extent; ++index)
-        message_rich_record_clear(&records[index]);
-    for (u32 index = 0; index < capacity; ++index) {
-        order[index] = 0;
-    }
+    for (u32 index = 0; index < record_extent; ++index) message_rich_record_clear(&records[index]);
+    for (u32 index = 0; index < capacity; ++index) order[index] = 0;
     if (sparse_text) {
         text[0] = 0;
         text[text.count / 2] = 0;
     } else
-        for (u32 index = 0; index < text.count; ++index)
-            text[index] = 0;
+        for (u32 index = 0; index < text.count; ++index) text[index] = 0;
     return true;
 }
 #pragma clang attribute pop
 
 bool extend_records(MessageRichStore* store) noexcept {
     if (!store->record_storage || store->record_extent >= store->record_capacity ||
-        !stable_storage_reserve(store->record_storage, store->record_extent + 1u)) {
+        !stable_storage_reserve(store->record_storage, store->record_extent + 1u))
         return false;
-    }
     const u32 previous_extent = store->record_extent;
     store->records = stable_storage_data<MessageRichRecord>(*store->record_storage);
     store->record_extent = store->record_storage->capacity;
@@ -871,7 +750,7 @@ bool message_rich_store_initialize_owned_sparse(MessageRichStore* store, StableS
                                                 u32 record_capacity, Slice<u16> order,
                                                 Slice<u8> reserved_text) noexcept {
     if (!stable_storage_initialize(record_storage, minimum<u32>(record_capacity * 2u, 0xFFFFu), 0,
-                                   sizeof(MessageRichRecord), alignof(MessageRichRecord), false))
+                                   sizeof(MessageRichRecord), false))
         return false;
     if (!initialize_store(store, stable_storage_data<MessageRichRecord>(*record_storage), record_storage,
                           record_capacity, 0, order, reserved_text, minimum<u32>(record_capacity * 2u, 0xFFFFu),
@@ -884,25 +763,20 @@ bool message_rich_store_initialize_owned_sparse(MessageRichStore* store, StableS
 
 void message_rich_store_release(MessageRichStore* store) noexcept {
     side_release(&store->side);
-    if (store->record_storage) {
-        stable_storage_release(store->record_storage);
-    }
+    if (store->record_storage) stable_storage_release(store->record_storage);
     reset_value<MessageRichStore>(store);
 }
 
 void message_rich_record_clear(MessageRichRecord* record) noexcept {
     reset_value<MessageRichRecord>(record);
     #pragma clang loop unroll(disable)
-    for (u32 kind = 0; kind < kMessageRichSideKinds; ++kind)
-        set_block(record, kind, kNoItems[kind]);
+    for (u32 kind = 0; kind < kMessageRichSideKinds; ++kind) set_block(record, kind, kNoItems[kind]);
 }
 
 Utf8View message_rich_store_string(const MessageRichStore& store, MessageRichString value) noexcept {
-    const u32 base = bank_base(store);
-    if (value.bytes == 0 || value.offset < base || value.offset > base + store.text_used ||
-        value.bytes > base + store.text_used - value.offset)
-        return Utf8View{};
-    return Utf8View{reinterpret_cast<const char*>(store.text + value.offset), value.bytes};
+    return value.bytes && string_in_bank(store, value)
+               ? Utf8View{reinterpret_cast<const char*>(store.text + value.offset), value.bytes}
+               : Utf8View{};
 }
 
 namespace {
@@ -926,8 +800,7 @@ consteval bool audio_rules_valid() noexcept {
             (code & 15) > static_cast<u32>(MediaAttachmentFormat::m4a) || (code >> 4) > audio_suffix)
             return false;
         for (u32 i = 0; i < static_cast<u8>(kAudioRules[at + 1]); ++i)
-            if (kAudioRules[at + 2 + i] < '-' || kAudioRules[at + 2 + i] > 'z')
-                return false;
+            if (kAudioRules[at + 2 + i] < '-' || kAudioRules[at + 2 + i] > 'z') return false;
     }
     return at + 1 == sizeof(kAudioRules);
 }
@@ -935,13 +808,11 @@ static_assert(audio_rules_valid());
 
 // ASCII case-insensitive; `text` is lower case.
 bool equal_lower(Utf8View value, Utf8View text, bool tail) noexcept {
-    if (value.bytes < text.bytes || (!tail && value.bytes != text.bytes))
-        return false;
+    if (value.bytes < text.bytes || (!tail && value.bytes != text.bytes)) return false;
     const char* at = value.data + (tail ? value.bytes - text.bytes : 0);
     for (u32 index = 0; index < text.bytes; ++index) {
         const char byte = at[index];
-        if ((byte >= 'A' && byte <= 'Z' ? byte + ('a' - 'A') : byte) != text.data[index])
-            return false;
+        if ((byte >= 'A' && byte <= 'Z' ? byte + ('a' - 'A') : byte) != text.data[index]) return false;
     }
     return true;
 }
@@ -981,15 +852,12 @@ bool message_rich_store_validate_attachments(ConstSlice<GatewayMessageAttachment
 }
 bool message_rich_store_advance_revision(MessageRichStore* store, u64 message_id, u32 expected_revision,
                                          u32 next_revision) noexcept {
-    if (!message_id || !expected_revision || !next_revision)
-        return false;
+    if (!message_id || !expected_revision || !next_revision) return false;
     const auto found = find_record(*store, message_id);
-    if (!found.found || store->records[found.slot].message_revision != expected_revision)
-        return false;
+    if (!found.found || store->records[found.slot].message_revision != expected_revision) return false;
     auto& parent = store->records[found.slot];
     if (parent.has_forwarded_snapshot) {
-        if (!message_rich_store_snapshot_of(*store, parent))
-            return false;
+        if (!message_rich_store_snapshot_of(*store, parent)) return false;
         store->records[parent.forwarded_snapshot_slot].message_revision = next_revision;
     }
     if (expected_revision != next_revision) {
@@ -1015,8 +883,7 @@ static MessageRichStoreResult apply_body(MessageRichStore* store, u64 message_id
         result.error = error;
         return result;
     };
-    if (!store->text || store->capacity == 0)
-        return reject(MessageRichStoreError::invalid_input);
+    if (!store->text || store->capacity == 0) return reject(MessageRichStoreError::invalid_input);
     u32 fields = input.fields & kRichFields & (child ? ~static_cast<u32>(gateway_message_field_thread) : ~0u);
     SearchResult search = child ? SearchResult{0, child_slot, store->records[child_slot].occupied}
                           : known ? *known : find_record(*store, message_id);
@@ -1049,22 +916,18 @@ static MessageRichStoreResult apply_body(MessageRichStore* store, u64 message_id
     }
     if (!child && (fields & gateway_message_field_message_snapshots) && input.snapshot.present)
         desired_bytes -= input.snapshot.content.bytes; // retained by the child, not the parent
-    if (!search.found && fields == 0)
-        return result;
+    if (!search.found && fields == 0) return result;
     if (!search.found && !child && store->count >= store->capacity)
         return reject(MessageRichStoreError::record_capacity);
     u16 slot = search.slot;
     if (!search.found) {
         slot = static_cast<u16>(free_slot(*store, 0, 0xFFFFu));
-        if (slot == 0xFFFFu && extend_records(store))
-            slot = static_cast<u16>(store->record_extent - 1u);
-        if (slot == 0xFFFFu)
-            return reject(MessageRichStoreError::record_capacity);
+        if (slot == 0xFFFFu && extend_records(store)) slot = static_cast<u16>(store->record_extent - 1u);
+        if (slot == 0xFFFFu) return reject(MessageRichStoreError::record_capacity);
     }
 
     const u32 capacity = bank_capacity(*store);
-    if (store->text_used > capacity)
-        return reject(MessageRichStoreError::corrupt_state);
+    if (store->text_used > capacity) return reject(MessageRichStoreError::corrupt_state);
     const u32 previous_compactions = store->compactions;
     if (desired_bytes > capacity - store->text_used && !compact_excluding(store, slot, search.found, fields))
         return reject(MessageRichStoreError::corrupt_state);
@@ -1084,9 +947,7 @@ static MessageRichStoreResult apply_body(MessageRichStore* store, u64 message_id
             sorted_insert_gap(store->order, store->count, search.order_index);
             store->order[search.order_index] = slot;
             ++store->count;
-        } else
-            ++store->snapshot_count;
-        result.inserted = true;
+        } else ++store->snapshot_count;
     } else if (fields != 0 && store->compactions == previous_compactions) {
         u64 wasted = 0;
         if (!walk_strings(record, fields, count_wasted, &wasted) || wasted > ~0u - store->text_wasted) {
@@ -1105,13 +966,10 @@ static MessageRichStoreResult apply_body(MessageRichStore* store, u64 message_id
         record->voice_message = (input.flags & kGatewayMessageVoiceFlag) != 0;
         record->components_v2 = (input.flags & kComponentsV2Flag) != 0;
     }
-    if (!child && (input.fields & gateway_message_field_type))
-        record->system.message_type = input.type;
+    if (!child && (input.fields & gateway_message_field_type)) record->system.message_type = input.type;
     record->message_revision = message_revision;
     record->truncations |= input.rich_truncations;
-    if (storage_truncated) {
-        record->truncations |= gateway_message_rich_truncated_text;
-    }
+    if (storage_truncated) record->truncations |= gateway_message_rich_truncated_text;
     ++store->updated;
     result.storage_truncated = storage_truncated;
 
@@ -1145,15 +1003,14 @@ MessageRichStoreResult message_rich_store_apply(MessageRichStore* store, u64 mes
     // Every caller passes a bound or initialized store: a timeline holds a rich store only after
     // message_timeline_bind_rich_store checked its records, order and text.
     if (!message_id || !message_revision || input.id != message_id)
-        return {nullptr, MessageRichStoreError::invalid_input, false, false};
+        return {nullptr, MessageRichStoreError::invalid_input, false};
     const auto found = find_record(*store, message_id);
     const auto* outer = found.found ? &store->records[found.slot] : nullptr;
     const auto* previous = outer ? message_rich_store_snapshot_of(*store, *outer) : nullptr;
     if (outer && outer->has_forwarded_snapshot && !previous)
-        return {nullptr, MessageRichStoreError::corrupt_state, false, false};
+        return {nullptr, MessageRichStoreError::corrupt_state, false};
     const bool supplied = (input.fields & gateway_message_field_message_snapshots) != 0;
-    if (!supplied && input.snapshot.present)
-        return {nullptr, MessageRichStoreError::invalid_input, false, false};
+    if (!supplied && input.snapshot.present) return {nullptr, MessageRichStoreError::invalid_input, false};
     if (!outer && (!(input.fields & kRichFields) || store->count >= store->capacity))
         return apply_body(store, message_id, message_revision, input, false, 0, nullptr, &found);
     const u16 previous_slot = previous ? outer->forwarded_snapshot_slot : 0;
@@ -1176,13 +1033,13 @@ MessageRichStoreResult message_rich_store_apply(MessageRichStore* store, u64 mes
         body.components = input.snapshot.components;
         body.rich_truncations = input.snapshot.rich_truncations;
         if (input.snapshot.fields & gateway_message_field_message_snapshots)
-            return {nullptr, MessageRichStoreError::invalid_input, false, false};
+            return {nullptr, MessageRichStoreError::invalid_input, false};
         if (!validate_input(body, body_fields, &body_bytes))
-            return {nullptr, MessageRichStoreError::invalid_utf8, false, false};
+            return {nullptr, MessageRichStoreError::invalid_utf8, false};
     }
     u64 bytes = 0;
     if (!validate_input(input, input.fields & kRichFields, &bytes))
-        return {nullptr, MessageRichStoreError::invalid_utf8, false, false};
+        return {nullptr, MessageRichStoreError::invalid_utf8, false};
     // Empty array fields cannot retain a new record. Preserve the logical
     // insert/delete counters without a physical slot or two full record clears.
     constexpr u32 empty_arrays = gateway_message_field_reactions | gateway_message_field_attachments |
@@ -1196,7 +1053,7 @@ MessageRichStoreResult message_rich_store_apply(MessageRichStore* store, u64 mes
         !(input.flags & kGatewayMessageVoiceFlag) && store->text && store->text_used <= bank_capacity(*store)) {
         ++store->updated;
         ++store->deleted;
-        return {nullptr, MessageRichStoreError::none, true, false};
+        return {nullptr, MessageRichStoreError::none, false};
     }
     // Full validation already checked these borrowed strings. Capture scalar
     // contributions before publication; apply_body can omit them without a rescan.
@@ -1216,41 +1073,34 @@ MessageRichStoreResult message_rich_store_apply(MessageRichStore* store, u64 mes
         u32 free = 0;
         for (u32 index = 0; index < store->record_extent && free < needed; ++index)
             free += !store->records[index].occupied;
-        if (free >= needed)
-            break;
-        if (!extend_records(store))
-            return {nullptr, MessageRichStoreError::record_capacity, false, false};
+        if (free >= needed) break;
+        if (!extend_records(store)) return {nullptr, MessageRichStoreError::record_capacity, false};
     }
     const bool removed_snapshot = supplied && !input.snapshot.present && previous;
     if (removed_snapshot) {
         if (!erase_snapshot_slot(store, previous_slot))
-            return {nullptr, MessageRichStoreError::corrupt_state, false, false};
+            return {nullptr, MessageRichStoreError::corrupt_state, false};
         store->records[found.slot].has_forwarded_snapshot = false;
     }
     auto result = apply_body(store, message_id, message_revision, input, false, 0,
                              removed_snapshot ? nullptr : &validated, &found);
-    if (!result.ok() || !result.record)
-        return result;
+    if (!result.ok() || !result.record) return result;
     // The parent apply_body returned is the resident record; nothing has moved since.
     const u16 resident_slot = static_cast<u16>(result.record - store->records);
     if (!supplied) {
-        if (previous)
-            store->records[previous_slot].message_revision = message_revision;
+        if (previous) store->records[previous_slot].message_revision = message_revision;
         return result;
     }
-    if (!input.snapshot.present)
-        return result;
+    if (!input.snapshot.present) return result;
     u16 slot = previous_slot;
     if (!previous) {
         slot = static_cast<u16>(free_slot(*store, 0, 0xFFFFu));
-        if (slot == 0xFFFFu)
-            return {nullptr, MessageRichStoreError::corrupt_state, false, false};
+        if (slot == 0xFFFFu) return {nullptr, MessageRichStoreError::corrupt_state, false};
     }
     // The child replaces exactly the body fields that the check above validated.
     const RichValidationPlan body_plan{body_bytes, 0, body_fields & kRichFields, 0};
     const auto copied = apply_body(store, message_id, message_revision, body, true, slot, &body_plan);
-    if (!copied.ok())
-        return copied;
+    if (!copied.ok()) return copied;
     store->records[resident_slot].forwarded_snapshot_slot = slot;
     store->records[resident_slot].has_forwarded_snapshot = true;
     result.record = &store->records[resident_slot];
@@ -1275,8 +1125,7 @@ MessageRichStoreResult message_rich_store_mutate_reaction(
 
     const SearchResult search = find_record(*store, message_id);
     if (!search.found) {
-        if (mutation.kind != MessageRichReactionMutationKind::add)
-            return result;
+        if (mutation.kind != MessageRichReactionMutationKind::add) return result;
         // The first reaction creates the record through the ordinary path.
         GatewayMessageReaction reaction{};
         reaction.emoji_id = mutation.emoji_id;
@@ -1297,16 +1146,14 @@ MessageRichStoreResult message_rich_store_mutate_reaction(
         return message_rich_store_apply(store, message_id, message_revision, input);
     }
     MessageRichRecord* const record = &store->records[search.slot];
-    if (record->message_revision != message_revision)
-        return reject(MessageRichStoreError::invalid_input);
+    if (record->message_revision != message_revision) return reject(MessageRichStoreError::invalid_input);
 
     // Custom names are mutable wire metadata. Their snowflake owns identity;
     // Unicode has no snowflake and retains exact wire bytes.
     u32 match = record->reaction_count;
     for (u32 index = 0; index < record->reaction_count; ++index) {
         const MessageRichReaction& item = record->reactions[index];
-        if (item.emoji_id != mutation.emoji_id)
-            continue;
+        if (item.emoji_id != mutation.emoji_id) continue;
         const Utf8View name = message_rich_store_string(*store, item.name);
         if (item.emoji_id != 0 || (name.bytes == mutation.name.bytes && bytes_equal(name.data, mutation.name.data, name.bytes)))
             match = index;
@@ -1317,11 +1164,14 @@ MessageRichStoreResult message_rich_store_mutate_reaction(
             record->reactions[next - 1] = record->reactions[next];
         --record->reaction_count;
     };
+    // A normal or burst reaction keeps its own count and own-vote flag (bit 1 or 2); a vote keeps neither.
+    const bool normal = mutation.type == MessageReactionType::normal;
+    const bool burst = mutation.type == MessageReactionType::burst;
+    const u8 own_bit = static_cast<u8>(normal ? 1u : burst ? 2u : 0u);
 
     bool truncated = false;
     if (mutation.kind == MessageRichReactionMutationKind::remove_all) {
-        while (record->reaction_count != 0)
-            drop(record->reaction_count - 1);
+        while (record->reaction_count != 0) drop(record->reaction_count - 1);
     } else if (mutation.kind == MessageRichReactionMutationKind::remove_emoji) {
         if (match == record->reaction_count) {
             result.record = record;
@@ -1340,8 +1190,7 @@ MessageRichStoreResult message_rich_store_mutate_reaction(
             bool fresh = false;
             void* const grown = fit_block(&store->side, kind_reaction, record->reactions,
                                           record->reaction_count + 1u, &fresh);
-            if (!grown)
-                return reject(MessageRichStoreError::record_capacity);
+            if (!grown) return reject(MessageRichStoreError::record_capacity);
             if (fresh) {
                 copy_bytes(grown, record->reactions, record->reaction_count * static_cast<u32>(sizeof(MessageRichReaction)));
                 release_block(&store->side, kind_reaction, record->reactions);
@@ -1355,21 +1204,15 @@ MessageRichStoreResult message_rich_store_mutate_reaction(
             ++record->reaction_count;
         }
         MessageRichReaction& item = record->reactions[match];
-        const bool owned = mutation.current_user && ((mutation.type == MessageReactionType::normal && (item.flags & 1u)) ||
-                                                      (mutation.type == MessageReactionType::burst && (item.flags & 2u)));
-        if (owned) {
+        u32* const typed = normal ? &item.normal_count : burst ? &item.burst_count : nullptr;
+        if (mutation.current_user && (item.flags & own_bit)) {
             result.record = record;
             return result;
         }
         ++item.count;
-        if (mutation.type == MessageReactionType::normal) {
-            ++item.normal_count;
-            if (mutation.current_user)
-                item.flags = static_cast<u8>(item.flags | 1u);
-        } else if (mutation.type == MessageReactionType::burst) {
-            ++item.burst_count;
-            if (mutation.current_user)
-                item.flags = static_cast<u8>(item.flags | 2u);
+        if (typed) {
+            ++*typed;
+            if (mutation.current_user) item.flags = static_cast<u8>(item.flags | own_bit);
         }
     } else {
         if (match == record->reaction_count) {
@@ -1377,30 +1220,21 @@ MessageRichStoreResult message_rich_store_mutate_reaction(
             return result;
         }
         MessageRichReaction& item = record->reactions[match];
-        const bool owned = !mutation.current_user ||
-                           (mutation.type == MessageReactionType::normal && (item.flags & 1u)) ||
-                           (mutation.type == MessageReactionType::burst && (item.flags & 2u));
-        const u32 vote_count = item.count - item.normal_count - item.burst_count;
-        const bool has_type =
-            (mutation.type == MessageReactionType::normal && item.normal_count != 0) ||
-            (mutation.type == MessageReactionType::burst && item.burst_count != 0) ||
-            (mutation.type == MessageReactionType::vote && vote_count != 0);
+        u32* const typed = normal ? &item.normal_count : burst ? &item.burst_count : nullptr;
+        const bool owned = !mutation.current_user || (item.flags & own_bit);
+        const bool has_type = typed ? *typed != 0
+                                    : mutation.type == MessageReactionType::vote &&
+                                          item.count - item.normal_count - item.burst_count != 0;
         if (!owned || !has_type || item.count == 0) {
             result.record = record;
             return result;
         }
         --item.count;
-        if (mutation.type == MessageReactionType::normal) {
-            --item.normal_count;
-            if (mutation.current_user)
-                item.flags = static_cast<u8>(item.flags & ~1u);
-        } else if (mutation.type == MessageReactionType::burst) {
-            --item.burst_count;
-            if (mutation.current_user)
-                item.flags = static_cast<u8>(item.flags & ~2u);
+        if (typed) {
+            --*typed;
+            if (mutation.current_user) item.flags = static_cast<u8>(item.flags & ~own_bit);
         }
-        if (item.count == 0)
-            drop(match);
+        if (item.count == 0) drop(match);
     }
 
     if (record->reaction_count == 0) {
@@ -1408,8 +1242,7 @@ MessageRichStoreResult message_rich_store_mutate_reaction(
         record->reactions = static_cast<MessageRichReaction*>(kNoItems[kind_reaction]);
     }
     record->truncations &= ~gateway_message_rich_truncated_reactions;
-    if (truncated)
-        record->truncations |= gateway_message_rich_truncated_text;
+    if (truncated) record->truncations |= gateway_message_rich_truncated_text;
     ++store->updated;
     result.storage_truncated = truncated;
     if (!record_has_content(*record))
@@ -1417,6 +1250,5 @@ MessageRichStoreResult message_rich_store_mutate_reaction(
     result.record = record;
     return result;
 }
-
 
 } // namespace maicord

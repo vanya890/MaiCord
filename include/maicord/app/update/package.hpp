@@ -1,6 +1,6 @@
 #pragma once
 
-#include "maicord/app/update/prepare.hpp"
+#include "maicord/app/update/artifact.hpp"
 
 namespace maicord {
 
@@ -27,24 +27,20 @@ inline constexpr u32 kUpdatePackageMaximumNameBytes = 64;
 #endif
 
 enum class UpdatePackageError : u8 {
-    none, invalid_input, offer, acceptance, source, file, size, read, hash, digest,
+    none, invalid_input, file = 5, size, read, hash, digest,
     zip, crc, pe, create, write, flush, seal, release,
     // Linux: the gzip stream or the tar inside it is not the producer's layout; the executable is not an x86-64 ELF.
+    // Android: the zstd frame or the APK in it is not the producer's (src/app/update/android/package.cpp).
     archive, elf,
 };
 struct UpdatePackageResult {
     UpdatePackageError error;
     DWORD native_error;
     i32 crypto_status;
-    UpdateManifestError manifest_error;
     // A failed disposal of the partial output; that file stays on disk as a
     // stale stage, which is never swapped in and is deleted at the next start.
     DWORD cleanup_error;
     constexpr bool ok() const noexcept { return error == UpdatePackageError::none; }
-};
-struct UpdatePackageOffer {
-    Utf8View document;
-    ConstSlice<u8> signature;
 };
 // The verified executable on disk. file has read and DELETE access only, and
 // its sharing denies writers and deletion while it is held.
@@ -55,28 +51,30 @@ struct UpdatePackage {
     u8 sha256[32];
 };
 
-// Revalidates the current signature and freshness against the live acceptance
-// snapshot (the trusted policy and key come from configuration, never the
-// offer), then, before creating any output: authenticates the outer SHA-256,
-// checks the ZIP metadata, CRC and the single MaiCord.exe member's offline
-// AMD64 image. Streams fixed 32 KiB chunks from the verified artifact; no
-// heap, archive runtime or code execution. Creates destination with
-// CREATE_NEW, flushes it, reduces the handle to read+DELETE and re-hashes and
-// PE-checks that file before returning it. Any failure deletes the partial
-// output through its handle and leaves output unchanged. Inputs, buffers and
-// output must be disjoint; output must own no handle.
-UpdatePackageResult update_package_extract(UpdateArtifact* source, const UpdatePackageOffer& offer,
-    const P256Key& key, KdfSha256Workspace& workspace, const UpdateManifestPolicy& trusted_policy,
-    const UpdateAcceptanceTransaction& acceptance, Slice<u32> structural_scratch,
-    ConstSlice<wchar_t> destination, UpdatePackage* output) noexcept;
+// Unpacks the artifact update_artifact_verify verified, while the caller holds
+// the acceptance lock of its commit and the artifact's handle, which denies
+// writers. Checks the ZIP metadata before creating any output,
+// then creates destination with CREATE_NEW and streams the single MaiCord.exe
+// member into it in one pass of fixed 32 KiB chunks, taking its SHA-256 and
+// CRC; no heap, archive runtime or code execution. Flushes the file, reduces
+// the handle to read+DELETE and re-hashes and checks the offline AMD64 image of
+// that file before returning it. Any failure deletes the partial output through
+// its handle and leaves output unchanged. Output must own no handle.
+UpdatePackageResult update_package_extract(const UpdateArtifact& source, ConstSlice<wchar_t> destination,
+    UpdatePackage* output) noexcept;
 
 // discard deletes the file through its handle, never through a pathname.
 // A failed disposition or close keeps the handle for a retry.
 UpdatePackageResult update_package_release(UpdatePackage* package, bool discard) noexcept;
 
-#if !defined(_WIN32)
-// On Linux update_package_extract takes the same inputs and makes the same checks before it creates anything, with
-// these differences. `destination` names a directory that must not exist yet: the call creates it and fills it with the
+// Android's update_package_extract (src/app/update/android/package.cpp) takes the same inputs: the package, read whole
+// while its SHA-256 is taken, is one zstd frame that declares its content size, and holds a signed APK (a zip whose
+// central directory follows an APK signing block). It is written to `destination` (a new file), flushed, read back and
+// hashed again, and `output` holds that read-only descriptor for the package installer. The other checks of the APK
+// (its signature, its package name, its version above the installed one) are the installer's.
+#if !defined(_WIN32) && !defined(__ANDROID__)
+// On Linux update_package_extract takes the same inputs, with these differences. Every check runs before it creates
+// anything. `destination` names a directory that must not exist yet: the call creates it and fills it with the
 // program and the files of fonts/ and licenses/ (so a swap can move each into the install). The package is read whole
 // into memory while its SHA-256 is taken, then gunzipped (gzip_inflate checks the CRC-32 and the length) and walked as a
 // tar, so what is verified is exactly what is unpacked. The program is the only file written, flushed, read back and
@@ -92,4 +90,4 @@ UpdatePackageResult update_package_release(UpdatePackage* package, bool discard)
 bool update_package_intact(const UpdatePackage& package, ConstSlice<wchar_t> stage) noexcept;
 #endif
 
-} // namespace maicord
+}

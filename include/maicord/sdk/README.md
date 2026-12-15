@@ -29,7 +29,7 @@ turns misbehaving plugins off, but it isn't a sandbox.
 
 You need Windows 10 or 11 x64 or Linux x86-64, and Python 3.9 or newer. You
 don't need Visual Studio or the Windows SDK: on Windows the tool compiles with
-MaiCord's pinned clang-cl and lld-link (downloaded once into
+MaiCord's pinned clang and lld-link (downloaded once into
 `%LOCALAPPDATA%\MaiCord-toolchain`, checked against the SHA-256 in
 `tools/llvm_toolchain.json`, or taken from `PATH`), on Linux with clang and
 ld.lld from `PATH`, and against the headers in this folder only.
@@ -71,7 +71,7 @@ The commands:
 | `effect new / build / preview` | The same for background effects (the HLSL compiles on Windows; on Linux add `--dxbc-from` a Windows build, see `samples/effects/README.md`); `effect preview --time HH:MM --date MM-DD --day-seconds N --appearance dark\|light` stands in for the clock and appearance inputs (`--real-inputs` stops it) |
 
 Useful options: `--dir` (project folder), `--sdk` (a folder with
-`include\maicord\sdk`), `--llvm-bin` (a folder with `clang-cl.exe` and
+`include\maicord\sdk`), `--llvm-bin` (a folder with `clang.exe` and
 `lld-link.exe`, or with clang and ld.lld for `--target linux`), `--target
 windows|linux` (default: the system the tool runs on), `--dev-folder`, `-v`
 (print the compiler commands). The dev
@@ -121,21 +121,20 @@ Rules:
   permission (`ctx.copy needs .permissions = MC_PERM_CLIPBOARD`), a second
   hook of one kind, a command with the wrong parameters.
 
-By hand, with clang-cl and lld-link on Windows (`<include>` holds `maicord/sdk/`;
+By hand, with clang and lld-link on Windows (`<include>` holds `maicord/sdk/`;
 these are the flags `maicord-plugin build` uses):
 
 ```powershell
-clang-cl /nologo /c /std:c++latest /clang:-nostdinc /O2 /W4 /WX /utf-8 /Zl /GS- /GR- /permissive- `
-  /clang:-fno-asynchronous-unwind-tables /clang:-fno-unwind-tables /DMC_RUNTIME `
-  /I<include> /I<include>\maicord\sys\libc plugin.cpp
-lld-link /nologo /DLL /NOENTRY /NODEFAULTLIB /SUBSYSTEM:WINDOWS,6.02 /DYNAMICBASE /HIGHENTROPYVA `
-  /NXCOMPAT /CETCOMPAT /OPT:REF /OPT:ICF=8 /INCREMENTAL:NO /ALLOWBIND:NO /MERGE:.pdata=.rdata `
-  /DEBUG:NONE /Brepro plugin.obj /OUT:my-plugin.dll
+clang --target=x86_64-pc-windows-msvc -c -std=c++2d -nostdinc -O3 -ffunction-sections -Wall -Wextra -Werror `
+  -fno-stack-protector -fno-exceptions -fno-rtti -fno-asynchronous-unwind-tables -fno-unwind-tables `
+  -fno-builtin-strlen -fno-builtin-wcslen -DMC_RUNTIME -I<include> -I<include>\maicord\sys\libc plugin.cpp -o plugin.obj
+lld-link -shared --no-entry --nodefaultlib --subsystem=windows:6.02 --dynamicbase --high-entropy-va --nxcompat `
+  --cetcompat --gc-sections --icf=all --no-bind --merge=.pdata=.rdata --brepro -mllvm=-enable-machine-outliner `
+  plugin.obj -o my-plugin.dll
 ```
 
-With CMake, `cmake/test_support.cmake` has `maicord_plugin(<target> <source>)`,
-which this repository uses for its samples and fixtures (DLLs on Windows, shared
-objects on Linux).
+This repository builds its samples and fixtures (DLLs on Windows, shared objects on Linux) with the same options, as
+`SHARED BARE` programs of `rules/tests.txt` and `rules/linux_tests.txt`.
 
 ### On Linux
 
@@ -150,7 +149,8 @@ and checks the result, on Windows too when clang and ld.lld are on `PATH`):
 clang++ --target=x86_64-unknown-linux-gnu -std=c++23 -O2 -Wall -Wextra -Werror -Wno-missing-field-initializers \
   -nostdinc -I<include> -I<include>/maicord/sys/libc -fPIC -fvisibility=hidden -fno-stack-protector \
   -fcf-protection=none -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-exceptions -fno-rtti \
-  -fno-threadsafe-statics -ffunction-sections -fdata-sections -DMC_RUNTIME -c plugin.cpp -o plugin.o
+  -fno-threadsafe-statics -ffunction-sections -fdata-sections -fno-builtin-strlen -fno-builtin-wcslen \
+  -DMC_RUNTIME -c plugin.cpp -o plugin.o
 clang++ --target=x86_64-unknown-linux-gnu -fuse-ld=lld -nostdlib -shared -Wl,-Bsymbolic -Wl,-z,noexecstack \
   -Wl,-z,now -Wl,--hash-style=gnu -Wl,--build-id=none -Wl,--gc-sections -Wl,--strip-all plugin.o -o my-plugin.so
 ```
@@ -356,7 +356,11 @@ static void pre_edit(Ctx&, EditDraft& draft) {
 }
 ```
 
-**`MESSAGE_CLICK`** returns true when it used the click (`read_messages`):
+**`MESSAGE_CLICK`** returns true when it used the click (`read_messages`).
+`click.modifiers` holds the keys down as of the click: `MC_MOD_SHIFT`,
+`MC_MOD_CTRL`, `MC_MOD_ALT` and, from level 4, `MC_MOD_DELETE` and
+`MC_MOD_BACKSPACE` (hold Delete and click). Test the bits you need with
+`click.with(...)`; a newer host may set more:
 
 ```cpp
 static bool on_click(Ctx& ctx, const Message& message, const Click& click) {
@@ -589,7 +593,7 @@ and a message while the network is down.
 The official catalog is the repository
 [maj113/MaiCord-plugins](https://github.com/maj113/MaiCord-plugins): sources
 only, never prebuilt DLLs. Its CI builds every plugin from its source with the
-same pinned clang-cl and the SDK headers of MaiCord's `master`, so a plugin
+same pinned clang and the SDK headers of MaiCord's `master`, so a plugin
 that builds with `maicord-plugin build` builds there. A plugin is one folder:
 
 ```
@@ -651,17 +655,19 @@ uses `http`, `modal` or `banner` needs its own `MC_HOOK_COMPLETION` hook.
 ## Versioning
 
 The host supports exactly one ABI. Within ABI 6, `mc_api` and the structs the
-host writes only grow by appending; each release that adds entries, or flags
-an older host would refuse, bumps `MC_API_LEVEL`. A plugin's `api_level` is the level it needs; an older host
-refuses it. `MC_API_HAS(ctx, field)` tests for newer optional entries. The
-catalog hides builds whose level is above the user's MaiCord, and when the ABI
-changes its CI rebuilds every listed plugin.
+host writes only grow by appending; each release that adds entries, flags an
+older host would refuse, or values the host reports, bumps `MC_API_LEVEL`. A
+plugin's `api_level` is the level it needs; an older host refuses it.
+`MC_API_HAS(ctx, field)` tests for newer optional entries. The catalog hides
+builds whose level is above the user's MaiCord, and when the ABI changes its CI
+rebuilds every listed plugin.
 
 | Level | Hosts | Adds |
 |---|---|---|
 | 1 | 0.6.0 and later | everything up to `keep_restore` |
 | 2 | 0.6.0 and later | the clock and UTC offset, voice channels, shared group DMs, the open channel and its loaded messages, server counts |
 | 3 | after 0.6.1 | `MC_MODAL_READ_ONLY` and `MC_MODAL_INFO`; no new entries, and an older host refuses the flags |
+| 4 | 0.8.4 and later | `MC_MOD_DELETE` and `MC_MOD_BACKSPACE` in a message click; no new entries |
 
 A plugin that needs nothing newer sets `.api_level` to the lowest level that
 has what it uses, so it stays installable on older MaiCord. MaiCord on Linux

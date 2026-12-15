@@ -11,7 +11,7 @@ void present_ready(GpuStream* stream) noexcept {
     H264StreamOutput output;
     while (hevc_stream_pop(state, &output))
         if (!stream_show(stream, output.surface, output.rtp_timestamp, output.keyframe, &state->unsupported))
-            hevc_stream_lost(state);
+            hevc_stream_reset(state);
 }
 
 } // namespace
@@ -30,8 +30,7 @@ void hevc_gpu_stream_decode(GpuStream* stream, ConstSlice<u8> bytes, u32 rtp_tim
                             bool resynchronize) noexcept {
     HevcStreamState* state = &stream->hevc.state;
     HevcStreamPicture& picture = stream->hevc.picture;
-    if (resynchronize)
-        hevc_stream_lost(state);
+    if (resynchronize) hevc_stream_reset(state);
 #if defined(_WIN32)
     if (stream->stats.device_lost) // Only DXVA reports a lost device.
         return;
@@ -39,23 +38,20 @@ void hevc_gpu_stream_decode(GpuStream* stream, ConstSlice<u8> bytes, u32 rtp_tim
     auto scanner = hevc_stream_scanner(bytes);
     for (;;) {
         const HevcScanStatus scanned = hevc_stream_scan(&state->sets, &scanner, &picture);
-        if (scanned == HevcScanStatus::end)
-            break;
+        if (scanned == HevcScanStatus::end) break;
         if (scanned == HevcScanStatus::damaged || !intact) {
             ++state->damaged;
             // An SPS this decoder refuses (Main10, 4:4:4): no keyframe can help.
             if (picture.error == HevcError::unsupported && state->sets.last_sps_error == HevcError::unsupported)
                 state->unsupported = true;
-            if (state->active && !state->waiting)
-                hevc_stream_lost(state);
+            if (state->active && !state->waiting) hevc_stream_reset(state);
             stream_request_keyframe(stream, state->unsupported);
             continue;
         }
         state->held = stream_held(*stream);
         HevcStreamDecode decode;
         const HevcStreamAction action = hevc_stream_prepare(state, picture, &decode);
-        if (action == HevcStreamAction::unsupported || action == HevcStreamAction::skip)
-            continue;
+        if (action == HevcStreamAction::unsupported || action == HevcStreamAction::skip) continue;
         if (action != HevcStreamAction::decode) {
             stream_request_keyframe(stream, state->unsupported);
             continue;
@@ -66,7 +62,7 @@ void hevc_gpu_stream_decode(GpuStream* stream, ConstSlice<u8> bytes, u32 rtp_tim
             const bool created = hevc_gpu_stream_create(stream, sps, decode.surfaces_needed);
             hevc_stream_set_surfaces(state, stream->surfaces.count);
             if (!created) {
-                hevc_stream_lost(state);
+                hevc_stream_reset(state);
                 continue;
             }
             saturating_increment(stream->stats.reinitializations);
@@ -75,7 +71,7 @@ void hevc_gpu_stream_decode(GpuStream* stream, ConstSlice<u8> bytes, u32 rtp_tim
             stream_set_format(stream, sps.crop_x, sps.crop_y, sps.width, sps.height, sps.matrix, sps.full_range,
                               sps.sar_width, sps.sar_height);
         if (!hevc_gpu_stream_submit(stream, picture, decode, bytes)) {
-            hevc_stream_lost(state);
+            hevc_stream_reset(state);
             stream_request_keyframe(stream, state->unsupported);
             continue;
         }
@@ -88,7 +84,6 @@ void hevc_gpu_stream_decode(GpuStream* stream, ConstSlice<u8> bytes, u32 rtp_tim
 void hevc_gpu_stream_stats(const GpuStream& stream, GpuStreamDecoderStats* stats) noexcept {
     const HevcStreamState& state = stream.hevc.state;
     stats->decoded = state.decoded;
-    stats->dropped = state.dropped;
     stats->damaged = state.damaged;
     stats->gaps = state.gaps;
     stats->unsupported = state.unsupported;

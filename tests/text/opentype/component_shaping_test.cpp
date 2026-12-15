@@ -1,4 +1,5 @@
-// The corpus expectations are HarfBuzz 15.0.0's (tools/font_reference/harfbuzz_fixture.py component).
+// The corpus expectations are HarfBuzz 15.0.0's (tools/font_reference/harfbuzz_fixture.py component, removed in
+// 5d2c32982).
 #include "../../support/gsub_program_fixture.hpp"
 #include "../../support/text_seams.hpp"
 #include "../../support/cluster_map_export.hpp"
@@ -8,7 +9,6 @@
 #include "maicord/text/opentype/gpos_cursive_execute.hpp"
 #include "maicord/text/opentype/gpos_program.hpp"
 #include "maicord/text/shaping/shape_run.hpp"
-#include "maicord/text/shaping/run_plan.hpp"
 #include "maicord/text/unicode/grapheme.hpp"
 #include "maicord/core/byte_order.hpp"
 #include "../../../src/text/shaping/run_profile.hpp"
@@ -24,12 +24,12 @@ struct Reader {ConstSlice<u8> data;u32 at=0;
     bool word(u32* v) noexcept {if(at>data.count || data.count-at<4)return false;*v=byte_load_le32(data.data+at);at+=4;return true;}
     bool take(u32 n,ConstSlice<u8>* v) noexcept {if(at>data.count || n>data.count-at)return false;*v={data.data+at,n};at+=n;return true;}
 };
-SfntGsubExecutableLookup gsub_lookups[32];SfntGsubExecutableSubtable gsub_subtables[64];SfntCoverage coverages[256];SfntClassDef classes[64];
+SfntGsubExecutableLookup gsub_lookups[32]{};SfntGsubExecutableSubtable gsub_subtables[64];SfntCoverage coverages[256];SfntClassDef classes[64];
 SfntGsubExecutionFrame frames[32];u32 positions[256],rebased[256],consumed[64];SfntComponentGlyph glyphs[128],replacements[64];SfntComponentNode nodes[64];SfntComponentUndo journal[4096];
-SfntGposExecutableLookup gpos_lookups[32];SfntGposSubtable basic_storage[64];SfntGposAttachment attachment_storage[64];SfntContext context_storage[64];SfntCoverage gpos_coverages[256];SfntClassDef gpos_classes[64];
-SfntGposExecutableLookup shared_gpos_lookups[32];
+SfntGposExecutableLookup gpos_lookups[32]{};SfntGposSubtable basic_storage[64]{};SfntGposAttachment attachment_storage[64];SfntContext context_storage[64];SfntCoverage gpos_coverages[256];SfntClassDef gpos_classes[64];
+SfntGposExecutableLookup shared_gpos_lookups[32]{};
 SfntGposExecutionFrame gpos_frames[32];u32 gpos_positions[256];SfntCursiveChainNode cursive_chains[64];
-u64 gpos_operations=0,gpos_actions=0;u32 gpos_depth=0;
+u64 gpos_operations=0;
 u64 shape_runs=0,glyph_checks=0,cluster_checks=0,flag_checks=0,placement_runs=0,float_checks=0,gsub_operations=0,component_export_work=0;u32 failures=0;
 // Known divergent fonts per class (harfbuzz_fixture.py COMPONENT_DIVERGENCES).
 u64 known_divergent[6]{};
@@ -111,7 +111,7 @@ bool coordinated(const SfntCmap& cmap,const SfntHorizontalMetrics& metrics,const
             ++coordinated_failures;
             if(!c && positioned){
                 u32 callback_calls=0;SfntShapeGlyphPolicy policy{};policy.context=&callback_calls;
-                policy.clusters=+[](void* context,SfntClusterMap*,const SfntComponentForest&,Slice<SfntComponentGlyph>,u64) noexcept {
+                policy.clusters=+[](void* context,SfntClusterMap*,const SfntComponentForest&,u64) noexcept {
                     ++*static_cast<u32*>(context);return SfntStatus::unsupported_sequence;};
                 if(sfnt_shape_run(plan,{input,input_count},units,{starts,start_count},rtl!=0,em,storage,&result,{}, {}, {},policy)!=SfntStatus::unsupported_sequence||callback_calls!=1||result.glyph_count||result.source_units)return false;
                 ++coordinated_failures;
@@ -182,7 +182,7 @@ bool corpus(ConstSlice<u8> bytes) noexcept {
                     const u16 lookup_index=byte_load_be16(gp_feature.lookup_indices.data+i*2);
                     if(!split && !c && sfnt_gpos_lookup(position_program,lookup_index)->type>=7 && !gpos_program_units(position_program,lookup_index,view,{flags,n},{associations,n},{targets,target_count},{state,n}))return error(f,split,utf8_literal("GPOS units"));
                     status=sfnt_gpos_execute_program_lookup(position_program,byte_load_be16(gp_feature.lookup_indices.data+i*2),view,{flags,n},{associations,n},{targets,target_count},{state,n},0,n,rtl!=0,{},SfntComponentAnchorPolicy::skip_missing,{{gpos_frames,32},{gpos_positions,256},{&chain,1},{prefix,target_count},{cursive_chains,64}},{1000000,100000},&result);
-                    gpos_operations+=result.operations;gpos_actions+=result.actions;gpos_depth=maximum(gpos_depth,result.max_depth);
+                    gpos_operations+=result.operations;
                     if(status!=SfntStatus::ok)return error(f,split,utf8_literal("GPOS status"),static_cast<u32>(status));}
                 if(sfnt_position_finalize({state,n},{flags,n},em,metrics.units_per_em,{output,n})!=SfntStatus::ok)return false;placements(expected[1],{output,n},f,split,c);++placement_runs;
             }
@@ -209,8 +209,8 @@ int run() noexcept {
     print(utf8_literal("affinity_first_work="));number(affinity_first_work);print(utf8_literal("\naffinity_repeat_work="));number(affinity_repeat_work);print(utf8_literal("\n"));
     print(utf8_literal("commit_budget_checks="));number(commit_budget_checks);print(utf8_literal("\ncommit_journal_checks="));number(commit_journal_checks);print(utf8_literal("\n"));
     print(utf8_literal("flag_checks="));number(flag_checks);print(utf8_literal("\n"));
-    print(utf8_literal("gpos_operations="));number(gpos_operations);print(utf8_literal("\ngpos_actions="));number(gpos_actions);print(utf8_literal("\ngpos_depth="));number(gpos_depth);print(utf8_literal("\n"));
-    print(utf8_literal("gpos_budget_checks="));number(gpos_budget_checks);print(utf8_literal("\ngpos_capacity_checks="));number(gpos_capacity_checks);print(utf8_literal("\ngpos_guard_checks="));number(gpos_guard_checks);print(utf8_literal("\ngpos_cycle_depth="));number(gpos_cycle_depth);print(utf8_literal("\n"));
+    print(utf8_literal("gpos_operations="));number(gpos_operations);print(utf8_literal("\n"));
+    print(utf8_literal("gpos_budget_checks="));number(gpos_budget_checks);print(utf8_literal("\ngpos_capacity_checks="));number(gpos_capacity_checks);print(utf8_literal("\ngpos_guard_checks="));number(gpos_guard_checks);print(utf8_literal("\n"));
     print(utf8_literal("gpos_prepare_budgets="));number(gpos_prepare_budgets);print(utf8_literal("\ngpos_prepare_guards="));number(gpos_prepare_guards);print(utf8_literal("\n"));
     print(utf8_literal("gpos_selected_lookups="));number(gpos_selected_lookups);print(utf8_literal("\ngpos_all_lookups="));number(gpos_all_lookups);print(utf8_literal("\n"));
     print(utf8_literal("coordinated_runs="));number(coordinated_runs);print(utf8_literal("\ncoordinated_values="));number(coordinated_values);print(utf8_literal("\n"));

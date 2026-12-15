@@ -13,13 +13,12 @@ constexpr UiHoverCardMotion kEntrance{{kUiNamesCardEntranceMs, UiMotionCurve::sp
 // "AKA" in the muted label style, and "+N" after the pictures.
 constexpr float kLabelWidth = 28, kMoreWidth = 24, kAnchorOverlap = 12;
 float text_width(UiTextMeasureCache* cache, const Utf8View& text, u32 flags, float limit) noexcept {
-    if (!text.bytes)
-        return 0.f;
+    if (!text.bytes) return 0.f;
     UiTextMeasureValue measured{};
     const TextStyleSpan span{0, text.bytes, flags};
     if (cache && ui_text_measure_cache_measure(
                      cache,
-                     {{0x4e414d45, hash64_bytes(kHash64Seed, text.data, text.bytes), 0, static_cast<u16>(flags), 0},
+                     {{0x4e414d45, hash64_words(kHash64Seed, text.data, text.bytes), 0, static_cast<u16>(flags), 0},
                       text,
                       flags ? ConstSlice<TextStyleSpan>{&span, 1} : ConstSlice<TextStyleSpan>{},
                       {limit, 40.f},
@@ -57,8 +56,7 @@ bool ui_names_card_show(UiNamesCardScene* s, u64 identity, const UiNamesCardCont
                         UiRect viewport, u64 now_ms, bool reduced_motion, UiTextMeasureCache* measure) noexcept {
     if (!identity || !content.row_count || !ui_rect_valid(viewport) || !ui_rect_has_area(anchor) ||
         !ui_hover_card_initialize(*s, utf8_literal("Other names"))) {
-        if (s->active)
-            ui_names_card_close(s);
+        if (s->active) ui_hover_card_close(s);
         return false;
     }
     const bool fresh = !s->active || s->identity != identity;
@@ -71,7 +69,7 @@ bool ui_names_card_show(UiNamesCardScene* s, u64 identity, const UiNamesCardCont
     const float username_width = text_width(measure, username, text_style_bold, kUiNamesCardMaximum - kLabelWidth - kUiNamesCardGap);
     float widest = username_width + kUiNamesCardGap + kLabelWidth;
     u64 hash = hash64_mix(kHash64Seed, identity);
-    hash = hash64_counted_bytes(hash, s->username_text, s->username_bytes);
+    hash = hash64_words(hash, s->username_text, s->username_bytes);
     for (u32 row = 0; row < s->row_count; ++row) {
         const auto& in = content.rows[row];
         s->nickname_bytes[row] = utf8_copy_truncated(s->nickname_text[row], kUiNamesCardTextBytes, in.nickname);
@@ -87,14 +85,14 @@ bool ui_names_card_show(UiNamesCardScene* s, u64 identity, const UiNamesCardCont
             s->keys[at] = i < s->icon_count[row] ? in.icons[i] : MediaAssetKey{};
             s->initial_bytes[at] =
                 i < s->icon_count[row] ? utf8_copy_truncated(s->initial_text[at], 8, in.initials[i]) : 0;
-            hash = hash64_bytes(hash, &s->keys[at], sizeof(s->keys[at]));
-            hash = hash64_counted_bytes(hash, s->initial_text[at], s->initial_bytes[at]);
+            hash = hash64_words(hash, &s->keys[at], sizeof(s->keys[at]));
+            hash = hash64_words(hash, s->initial_text[at], s->initial_bytes[at]);
         }
         const float nickname = text_width(measure, {s->nickname_text[row], s->nickname_bytes[row]}, text_style_subtext,
                                           kUiNamesCardMaximum);
         widest = maximum(widest, nickname + kUiNamesCardNicknameGap +
                                      pictures_width(s->icon_count[row], s->more_bytes[row] != 0));
-        hash = hash64_counted_bytes(hash, s->nickname_text[row], s->nickname_bytes[row]);
+        hash = hash64_words(hash, s->nickname_text[row], s->nickname_bytes[row]);
         hash = hash64_mix(hash, (u64{s->more_bytes[row]} << 32) | s->icon_count[row]);
     }
     const float width = minimum(kUiNamesCardMaximum, maximum(kUiNamesCardMinimum, widest)) + 2 * kUiNamesCardPadding;
@@ -108,36 +106,26 @@ bool ui_names_card_show(UiNamesCardScene* s, u64 identity, const UiNamesCardCont
     if (top + height > viewport.bottom - kUiNamesCardGap)
         top = maximum(viewport.top + kUiNamesCardGap, anchor.top - kUiNamesCardGap - height);
     s->settled = s->panel = {left, top, left + width, top + height};
-    if (fresh)
-        ui_hover_card_restart(s, kEntrance, now_ms, reduced_motion);
+    if (fresh) ui_hover_card_restart(s, kEntrance, now_ms, reduced_motion);
     s->progress = s->entrance.value;
     layout(*s, username_width);
     if (!ui_widget_manager_layout_rectangle(&s->widgets, viewport).ok()) {
-        ui_names_card_close(s);
+        ui_hover_card_close(s);
         return false;
     }
-    hash = hash64_bytes(hash, &s->panel, sizeof(s->panel));
+    hash = hash64_words(hash, &s->panel, sizeof(s->panel));
     ui_hover_card_publish(s, hash);
     return true;
 }
 
-void ui_names_card_close(UiNamesCardScene* s) noexcept {
-    ui_hover_card_close(s);
-}
-
 bool ui_names_card_tick(UiNamesCardScene* s, u64 now_ms, bool reduced_motion) noexcept {
-    if (!ui_hover_card_advance(s, kEntrance, now_ms, reduced_motion))
-        return false;
+    if (!ui_hover_card_advance(s, kEntrance, now_ms, reduced_motion)) return false;
     ++s->revision;
     return true;
 }
 
 u64 ui_names_card_next_wake(const UiNamesCardScene& s, bool reduced_motion) noexcept {
     return ui_hover_card_next_wake(s, kEntrance, reduced_motion);
-}
-
-bool ui_names_card_contains(const UiNamesCardScene& s, float x, float y) noexcept {
-    return ui_hover_card_contains(s, x, y);
 }
 
 bool ui_names_card_media(const UiNamesCardScene& s, u32 index, UiNamesCardMedia* output) noexcept {
@@ -149,8 +137,7 @@ bool ui_names_card_media(const UiNamesCardScene& s, u32 index, UiNamesCardMedia*
 }
 
 bool ui_names_card_paint(const UiNamesCardScene& s, const Theme& theme, PaintStream* paint) noexcept {
-    if (!s.active)
-        return true;
+    if (!s.active) return true;
     UiPaint p{paint, theme};
     const float a = clamp_unit(s.progress);
     p.use<ui_hover_card_paint_surface>(s, theme, theme.scale.radius_md);
@@ -165,8 +152,7 @@ bool ui_names_card_paint(const UiNamesCardScene& s, const Theme& theme, PaintStr
 }
 
 bool ui_names_card_text_output(const UiNamesCardScene& s, const Theme& theme, UiTextOutput* out) noexcept {
-    if (!s.active)
-        return true;
+    if (!s.active) return true;
     UiTextPen<UiTextClip::region> text{out, s.widgets, s.panel};
     const auto owner = s.owner.handle;
     const float a = clamp_unit(s.progress);

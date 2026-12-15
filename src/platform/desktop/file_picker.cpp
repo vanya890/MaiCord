@@ -9,13 +9,12 @@
 #include "maicord/core/module.hpp"
 #include "maicord/sys/shell.hpp"
 #include "maicord/os/file.hpp"
+#include "maicord/os/wait.hpp"
 #include "maicord/platform/window/win32.hpp"
 
 namespace maicord {
 namespace {
 constexpr wchar_t kClassName[] = L"MaiCord.FilePicker.Cancel";
-SRWLOCK g_class_lock{};
-u32 g_class_users;
 struct Runtime {
     Arena paths;
     ConstSlice<wchar_t> selected[kNativeFilePickerMaximumFiles];
@@ -55,35 +54,16 @@ LRESULT CALLBACK cancel_window(HWND window, UINT message, WPARAM wparam, LPARAM 
     }
     return DefWindowProcW(window, message, wparam, lparam);
 }
+// Registers the cancel window class at the first dialog of the process; it stays registered until the process exits.
 HINSTANCE class_acquire() noexcept {
     const HINSTANCE module = module_instance();
-    AcquireSRWLockExclusive(&g_class_lock);
-    bool ok = true;
-    if (!g_class_users) {
-        WNDCLASSEXW type{};
-        type.cbSize = sizeof(type); type.hInstance = module;
-        type.lpfnWndProc = cancel_window; type.lpszClassName = kClassName;
-        ok = RegisterClassExW(&type) != 0;
-    }
-    if (ok) ++g_class_users;
-    ReleaseSRWLockExclusive(&g_class_lock);
-    return ok ? module : nullptr;
+    WNDCLASSEXW type{};
+    type.cbSize = sizeof(type); type.hInstance = module;
+    type.lpfnWndProc = cancel_window; type.lpszClassName = kClassName;
+    return (RegisterClassExW(&type) || thread_last_error() == ERROR_CLASS_ALREADY_EXISTS) ? module : nullptr;
 }
-void class_release(HINSTANCE module) noexcept {
-    AcquireSRWLockExclusive(&g_class_lock);
-    if (g_class_users && --g_class_users == 0) UnregisterClassW(kClassName, module);
-    ReleaseSRWLockExclusive(&g_class_lock);
-}
-bool snapshot_path(ConstSlice<wchar_t> path, FileSnapshot* snapshot, NativeFilePickerResult* outcome) noexcept {
-    if (!native_file_picker_valid_path(path)) { outcome->error = NativeFilePickerError::path; return false; }
-    const HANDLE file = file_open(path.data, {FileAccess::attributes, FileCreate::existing,
-        kFileShareRead | kFileShareWrite | kFileShareDelete, 0});
-    if (file == INVALID_HANDLE_VALUE) { outcome->error = NativeFilePickerError::path; outcome->native_error = thread_last_error(); return false; }
-    const bool ok = file_snapshot_read(file, snapshot, &outcome->native_error);
-    file_close(file);
-    if (!ok) outcome->error = NativeFilePickerError::path;
-    return ok;
-}
+#include "file_picker_results.inc"
+
 NativeFilePickerResult collect(Runtime* runtime) noexcept {
     IShellItemArray* items = nullptr;
     // An open dialog is created as IFileOpenDialog, so its IFileDialog pointer is one.
@@ -193,19 +173,6 @@ NativeFilePickerResult collect_save(Runtime* runtime) noexcept {
     if (path) CoTaskMemFree(path);
     return outcome;
 }
-void publish(NativeFilePicker* picker, NativeFilePickerResult outcome) noexcept {
-    auto* runtime = static_cast<Runtime*>(picker->runtime);
-    if (cancelled(runtime)) { outcome.count = 0; outcome.error = NativeFilePickerError::cancelled; }
-    if (outcome.error != NativeFilePickerError::none) {
-        outcome.count = 0; arena_reset(&runtime->paths, ArenaRewindMode::erase);
-        SecureZeroMemory(runtime->selected, sizeof(runtime->selected));
-        SecureZeroMemory(runtime->snapshots, sizeof(runtime->snapshots));
-    }
-    outcome.phase = NativeFilePickerPhase::complete;
-    runtime->result = outcome;
-    InterlockedExchange(&picker->phase, static_cast<LONG>(NativeFilePickerPhase::complete));
-    SetEvent(picker->notification);
-}
 DWORD WINAPI drop_worker(void* context) noexcept {
     auto* picker = static_cast<NativeFilePicker*>(context);
     auto* runtime = static_cast<Runtime*>(picker->runtime);
@@ -303,7 +270,7 @@ DWORD WINAPI worker(void* context) noexcept {
         if (SUCCEEDED(result)) {
             if (cancelled(runtime) || !IsWindow(runtime->owner)) result = HRESULT_FROM_WIN32(ERROR_CANCELLED);
             else {
-                InterlockedExchange(&picker->phase, static_cast<LONG>(NativeFilePickerPhase::showing));
+                write_release(&picker->phase, static_cast<LONG>(NativeFilePickerPhase::showing));
                 result = runtime->dialog->Show(runtime->owner);
             }
         }
@@ -311,7 +278,6 @@ DWORD WINAPI worker(void* context) noexcept {
             AcquireSRWLockExclusive(&runtime->cancel_lock); runtime->cancel_window = nullptr; ReleaseSRWLockExclusive(&runtime->cancel_lock);
             KillTimer(cancel, 1); DestroyWindow(cancel);
         }
-        if (module) class_release(module);
         if (cancelled(runtime) || result == HRESULT_FROM_WIN32(ERROR_CANCELLED)) outcome.error = NativeFilePickerError::cancelled;
         else if (FAILED(result)) { outcome.error = NativeFilePickerError::dialog; outcome.native_error = static_cast<u32>(result); }
         else outcome = runtime->save ? collect_save(runtime) : collect(runtime);
@@ -326,9 +292,8 @@ void destroy(NativeFilePicker* picker) noexcept {
     if (runtime) {
         clipboard_attachment_release(&runtime->clipboard);
         for (auto source : runtime->sources) upload_source_release(source);
-        arena_reset(&runtime->paths, ArenaRewindMode::erase);
         arena_release(&runtime->paths);
-        SecureZeroMemory(runtime, sizeof(*runtime)); pages_release(runtime);
+        pages_release(runtime);
     }
     if (picker->thread) CloseHandle(picker->thread);
     if (picker->notification) CloseHandle(picker->notification);
@@ -340,7 +305,7 @@ bool launch(NativeFilePicker* picker, LPTHREAD_START_ROUTINE routine) noexcept {
 }
 // An empty title, or one without NULs that fits the dialog.
 bool title_plain(Utf8View title) noexcept {
-    if (title.bytes > 1024 || (!title.data && title.bytes)) return false;
+    if (title.bytes > 1024) return false;
     for (u32 i = 0; i < title.bytes; ++i) if (!title.data[i]) return false;
     return true;
 }
@@ -425,20 +390,12 @@ NativeFilePickerError native_file_picker_save_start(NativeFilePicker* picker, Wi
 bool native_file_picker_save_selection(const NativeFilePicker* picker, NativeFileSaveSelection* output) noexcept {
     reset_value(output);
     const auto status = native_file_picker_status(picker);
-    if (!status.ok())
-        return false;
+    if (!status.ok()) return false;
     const auto* runtime = static_cast<const Runtime*>(picker->runtime);
     if (!runtime->save || !runtime->selected[0].count) return false;
     *output = {runtime->selected[0], runtime->snapshots[0], runtime->destination_exists, runtime->overwrite_authorized}; return true;
 }
-NativeFilePickerError native_file_picker_take_drop(NativeFilePicker* picker, DroppedFiles* drop, u32 maximum_files) noexcept {
-    const auto initialized = initialize(picker, maximum_files);
-    if (initialized != NativeFilePickerError::none) return initialized;
-    auto* runtime = static_cast<Runtime*>(picker->runtime);
-    runtime->drop = drop;
-    if (!launch(picker, drop_worker)) { runtime->drop = nullptr; destroy(picker); return NativeFilePickerError::thread; }
-    return NativeFilePickerError::none;
-}
+#include "file_picker_shared.inc"
 NativeFilePickerError native_file_picker_take_clipboard(NativeFilePicker* picker, ClipboardCapture* input, u32 maximum_files, u64 maximum_bytes) noexcept {
     const auto initialized = initialize(picker, maximum_files);
     if (initialized != NativeFilePickerError::none) return initialized;
@@ -446,36 +403,6 @@ NativeFilePickerError native_file_picker_take_clipboard(NativeFilePicker* picker
     runtime->maximum_bytes = maximum_bytes;
     if (!launch(picker, clipboard_worker)) { reset_value(&runtime->clipboard); destroy(picker); return NativeFilePickerError::thread; }
     reset_value(input); return NativeFilePickerError::none;
-}
-ConstSlice<wchar_t> native_file_picker_filename(const NativeFilePicker* picker, u32 index) noexcept {
-    const auto status = native_file_picker_status(picker);
-    return status.ok() && index < status.count ? static_cast<const Runtime*>(picker->runtime)->filenames[index] : ConstSlice<wchar_t>{};
-}
-UploadSource native_file_picker_source(const NativeFilePicker* picker, u32 index) noexcept {
-    const auto status = native_file_picker_status(picker);
-    return status.ok() && index < status.count ? static_cast<const Runtime*>(picker->runtime)->sources[index] : UploadSource{};
-}
-ConstSlice<wchar_t> native_file_picker_oversize_name(const NativeFilePicker* picker) noexcept {
-    if (!picker->runtime || static_cast<NativeFilePickerPhase>(read_acquire(&picker->phase)) != NativeFilePickerPhase::complete)
-        return {};
-    const auto& oversize = static_cast<const Runtime*>(picker->runtime)->oversize;
-    return {oversize.name, oversize.name_units};
-}
-NativeFilePickerResult native_file_picker_status(const NativeFilePicker* picker) noexcept {
-    if (!picker->runtime) return {};
-    const auto phase = static_cast<NativeFilePickerPhase>(read_acquire(&picker->phase));
-    return phase == NativeFilePickerPhase::complete ? static_cast<const Runtime*>(picker->runtime)->result : NativeFilePickerResult{0, 0, NativeFilePickerError::none, phase};
-}
-ConstSlice<wchar_t> native_file_picker_path(const NativeFilePicker* picker, u32 index) noexcept {
-    const auto status = native_file_picker_status(picker);
-    if (!status.ok() || index >= status.count) return {};
-    return static_cast<const Runtime*>(picker->runtime)->selected[index];
-}
-bool native_file_picker_snapshot(const NativeFilePicker* picker, u32 index, FileSnapshot* output) noexcept {
-    const auto status = native_file_picker_status(picker);
-    if (!status.ok() || index >= status.count) return false;
-    *output = static_cast<const Runtime*>(picker->runtime)->snapshots[index];
-    return true;
 }
 void native_file_picker_cancel(NativeFilePicker* picker) noexcept {
     if (!picker->runtime) return;

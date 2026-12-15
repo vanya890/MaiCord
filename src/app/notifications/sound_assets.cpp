@@ -37,7 +37,6 @@ bool voice_tone(NotificationSoundAssetBank* bank,u32 index) noexcept {
     }
     auto* pcm=static_cast<i16*>(commit_pages(frames*4));
     if(!pcm) return false;
-    // Each partial is a unit phasor that turns by one fixed rotation per frame. Its imaginary part is the sine.
     float re[2*kVoiceNoteMost],im[2*kVoiceNoteMost],c[2*kVoiceNoteMost],s[2*kVoiceNoteMost];
     float level[kVoiceNoteMost],decay[kVoiceNoteMost];
     for(u32 n=first;n<last;++n) {
@@ -74,11 +73,10 @@ bool voice_tone(NotificationSoundAssetBank* bank,u32 index) noexcept {
 }
 bool notification_sound_asset_resolve(void* context,u32 id,NotificationAudioClip* clip) noexcept {
     auto* bank=static_cast<NotificationSoundAssetBank*>(context);
-    if(id<1 || id>kNotificationSoundClipCount) return false;
     const u32 index=id-1;
     if(bank->failed_mask&(1u<<index)) return false;
     if(!bank->pcm[index] && index>=kNotificationSoundAssetCount && !voice_tone(bank,index)) return false;
-    if(!bank->pcm[index]) {
+    if constexpr(kNotificationMessageAlerts) if(!bank->pcm[index]) {
         const ConstSlice<u8> resource=program_resource(bank->module,kNotificationMessageAlertResource+index);
         const u8* data=resource.data;const u32 count=resource.count;
         const u32 rate=data&&count>=16?byte_load_le32(data+12):0;
@@ -108,15 +106,13 @@ bool notification_sound_asset_resolve(void* context,u32 id,NotificationAudioClip
 }
 bool notification_sound_asset_gain(void* context,float nominal,float* gain) noexcept {
     auto* bank=static_cast<NotificationSoundAssetBank*>(context);
-    if(!notification_audio_gain_valid(nominal)) return false;
     const LONG percent=ReadAcquire(&bank->output_percent);
-    if(percent<0 || percent>200) return false;
     const float actual=(static_cast<float>(percent)/100.0f)*nominal;
     *gain=actual>1.0f?1.0f:actual;return true;
 }
 void notification_sound_assets_volume(NotificationSoundAssetBank* bank,u32 percent) noexcept {
     // The drain stores the volume on each turn of the main loop: write only a new value.
-    if(percent<=200 && ReadAcquire(&bank->output_percent)!=static_cast<LONG>(percent))
+    if(ReadAcquire(&bank->output_percent)!=static_cast<LONG>(percent))
         InterlockedExchange(&bank->output_percent,static_cast<LONG>(percent));
 }
 void notification_sound_assets_release(NotificationSoundAssetBank* bank) noexcept {

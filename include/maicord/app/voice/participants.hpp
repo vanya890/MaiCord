@@ -28,15 +28,12 @@ enum class VoiceParticipantsError : u8 {
     stale_generation,
     decode,
     storage,
-    conflicting_sources,
-    revision_exhausted
+    conflicting_sources
 };
 struct VoiceParticipantsResult {
     VoiceParticipantsError error;
     GatewayEventDecodeResult decode;
-    constexpr bool ok() const noexcept {
-        return error == VoiceParticipantsError::none;
-    }
+    constexpr bool ok() const noexcept { return error == VoiceParticipantsError::none; }
 };
 // Full event validation and capacity reservation precede logical mutation.
 // Connected membership (opcode 11) is distinct from an SSRC announcement or
@@ -50,4 +47,4 @@ VoiceSsrcBinding voice_participants_source(const VoiceParticipants& participants
 // Reissued source revisions cannot collide with jobs from before that Ready.
 void voice_participants_clear_sources(VoiceParticipants* participants) noexcept;
 void voice_participants_release(VoiceParticipants* participants) noexcept;
-} // namespace maicord
+}

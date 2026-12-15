@@ -14,20 +14,16 @@ volatile LONG endpoint_waits;
 // The REST client's request trace in this executable: while the case runs it counts the waits on a shared endpoint.
 namespace rest_client_detail {
 void rest_trace(const char* record) noexcept {
-    if (!endpoint_wait_event)
-        return;
+    if (!endpoint_wait_event) return;
     constexpr char event[] = "gate_wait ";
     constexpr char reason[] = " reason=endpoint ";
     for (u32 i = 0; i < sizeof(event) - 1; ++i)
-        if (record[i] != event[i])
-            return;
+        if (record[i] != event[i]) return;
     for (u32 i = 0; record[i]; ++i) {
         u32 j = 0;
-        while (j < sizeof(reason) - 1 && record[i + j] == reason[j])
-            ++j;
+        while (j < sizeof(reason) - 1 && record[i + j] == reason[j]) ++j;
         if (j == sizeof(reason) - 1) {
-            if (InterlockedIncrement(&endpoint_waits) == 2)
-                SetEvent(endpoint_wait_event);
+            if (InterlockedIncrement(&endpoint_waits) == 2) SetEvent(endpoint_wait_event);
             return;
         }
     }
@@ -86,33 +82,6 @@ void test_http_compression_workers(void (*check)(bool, const char*) noexcept) no
     auto z = zlib_inflate({&span, 1}, {output, sizeof(output)}, ~0u, &workspace);
     check(z.ok() && z.output_bytes == sizeof(raw) && bytes_equal(output, raw, sizeof(raw)),
           "bounded zlib decoding supports unknown HTTP body length");
-
-    RestRateBucket buckets[2]{};
-    RestRateBinding bindings[2]{};
-    RestRateScheduler rates{};
-    rest_rate_scheduler_initialize(&rates, {buckets, 2}, {bindings, 2});
-    const RestRouteKey route_a{11, 7, RestMethod::get, RestMajorParameter::channel};
-    const RestRouteKey route_b{12, 7, RestMethod::get, RestMajorParameter::channel};
-    constexpr char head_text[] =
-        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX-RateLimit-Limit: 10\r\nX-RateLimit-Remaining: "
-        "8\r\nX-RateLimit-Reset-After: 5\r\nX-RateLimit-Bucket: shared\r\n\r\n";
-    auto head =
-        parse_rest_response_head({reinterpret_cast<const u8*>(head_text), sizeof(head_text) - 1});
-    auto a = rest_rate_acquire(&rates, route_a, 100);
-    auto b = rest_rate_acquire(&rates, route_b, 100);
-    check(rest_rate_observe(&rates, &a.lease, head, nullptr, 100, 100).ok() &&
-              rest_rate_observe(&rates, &b.lease, head, nullptr, 100, 100).ok(),
-          "two routes can learn the same account bucket");
-    a = rest_rate_acquire(&rates, route_a, 200);
-    b = rest_rate_acquire(&rates, route_b, 200);
-    head.rate.remaining = 6;
-    check(rest_rate_observe(&rates, &b.lease, head, nullptr, 201, 201).ok(),
-          "later server operation completes first");
-    head.rate.remaining = 7;
-    check(rest_rate_observe(&rates, &a.lease, head, nullptr, 202, 202).ok() &&
-              buckets[0].remaining == 6,
-          "out-of-order responses cannot restore already-consumed rate quota");
-
     UserAccountCoordinator account{};
     account.state.phase = UserAccountCoordinatorPhase::running;
     RestClient* clients[2]{&account.rest, &account.details};
@@ -121,19 +90,18 @@ void test_http_compression_workers(void (*check)(bool, const char*) noexcept) no
     InterlockedExchange(&endpoint_waits, 0);
     check(endpoint_wait_event != nullptr, "shared endpoint wait observation event initializes");
     bool started = true;
-    for (auto& client : clients)
-        started = rest_client_start_public(client, 4096, &shared).ok() && started;
+    for (auto& client : clients) started = rest_client_start_public(client, 4096, &shared).ok() && started;
     check(started, "two credential-free REST workers start without making a request");
     if (started) {
         check(clients[0]->shared == &shared && clients[1]->shared == &shared,
-              "REST owners start with one shared scheduler");
+              "REST owners start with one shared gate");
         RestClient excess{};
         const auto rejected = rest_client_start_public(&excess, 4096, &shared);
         check(!rejected.ok() && !excess.runtime && !excess.worker.thread && !excess.response_event &&
                   !excess.shared && shared.clients[0] == clients[0] && shared.clients[1] == clients[1],
-              "full shared scheduler rejects startup without leaking a worker or replacing peers");
+              "a full shared state rejects startup without leaking a worker or replacing peers");
         AcquireSRWLockExclusive(shared.lock.native());
-        shared.scheduler.global_reset_at_ms = clock_monotonic_milliseconds() + 60000;
+        shared.endpoint_gate.global_retry_at_ms = clock_monotonic_milliseconds() + 60000;
         ReleaseSRWLockExclusive(shared.lock.native());
         constexpr char target[] = "/api/v9/gateway";
         for (u32 n = 0; n < 2; ++n) {
@@ -160,7 +128,7 @@ void test_http_compression_workers(void (*check)(bool, const char*) noexcept) no
                   "cancelled completions retain ownership and global limit prevents DNS/TLS");
         }
         // The global limit remains an offline safety backstop. The trace barrier
-        // proves both real workers entered the endpoint gate before that limit.
+        // proves both real workers waited at the endpoint gate.
         constexpr char endpoint[] = "/api/v9/channels/1/messages";
         constexpr char history[] = "/api/v9/channels/1/messages?before=2";
         constexpr char message[] = "/api/v9/channels/1/messages?nonce=3";
@@ -216,21 +184,19 @@ void test_http_compression_workers(void (*check)(bool, const char*) noexcept) no
               "an authentication failure is immediately shared by both owners");
     }
     for (auto* client : clients)
-        if (client->worker.thread)
-            rest_client_stop(client, 3000);
+        if (client->worker.thread) rest_client_stop(client, 3000);
     check(!shared.clients[0] && !shared.clients[1] && !clients[0]->runtime && !clients[1]->runtime,
           "shared worker teardown unregisters peers before releasing storage");
-    const u64 reset = shared.scheduler.global_reset_at_ms;
+    const u64 reset = shared.endpoint_gate.global_retry_at_ms;
     const auto endpoint_floor = shared.endpoint_gate.entries[0];
     RestClient replacement{};
     const auto restarted = rest_client_start_public(&replacement, 4096, &shared);
     check(restarted.ok() && shared.clients[0] == &replacement &&
-              shared.scheduler.global_reset_at_ms == reset &&
+              shared.endpoint_gate.global_retry_at_ms == reset &&
               bytes_equal(&shared.endpoint_gate.entries[0], &endpoint_floor, sizeof(endpoint_floor)) &&
               rest_client_status(&replacement).authentication_rejected,
           "replacement worker retains shared rate limits, endpoint floors and authentication rejection");
-    if (replacement.worker.thread)
-        rest_client_stop(&replacement, 3000);
+    if (replacement.worker.thread) rest_client_stop(&replacement, 3000);
     if (endpoint_wait_event) CloseHandle(endpoint_wait_event);
     endpoint_wait_event = nullptr;
 }

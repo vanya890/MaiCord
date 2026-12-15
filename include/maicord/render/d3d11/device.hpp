@@ -20,9 +20,7 @@ struct D3D11DeviceOwnerResult {
     // Identifies the adapter (vendor, device, revision and LUID): what a per-GPU record is keyed by.
     u64 adapter_key;
 
-    constexpr bool ok() const noexcept {
-        return error == D3D11DeviceOwnerError::none;
-    }
+    constexpr bool ok() const noexcept { return error == D3D11DeviceOwnerError::none; }
 };
 
 // Owns the device, its immediate context and the surface frames are presented on. Logical UI dimensions, paint
@@ -35,7 +33,7 @@ struct D3D11DeviceOwner {
 };
 
 #if defined(_WIN32)
-static_assert(sizeof(D3D11DeviceOwner) == 88);
+static_assert(sizeof(D3D11DeviceOwner) == 80);
 #endif
 
 // Makes the device (adopting the prestart worker's when there is one), then the surface for `surface`'s window.

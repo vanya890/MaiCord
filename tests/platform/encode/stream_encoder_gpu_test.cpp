@@ -8,6 +8,8 @@
 #include "maicord/core/time.hpp"
 #include "maicord/render/media/video_frame_gpu.hpp"
 #include "maicord/sys/d3d11.hpp"
+#include "../../support/psnr.hpp"
+#include "../../support/stream_decoder_wait.hpp"
 #include "../../support/test_output.hpp"
 
 namespace maicord {
@@ -21,8 +23,6 @@ constexpr u32 kResizedWidth = 960, kResizedHeight = 540;
 constexpr u32 kMaxFps = 60;
 constexpr u64 kFrameUs = 1'000'000 / kMaxFps + 1;
 constexpr u32 kUnits = 160, kUnitBytes = 16u * 1024u * 1024u;
-// PSNR >= 40 dB is MSE <= 255^2 / 10^4.
-constexpr double kMaximumMse = 65025.0 / 10000.0;
 
 struct Unit {
     u32 offset, bytes;
@@ -50,8 +50,7 @@ void on_unit(void* context, const GpuStreamAccessUnit& unit) noexcept {
     auto* c = static_cast<Collector*>(context);
     AcquireSRWLockExclusive(&c->lock);
     if (c->count < kUnits && c->used + unit.data.count <= kUnitBytes) {
-        for (u32 i = 0; i < unit.data.count; ++i)
-            g_unit_bytes[c->used + i] = unit.data.data[i];
+        for (u32 i = 0; i < unit.data.count; ++i) g_unit_bytes[c->used + i] = unit.data.data[i];
         c->units[c->count++] = {c->used, static_cast<u32>(unit.data.count), unit.timestamp_us, unit.rtp_timestamp,
                                 unit.width, unit.height, unit.keyframe};
         c->used += static_cast<u32>(unit.data.count);
@@ -82,11 +81,9 @@ template <typename Done>
 bool wait_until(Done done) noexcept {
     const u64 deadline = clock_monotonic_milliseconds() + 10'000;
     for (;;) {
-        if (done())
-            return true;
+        if (done()) return true;
         const u64 now = clock_monotonic_milliseconds();
-        if (now >= deadline)
-            return false;
+        if (now >= deadline) return false;
         WaitForSingleObject(g_unit_event, static_cast<DWORD>(deadline - now));
     }
 }
@@ -96,7 +93,6 @@ bool wait_units(u32 count) noexcept {
     return wait_until([count]() noexcept { return unit_count() >= count; });
 }
 
-// The time of the newest unit.
 u64 last_unit_time() noexcept {
     AcquireSRWLockShared(&g_collector.lock);
     const u64 time = g_collector.count ? g_collector.units[g_collector.count - 1].timestamp_us : 0;
@@ -121,8 +117,7 @@ u64 next_timestamp(u64 last) noexcept {
     const Clock clock = clock_initialize();
     for (;;) {
         const u64 now = clock_microseconds(clock, 0, clock_now());
-        if (now >= last + kFrameUs)
-            return now;
+        if (now >= last + kFrameUs) return now;
         Sleep(1);
     }
 }
@@ -157,33 +152,6 @@ void fill(u32 index) noexcept {
             source_pixel(index, x, y, g_pixels + (u64{y} * kWidth + x) * 4);
 }
 
-double natural_log(double x) noexcept {
-    i32 exponent = 0;
-    while (x >= 2) {
-        x *= 0.5;
-        ++exponent;
-    }
-    while (x < 1) {
-        x *= 2;
-        --exponent;
-    }
-    const double y = (x - 1) / (x + 1), y2 = y * y;
-    double sum = 0, term = y;
-    for (u32 k = 1; k < 60; k += 2) {
-        sum += term / k;
-        term *= y2;
-    }
-    return 2 * sum + exponent * 0.6931471805599453;
-}
-
-// Centi-decibels (4000 is 40 dB).
-u64 psnr_centi(double mse) noexcept {
-    if (mse <= 0)
-        return 99'99;
-    const double db = 10 * natural_log(65025.0 / mse) / natural_log(10.0);
-    return db <= 0 ? 0 : static_cast<u64>(db * 100);
-}
-
 const char* codec_name(GpuStreamCodec codec) noexcept {
     return codec == GpuStreamCodec::h264 ? "h264" : codec == GpuStreamCodec::h265 ? "h265" : "av1";
 }
@@ -212,8 +180,7 @@ void on_frame(void* context, u32, const GpuStreamFrame& frame) noexcept {
         return; // The reconfigured pictures are checked for decoding only.
     u32 index = kUnits;
     for (u32 i = 0; i < d->units; ++i)
-        if (d->rtp[i] == frame.rtp_timestamp)
-            index = d->picture[i];
+        if (d->rtp[i] == frame.rtp_timestamp) index = d->picture[i];
     ID3D11DeviceContext1* context1 = nullptr;
     if (index == kUnits ||
         FAILED(d->context->QueryInterface(__uuidof(ID3D11DeviceContext1), reinterpret_cast<void**>(&context1)))) {
@@ -246,8 +213,7 @@ void on_frame(void* context, u32, const GpuStreamFrame& frame) noexcept {
     }
     d->context->Unmap(d->staging, 0);
     const double mse = sum / (3.0 * kWidth * kHeight);
-    if (mse > d->worst_mse)
-        d->worst_mse = mse;
+    if (mse > d->worst_mse) d->worst_mse = mse;
     ++d->measured;
 }
 
@@ -312,8 +278,7 @@ int run_codec(ID3D11Device* device, ID3D11DeviceContext* context, GpuStreamCodec
     u64 taken_time[kUnits]{};
     u32 taken_picture[kUnits]{}, taken = 0;
     const auto take = [&](ID3D11Texture2D* texture, u32 picture, u64 time) noexcept {
-        if (!gpu_stream_encoder_submit(encoder, {texture, kWidth, kHeight, time, false}))
-            return false;
+        if (!gpu_stream_encoder_submit(encoder, {texture, kWidth, kHeight, time, false})) return false;
         taken_time[taken] = time;
         taken_picture[taken++] = picture;
         return true;
@@ -321,7 +286,7 @@ int run_codec(ID3D11Device* device, ID3D11DeviceContext* context, GpuStreamCodec
     // The unit count before each keyframe request, hold release and size change: the unit after it is a keyframe.
     u32 key_after[4]{}, keys = 0;
     u64 timestamp = 0;
-    for (u32 i = 0; encoder && i < kFrames; ++i) {
+    for (u32 i = 0; i < kFrames; ++i) {
         fill(i);
         context->UpdateSubresource(sources[i & 1], 0, nullptr, g_pixels, kWidth * 4, 0);
         if (i == kKeyframeAt) {
@@ -335,13 +300,12 @@ int run_codec(ID3D11Device* device, ID3D11DeviceContext* context, GpuStreamCodec
         test_check(&failures, take(sources[i & 1], i, timestamp), "every picture is taken");
         test_check(&failures, wait_unit_at(timestamp), "every picture becomes a unit");
     }
-    // Faster than max_fps: refused without a unit.
-    if (encoder && full)
+    if (full)
         test_check(&failures, !gpu_stream_encoder_submit(encoder, {source, kWidth, kHeight, timestamp + kFrameUs / 2, false}),
                    "a picture faster than max_fps is dropped");
     // A still capture: once a frame interval passed without a picture, a keyframe request encodes the newest picture
     // again at once.
-    if (encoder && full) {
+    if (full) {
         Sleep(110); // at least the encoder's still-capture threshold of 100 ms
         key_after[keys++] = unit_count();
         gpu_stream_encoder_request_keyframe(encoder);
@@ -350,7 +314,7 @@ int run_codec(ID3D11Device* device, ID3D11DeviceContext* context, GpuStreamCodec
     // Held (nobody watches): a picture is still taken and converted, but nothing is encoded until the release, which
     // encodes it as a keyframe at once.
     u32 held = kUnits;
-    if (encoder && full && unit_count()) {
+    if (full && unit_count()) {
         gpu_stream_encoder_hold(encoder, true);
         const u32 before_hold = unit_count();
         timestamp = next_timestamp(last_unit_time());
@@ -364,7 +328,7 @@ int run_codec(ID3D11Device* device, ID3D11DeviceContext* context, GpuStreamCodec
     }
     GpuVideoFrame preview{};
     u32 preview_sequence = 0;
-    if (encoder && gpu_stream_encoder_preview(encoder, &preview, &preview_sequence)) {
+    if (gpu_stream_encoder_preview(encoder, &preview, &preview_sequence)) {
         test_check(&failures, preview_sequence != 0, "the preview carries a picture sequence");
         test_check(&failures, preview.texture && preview.luma && preview.chroma && preview.width == kWidth &&
                                   preview.height == kHeight && preview.bt709 && !preview.full_range,
@@ -378,9 +342,8 @@ int run_codec(ID3D11Device* device, ID3D11DeviceContext* context, GpuStreamCodec
     // Another extent: the stream restarts with a keyframe at it.
     const u32 before_reconfiguration = unit_count();
     // The repeated picture was stamped when it was repeated: later pictures follow it.
-    if (unit_count())
-        timestamp = last_unit_time();
-    if (encoder && full) {
+    if (unit_count()) timestamp = last_unit_time();
+    if (full) {
         gpu_stream_encoder_configure(encoder, {kResizedWidth, kResizedHeight, kMaxFps, kBitrate / 2});
         timestamp = next_timestamp(timestamp);
         key_after[keys++] = before_reconfiguration;
@@ -392,7 +355,6 @@ int run_codec(ID3D11Device* device, ID3D11DeviceContext* context, GpuStreamCodec
         test_write_metric("submitted: ", stats.submitted);
         test_write_metric("dropped: ", stats.dropped);
         test_write_metric("encoded: ", stats.encoded);
-        test_write_metric("reconfigurations: ", stats.reconfigurations);
         test_write_metric("failure: ", stats.failure);
     }
     gpu_stream_encoder_destroy(encoder);
@@ -408,8 +370,7 @@ int run_codec(ID3D11Device* device, ID3D11DeviceContext* context, GpuStreamCodec
     bool known = true;
     for (u32 i = 0; i < c.count; ++i) {
         u32 k = 0;
-        while (k < taken && taken_time[k] < c.units[i].timestamp_us)
-            ++k;
+        while (k < taken && taken_time[k] < c.units[i].timestamp_us) ++k;
         const bool exact = k < taken && taken_time[k] == c.units[i].timestamp_us;
         repeats += exact ? 0u : 1u;
         known = known && (exact || k);
@@ -417,19 +378,17 @@ int run_codec(ID3D11Device* device, ID3D11DeviceContext* context, GpuStreamCodec
     }
     for (u32 k = 0; k < taken; ++k) {
         bool seen = false;
-        for (u32 i = 0; i < c.count && !seen; ++i)
-            seen = c.units[i].timestamp_us == taken_time[k];
+        for (u32 i = 0; i < c.count && !seen; ++i) seen = c.units[i].timestamp_us == taken_time[k];
         missing += seen || k == held ? 0u : 1u;
     }
     test_check(&failures, !c.ended && !c.overflow && known && !missing && repeats <= keys &&
-                              stats.encoded == c.count && stats.reconfigurations == (full ? 1u : 0u) && !stats.failure,
+                              stats.encoded == c.count && !stats.failure,
                "the unit count and statistics");
     for (u32 i = 0; i < c.count; ++i) {
         const Unit& unit = c.units[i];
         const bool reconfigured = i >= before_reconfiguration;
         bool must_key = i == 0;
-        for (u32 k = 0; k < keys; ++k)
-            must_key = must_key || i == key_after[k];
+        for (u32 k = 0; k < keys; ++k) must_key = must_key || i == key_after[k];
         test_check(&failures, !must_key || unit.keyframe, "keyframes where they were asked for");
         test_check(&failures, unit.width == (reconfigured ? kResizedWidth : kWidth) &&
                                   unit.height == (reconfigured ? kResizedHeight : kHeight),
@@ -461,19 +420,20 @@ int run_codec(ID3D11Device* device, ID3D11DeviceContext* context, GpuStreamCodec
     }
     GpuStreamDecoder* decoder =
         decode_create(&decode)
-            ? gpu_stream_decoder_create({device, 0xE0, {&decode, on_frame, on_keyframe}, codec, true})
+            ? gpu_stream_decoder_create({device, 0xE0, {&decode, on_frame, on_keyframe}, codec})
             : nullptr;
     test_check(&failures, decoder != nullptr, "MaiCord's decoder opens the stream");
     for (u32 i = 0; decoder && i < c.count; ++i)
-        gpu_stream_decoder_push(decoder, {g_unit_bytes + c.units[i].offset, c.units[i].bytes},
-                                c.units[i].rtp_timestamp);
+        test_stream_push(decoder, {g_unit_bytes + c.units[i].offset, c.units[i].bytes}, c.units[i].rtp_timestamp);
+    if (decoder) test_stream_presented(decoder, c.count);
     gpu_stream_decoder_destroy(decoder);
     decode_release(&decode);
     test_check(&failures, decode.frames == c.count && decode.measured == before_reconfiguration && !decode.failures,
                "every unit decodes");
-    test_check(&failures, decode.worst_mse <= kMaximumMse, "every picture reaches 40 dB PSNR");
+    const double worst_db = psnr_db(decode.worst_mse, 1);
+    test_check(&failures, worst_db >= 40, "every picture reaches 40 dB PSNR");
     test_write_text(codec_name(codec));
-    test_write_metric(" worst picture PSNR (centi-dB): ", psnr_centi(decode.worst_mse));
+    test_write_metric(" worst picture PSNR (centi-dB): ", static_cast<u64>(worst_db * 100));
     test_write_text(codec_name(codec));
     test_write_metric(" bytes per picture: ", c.count ? c.used / c.count : 0);
     return failures ? 1 : 0;
@@ -496,8 +456,7 @@ int run_stream(ID3D11Device* device, ID3D11DeviceContext* context, GpuStreamCode
     desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
     desc.Usage = D3D11_USAGE_DEFAULT;
     desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-    if (FAILED(device->CreateTexture2D(&desc, nullptr, &source)))
-        return 1;
+    if (FAILED(device->CreateTexture2D(&desc, nullptr, &source))) return 1;
     GpuStreamEncoder* encoder = gpu_stream_encoder_create(
         {device, codec, {kWidth, kHeight, 30, kBitrate}, {&g_collector, on_unit, on_ended}});
     if (!encoder) {
@@ -510,15 +469,14 @@ int run_stream(ID3D11Device* device, ID3D11DeviceContext* context, GpuStreamCode
     u64 timestamp = first;
     u32 accepted = 0, checkpoint_units = 0, previous_sequence = 0;
     bool grows = true, previews = true;
-    for (u32 i = 0; encoder && i < kStreamFrames; ++i, timestamp += kStreamInterval) {
+    for (u32 i = 0; i < kStreamFrames; ++i, timestamp += kStreamInterval) {
         const u32 shade = 16 + (i * 7) % 200;
         for (u32 p = 0; p < kWidth * kHeight; ++p)
             pixels[p] = 0xFF000000u | (shade << 16) | ((shade + p % 32) << 8) | (255 - shade);
         context->UpdateSubresource(source, 0, nullptr, g_pixels, kWidth * 4, 0);
         accepted += gpu_stream_encoder_submit(encoder, {source, kWidth, kHeight, timestamp, false});
         Sleep(10);
-        if ((i + 1) % kSegment)
-            continue;
+        if ((i + 1) % kSegment) continue;
         // Every segment of the run has produced a unit and a new preview picture.
         grows = wait_units(checkpoint_units + 1) && grows;
         checkpoint_units = unit_count();
@@ -571,8 +529,7 @@ int run_stream(ID3D11Device* device, ID3D11DeviceContext* context, GpuStreamCode
 u32 wanted_codecs() noexcept {
     wchar_t text[8]{};
     const DWORD length = GetEnvironmentVariableW(L"MAICORD_STREAM_ENCODER_CODEC", text, 8);
-    if (!length || length >= 8)
-        return 7;
+    if (!length || length >= 8) return 7;
     return text[0] == L'a' ? 4u : text[1] == L'2' && text[3] == L'5' ? 2u : 1u;
 }
 
@@ -609,8 +566,7 @@ int run(ID3D11Device* device, ID3D11DeviceContext* context) noexcept {
 extern "C" __declspec(noreturn) void WINAPI maicord_stream_encoder_gpu_tests_entry() noexcept {
     using namespace maicord;
     g_unit_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    if (!g_unit_event)
-        ExitProcess(1);
+    if (!g_unit_event) maicord::test_process_exit(1);
     ID3D11Device* device = nullptr;
     ID3D11DeviceContext* context = nullptr;
     constexpr D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
@@ -618,7 +574,7 @@ extern "C" __declspec(noreturn) void WINAPI maicord_stream_encoder_gpu_tests_ent
                                  D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, 2,
                                  D3D11_SDK_VERSION, &device, nullptr, &context))) {
         test_write_line("stream encoder gpu: no hardware D3D11 video device; skipped");
-        ExitProcess(0);
+        maicord::test_process_exit(0);
     }
     ID3D11Multithread* multithread = nullptr;
     if (SUCCEEDED(context->QueryInterface(__uuidof(ID3D11Multithread), reinterpret_cast<void**>(&multithread)))) {

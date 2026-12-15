@@ -8,7 +8,7 @@
 
 namespace maicord {
 struct MessageProfileHit;
-} // namespace maicord
+}
 
 namespace maicord::app_detail {
 
@@ -39,7 +39,6 @@ bool handle_navigation_click(const WindowEvent& event) noexcept;
 bool activate_navigation_press(const WindowEvent& event) noexcept;
 // A middle press on a channel or conversation row opens it as a background tab (title bar tabs on).
 bool application_navigation_middle_click(const WindowEvent& event) noexcept;
-// Moves the selection for a registry navigation shortcut (Alt+arrows and friends).
 bool handle_navigation_shortcut(NavigationShortcut shortcut) noexcept;
 bool activate_focused_navigation() noexcept;
 // Frame time: turns the chevron of the category collapsed or expanded last (100 ms linear, the official
@@ -55,10 +54,10 @@ MessageProfileHit application_message_profile_hit_test(float x, float y) noexcep
 // A point that opens a popout on a click: an author, a reply's author, a server tag chip or the slash command chip
 // of a "<user> used <command>" header.
 bool application_message_popout_target(float x, float y) noexcept;
-bool handle_content_hover(const WindowEvent& event) noexcept;
+void handle_content_hover(const WindowEvent& event) noexcept;
 // Message pane targets a click would activate: inline players, polls, image
 // previews, replies, file cards and declared rich buttons. False defers to
 // links, author names and selectable text.
 bool application_message_content_cursor(float x, float y, UiCursor* cursor) noexcept;
 
-} // namespace maicord::app_detail
+}

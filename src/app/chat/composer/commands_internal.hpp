@@ -5,6 +5,10 @@
 #include "composer.hpp"
 #include "maicord/protocol/messages/application_commands.hpp"
 #include "plugin_commands.hpp"
+#include "../../account/account_presentation.hpp"
+#if defined(MAICORD_TOUCH_SHELL)
+#include "../../shell/touch_layout.hpp"
+#endif
 
 namespace maicord::app_detail {
 namespace commands_detail {}
@@ -27,12 +31,19 @@ constexpr u32 no_row = ~0u;
 // The query results' size cap and the scroll-spy's lead.
 constexpr u32 query_limit = 20;
 constexpr float spy_lead = 20;
-// While an index loads, discovery shows seven placeholder rows and query results three.
 constexpr u32 discovery_placeholder_rows = 7, query_placeholder_rows = 3;
+// Where the picker lies: the window, on a touch screen clear of the system bars and the keyboard.
+inline UiRect commands_viewport() noexcept {
+#if defined(MAICORD_TOUCH_SHELL)
+    return application_touch_safe_dips();
+#else
+    return application_viewport_dips();
+#endif
+}
 // The local command message ("<user> used <command>") while
 // the interaction is sent, created, and when it fails.
 constexpr auto echo_sending = utf8_literal("Sending command...");
-constexpr auto echo_no_response = utf8_literal("The application did not respond");
+constexpr auto echo_no_response = utf8_literal("The app sent no reply");
 constexpr auto echo_failed = utf8_literal("This interaction failed");
 // A failure reported this long after sending reads as no response.
 constexpr u64 echo_response_window_ms = 3000;
@@ -103,7 +114,6 @@ struct Commands {
     u32 focused_revision;
     // The selected command's list content (title gaps included, without its bottom inset).
     float list_height;
-    // The composer's option bar text (scenes copy it).
     char bar_name[128], bar_detail[1024];
     // The app shake of a refused send: its start, next frame, frame count,
     // horizontal direction and random state.
@@ -135,7 +145,6 @@ struct Commands {
     char labels[32][512], details[32][1024], payload[65536];
     u32 payload_bytes;
     u64 nonce, send_application, send_channel, send_guild;
-    // A context menu wants the index loaded.
     bool context_wanted;
     // A built-in text command rewrote the draft at this revision; it sends as
     // an ordinary message (with "tts" for /tts while the draft is unchanged).
@@ -164,23 +173,19 @@ constexpr u64 frecency_save_delay_ms = 5000, frecency_retry_ms = 30000;
 struct Frecency {
     CommandFrecencyEntry entries[kCommandFrecencyMaximumEntries];
     CommandFrecencyUse pending[frecency_pending_uses];
-    u32 count, data_version, pending_count, sent_pending;
-    u64 revision, save_due, retry_after;
+    u32 count, pending_count, sent_pending;
+    // The revision of the settings-proto/2 copy the entries were read from.
+    u64 settings_revision, save_due, retry_after;
     // The profile whose unsaved uses were read from disk.
     u64 store_profile;
-    bool loaded, fetching, saving, store_read;
-    u8 scratch[64 * 1024];
-    u8 json[96 * 1024];
+    bool loaded, store_read;
 };
 
 extern Frecency* frecency;
 Frecency* ensure_frecency() noexcept;
-bool frecency_current() noexcept;
 void frecency_track(const ApplicationCommand& command, u64 guild) noexcept;
-bool frecency_install(Utf8View body, u32 confirmed) noexcept;
-bool frecency_ready() noexcept;
-bool frecency_fetch_due(u64 now) noexcept;
-bool frecency_save_due(u64 now) noexcept;
+bool frecency_read(u32 confirmed) noexcept;
+void frecency_schedule() noexcept;
 const CommandFrecencyEntry* frecency_entry(const ApplicationCommand& command, u64 guild) noexcept;
 i32 frequently_score(const ApplicationCommand& command, u64 guild) noexcept;
 void advance_channel_index_epoch(Commands& c) noexcept;
@@ -195,8 +200,6 @@ void close_popup() noexcept;
 void hide_popup() noexcept;
 const CommandApplication* find_app(const CommandIndex& source, u64 id) noexcept;
 Utf8View section_name(const CommandApplication& app) noexcept;
-bool starts_with_ignore_case(const Utf8View& text, const Utf8View& prefix) noexcept;
-bool fuzzy_ignore_case(Utf8View needle, Utf8View text) noexcept;
 i32 compare_names(Utf8View a, Utf8View b) noexcept;
 
 // The query text: before the word ahead of a
@@ -236,7 +239,6 @@ u32 typed_options(const Utf8View& input, Slice<CommandArgumentSpan> spans) noexc
 u32 chip_at(const CommandArgumentSpan* spans, u32 count, u32 caret) noexcept;
 // The typed span of an option slot, or null.
 const CommandArgumentSpan* slot_span(const CommandArgumentSpan* spans, u32 count, u32 slot) noexcept;
-bool option_end_at(const Utf8View& input, u32 at) noexcept;
 Utf8View caret_word(Utf8View input, u32 caret) noexcept;
 ConstSlice<CommandAcceptedChoice> accepted_choices() noexcept;
 void check_options(const CommandArgumentSpan* spans, u32 count, u32 active_slot, bool validate_all,
@@ -244,7 +246,6 @@ void check_options(const CommandArgumentSpan* spans, u32 count, u32 active_slot,
 void reset_option_states(Commands& c) noexcept;
 void update_focus(Utf8View input) noexcept;
 bool autocomplete_enabled() noexcept;
-u64 next_nonce() noexcept;
 Utf8View focused_query() noexcept;
 float list_item_height(const PopupItem& item) noexcept;
 bool render_command(const UiLayoutNode& surface) noexcept;
@@ -270,7 +271,7 @@ bool find_entry(u64 application_id, u64 command_id, Utf8View name, Entry* output
 bool has_attachment_option(const CommandIndex& index, const ApplicationCommand& command) noexcept;
 bool commands_permitted(const Commands& c) noexcept;
 void resolve_wanted(const Utf8View& input) noexcept;
-bool select_typed(Utf8View input) noexcept;
+void select_typed(Utf8View input) noexcept;
 MessageComposerResult normalize_markers(Utf8View input, bool command) noexcept;
 MessageComposerResult chip_single_option(const Utf8View& input, u32 typed) noexcept;
 MessageComposerResult set_up_command() noexcept;
@@ -278,7 +279,6 @@ MessageComposerResult select_chip(const CommandArgumentSpan& span) noexcept;
 void shake_app() noexcept;
 void shake_step(u64 now) noexcept;
 bool send_check(bool* blocked) noexcept;
-bool command_in_draft() noexcept;
 
-} // namespace commands_detail
-} // namespace maicord::app_detail
+}
+}

@@ -13,27 +13,22 @@ MessageCreateWriteResult error(MessageCreateWriteError value) noexcept {
 
 MessageCreateWriteResult write_message_create_target(u64 channel_id,
                                                      Slice<u8> output) noexcept {
-    if (channel_id == 0) {
-        return error(MessageCreateWriteError::invalid_input);
-    }
+    if (channel_id == 0) return error(MessageCreateWriteError::invalid_input);
     ProtocolWriter writer{output, 0};
-    if (!protocol_write(&writer, "/api/v9/channels/", channel_id, "/messages")) {
+    if (!protocol_write(&writer, "/api/v9/channels/", channel_id, "/messages"))
         return error(MessageCreateWriteError::output_too_small);
-    }
     return MessageCreateWriteResult{writer.used, MessageCreateWriteError::none};
 }
 
 MessageCreateWriteResult write_message_create_body(Utf8View content, u64 nonce,
     u64 channel_id, u64 reply_message_id, ConstSlice<UploadedAttachment> attachments,
     ConstSlice<u64> sticker_ids, Slice<u8> output, bool mention_reply_author, u32 flags) noexcept {
-    if (!output.data || (!content.data && content.bytes) || (!content.bytes && !attachments.count && !sticker_ids.count) ||
+    if (!output.data || (!content.bytes && !attachments.count && !sticker_ids.count) ||
         (flags & ~(kMessageFlagSuppressNotifications | kMessageFlagVoiceMessage | kMessageCreateTts)) != 0 ||
         content.bytes > kMessageCreateMaximumContentBytes || nonce == 0 ||
         ((channel_id == 0) != (reply_message_id == 0)) ||
-        attachments.count > kAttachmentUploadMaximumCount || (!attachments.data && attachments.count) ||
-        sticker_ids.count > kMessageCreateMaximumStickerCount || (!sticker_ids.data && sticker_ids.count)) {
+        attachments.count > kAttachmentUploadMaximumCount || sticker_ids.count > kMessageCreateMaximumStickerCount)
         return error(MessageCreateWriteError::invalid_input);
-    }
     for (u32 i = 0; i < sticker_ids.count; ++i) {
         if (!sticker_ids[i]) return error(MessageCreateWriteError::invalid_input);
         for (u32 j = 0; j < i; ++j)
@@ -50,13 +45,10 @@ MessageCreateWriteResult write_message_create_body(Utf8View content, u64 nonce,
         for (u32 j = 0; j < i; ++j)
             if (attachments[i].id == attachments[j].id) return error(MessageCreateWriteError::invalid_input);
     }
-    if (content.bytes && !utf8_validate(content).valid) {
-        return error(MessageCreateWriteError::invalid_utf8);
-    }
+    if (content.bytes && !utf8_validate(content).valid) return error(MessageCreateWriteError::invalid_utf8);
     ProtocolWriter writer{output, 0};
-    if (!protocol_write(&writer, "{\"content\":", json_text(content), ",\"nonce\":", snowflake_text(nonce))) {
+    if (!protocol_write(&writer, "{\"content\":", json_text(content), ",\"nonce\":", snowflake_text(nonce)))
         return error(MessageCreateWriteError::output_too_small);
-    }
     if (reply_message_id != 0 &&
         !protocol_write(&writer, ",\"message_reference\":{\"type\":0,\"message_id\":", snowflake_text(reply_message_id),
                         ",\"channel_id\":", snowflake_text(channel_id),
@@ -66,9 +58,8 @@ MessageCreateWriteResult write_message_create_body(Utf8View content, u64 nonce,
         return error(MessageCreateWriteError::output_too_small);
     }
     if (!protocol_write(&writer, (flags & kMessageCreateTts) ? ",\"tts\":true,\"flags\":" : ",\"tts\":false,\"flags\":",
-                        flags & ~kMessageCreateTts)) {
+                        flags & ~kMessageCreateTts))
         return error(MessageCreateWriteError::output_too_small);
-    }
     if (attachments.count) {
         if (!protocol_write(&writer, ",\"attachments\":"))
             return error(MessageCreateWriteError::output_too_small);
@@ -84,8 +75,7 @@ MessageCreateWriteResult write_message_create_body(Utf8View content, u64 nonce,
             if ((i && !protocol_write(&writer, ',')) || !protocol_write(&writer, snowflake_text(sticker_ids[i])))
                 return error(MessageCreateWriteError::output_too_small);
         }
-        if (!protocol_write(&writer, ']'))
-            return error(MessageCreateWriteError::output_too_small);
+        if (!protocol_write(&writer, ']')) return error(MessageCreateWriteError::output_too_small);
     }
     // Desktop has no mobile-network classification to supply.
     if (!protocol_write(&writer, ",\"mobile_network_type\":\"unknown\",\"enforce_nonce\":true}")) return error(MessageCreateWriteError::output_too_small);
@@ -111,8 +101,7 @@ bool message_silent_prefix(Utf8View content, Utf8View* remainder) noexcept {
 
 namespace {
 bool poll_text_valid(const Utf8View& text, u32 maximum_codepoints) noexcept {
-    if (!text.data || !text.bytes || text.bytes > maximum_codepoints * 4)
-        return false;
+    if (!text.bytes || text.bytes > maximum_codepoints * 4) return false;
     const auto validation = utf8_validate(text);
     return validation.valid && validation.codepoints <= maximum_codepoints;
 }
@@ -123,10 +112,8 @@ bool poll_create_valid(const PollCreate& poll) noexcept {
         poll.answer_count < kPollCreateMinimumAnswers || poll.answer_count > kPollCreateMaximumAnswers)
         return false;
     bool duration = false;
-    for (const u16 hours : kPollDurations)
-        duration = duration || hours == poll.duration_hours;
-    if (!duration)
-        return false;
+    for (const u16 hours : kPollDurations) duration = duration || hours == poll.duration_hours;
+    if (!duration) return false;
     for (u32 i = 0; i < poll.answer_count; ++i) {
         const auto& answer = poll.answers[i];
         if (!poll_text_valid(answer.text, kPollAnswerMaximumCodepoints) ||
@@ -140,8 +127,7 @@ bool poll_create_valid(const PollCreate& poll) noexcept {
 
 MessageCreateWriteResult write_message_poll_body(const PollCreate& poll, u64 nonce,
                                                  Slice<u8> output) noexcept {
-    if (!nonce || !poll_create_valid(poll))
-        return error(MessageCreateWriteError::invalid_input);
+    if (!nonce || !poll_create_valid(poll)) return error(MessageCreateWriteError::invalid_input);
     ProtocolWriter writer{output, 0};
     bool ok = protocol_write(&writer, "{\"content\":\"\",\"nonce\":", snowflake_text(nonce),
                              ",\"tts\":false,\"flags\":0,\"poll\":{\"question\":{\"text\":", json_text(poll.question),
@@ -166,12 +152,10 @@ MessageCreateWriteResult write_message_poll_body(const PollCreate& poll, u64 non
 
 MessageCreateWriteResult write_message_forward_body(Utf8View caption, u64 nonce,
     MessageForwardReference source, Slice<u8> output) noexcept {
-    if ((!caption.data && caption.bytes) ||
-        caption.bytes > kMessageCreateMaximumContentBytes || !nonce ||
+    if (caption.bytes > kMessageCreateMaximumContentBytes || !nonce ||
         !message_forward_reference_valid(source))
         return error(MessageCreateWriteError::invalid_input);
-    if (caption.bytes && !utf8_validate(caption).valid)
-        return error(MessageCreateWriteError::invalid_utf8);
+    if (caption.bytes && !utf8_validate(caption).valid) return error(MessageCreateWriteError::invalid_utf8);
     ProtocolWriter writer{output, 0};
     if (!protocol_write(&writer, "{\"content\":", json_text(caption), ",\"nonce\":", snowflake_text(nonce),
                         ",\"message_reference\":{\"type\":1,\"message_id\":", snowflake_text(source.message_id),

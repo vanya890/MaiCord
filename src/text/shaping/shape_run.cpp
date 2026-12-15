@@ -21,9 +21,9 @@ bool holds_joiner(const SfntShapePlan& plan,const SfntGlyphSummary& glyphs) noex
 // GPOS skips: ZWNJ always, ZWJ unless the root's feature is F_MANUAL_ZWJ, and both in context.
 }
 SfntStatus shape_position_prepared(const SfntShapePlan& plan,SfntGlyphView glyphs,const SfntGlyphSummary& glyph_bounds,const SfntGlyphSummary& mark_bounds,
-    u32 targets,float em,bool rtl,const SfntShapeStorage& s,SfntShapeRunResult* result,SfntShapeLimits limits,u64& work,bool defer_output,bool joined) noexcept {
+    u32 targets,float em,bool rtl,const SfntShapeStorage& s,SfntShapeRunResult* result,SfntShapeLimits limits,u64& work,bool joined) noexcept {
     const u32 count=sfnt_glyph_count(glyphs);SfntStatus status=SfntStatus::ok;ProgramCopy<SfntGposProgram> copy;
-    for(u32 index=0;index<plan.positioning_roots.count;++index){const u16 root=plan.positioning_roots[index];SfntGposExecutionResult execution{};
+    for(u32 index=0;index<plan.positioning_roots.count;++index){const u16 root=plan.positioning_roots[index];SfntGposExecutionResult execution; // the lookup resets it
         // The first successful root validates the whole run. GPOS cannot edit glyph
         // IDs, classes, nominal metrics or component/source associations, and
         // successful position writes stay finite, so later disjoint roots need only
@@ -39,22 +39,20 @@ SfntStatus shape_position_prepared(const SfntShapePlan& plan,SfntGlyphView glyph
         const SfntGposProgram* program=plan.positioning;
         if(joined)[[unlikely]]program=joined_program(copy.program,*plan.positioning,plan,static_cast<u8>(((sfnt_manual_joiners(plan.positioning_manual,root)&1u)?0u:sfnt_joiner_input_zwj)|
             sfnt_joiner_input_zwnj|sfnt_joiner_context_zwj|sfnt_joiner_context_zwnj));
-        const auto execute=index?sfnt_gpos_execute_validated_lookup:sfnt_gpos_execute_program_lookup;
-        status=execute(*program,root,glyphs,{s.flags.data,count},
+        const auto execute=[&](auto lookup_execute) noexcept {return lookup_execute(*program,root,glyphs,{s.flags.data,count},
             {s.associations.data,count},{s.targets.data,targets},{s.positions.data,count},0,count,rtl,plan.position_instance,
-            SfntComponentAnchorPolicy::skip_missing,s.positioning,
-            {work,limits.match_work},&execution);
-        result->lookup_operations+=execution.operations;result->position_matches+=execution.matches;
+            SfntComponentAnchorPolicy::skip_missing,s.positioning,{work,limits.match_work},&execution);};
+        status=index?execute(sfnt_gpos_execute_validated_lookup):execute(sfnt_gpos_execute_program_lookup);
+        result->lookup_operations+=execution.operations;
         work-=execution.operations;if(status!=SfntStatus::ok)return status;
     }
     if(plan.legacy_kern.count){u64 left=work;status=sfnt_legacy_kern_apply(plan.legacy_kern,glyphs,{s.flags.data,count},{s.positions.data,count},rtl,&left);
         result->lookup_operations+=work-left;work=left;if(status!=SfntStatus::ok)return status;}
-    if(!defer_output)status=sfnt_position_finalize({s.positions.data,count},{s.flags.data,count},em,plan.units_per_em,{s.placements.data,count},limits.stage_work,plan.retain_zero_positioning);
-    return status;
+    return sfnt_position_finalize({s.positions.data,count},{s.flags.data,count},em,plan.units_per_em,{s.placements.data,count},limits.stage_work,plan.retain_zero_positioning);
 }
 SfntStatus sfnt_shape_run(const SfntShapePlan& plan,ConstSlice<SfntClusterGlyph> input,
     u32 units,ConstSlice<u32> boundaries,bool rtl,float em,const SfntShapeStorage& s,
-    SfntShapeRunResult* result,SfntShapeLimits limits,ConstSlice<SfntLookupStep> steps,ConstSlice<u32> input_order,SfntShapeGlyphPolicy policy,const SfntShapeInputPolicy* initial,const SfntShapeStagePolicy* stages,bool defer_output) noexcept {
+    SfntShapeRunResult* result,SfntShapeLimits limits,ConstSlice<SfntLookupStep> steps,ConstSlice<u32> input_order,SfntShapeGlyphPolicy policy,SfntShapeInputPolicy initial,const SfntShapeStagePolicy* stages) noexcept {
     reset_value(result);
     if(!filled(input)||!filled(boundaries)||!filled(steps)||!filled(input_order)||!filled(plan.substitution_roots)||!filled(plan.positioning_roots)||
        !filled(s.glyphs)||!filled(s.components)||!filled(s.cluster_bits)||!filled(s.character_glyphs)||
@@ -89,8 +87,8 @@ SfntStatus sfnt_shape_run(const SfntShapePlan& plan,ConstSlice<SfntClusterGlyph>
     status=sfnt_glyph_buffer_open({reinterpret_cast<u8*>(s.glyphs.data),s.glyphs.count*static_cast<u32>(sizeof(SfntComponentGlyph))},
         sizeof(SfntComponentGlyph),input.count,&buffer);
     if(status!=SfntStatus::ok)return status;
-    if(initial){if(!initial->prepare)return SfntStatus::invalid_input;
-        status=initial->prepare(initial->context,&buffer,&clusters,&forest,s.substitutions,limits.stage_work);if(status!=SfntStatus::ok)return status;
+    if(initial){
+        status=initial(&buffer,&forest,limits.stage_work);if(status!=SfntStatus::ok)return status;
         const auto prepared=sfnt_glyph_buffer_view(buffer);const u32 count=sfnt_glyph_count(prepared);if(count>limits.stage_work)return SfntStatus::resource_limit;
         reset_value(&substitution);
         for(u32 i=0;i<count;++i)sfnt_glyph_summary_add(substitution,sfnt_glyph_at(prepared,i).glyph);
@@ -102,7 +100,7 @@ SfntStatus sfnt_shape_run(const SfntShapePlan& plan,ConstSlice<SfntClusterGlyph>
         while(next_stage<=last){
             if(!work)return SfntStatus::resource_limit;--work;++result->lookup_operations;
             const u64 available=minimum(work,static_cast<u64>(limits.stage_work));u64 used=0;
-            const auto prepared=stages->prepare(stages->context,next_stage++,&buffer,&clusters,&forest,s.substitutions,available,&used);
+            const auto prepared=stages->prepare(stages->context,next_stage++,&buffer,&forest,available,&used);
             if(used>available)return SfntStatus::invalid_input;
             work-=used;result->lookup_operations+=used;if(prepared!=SfntStatus::ok)return prepared;
         }
@@ -134,7 +132,7 @@ SfntStatus sfnt_shape_run(const SfntShapePlan& plan,ConstSlice<SfntClusterGlyph>
         const SfntGsubProgram* program=plan.substitutions;
         if(joined)[[unlikely]]{const u32 manual=sfnt_manual_joiners(plan.substitution_manual,root);
             program=joined_program(copy.program,*plan.substitutions,plan,static_cast<u8>(((manual&1u)?0u:sfnt_joiner_input_zwj)|sfnt_joiner_context_zwj|((manual&2u)?0u:sfnt_joiner_context_zwnj)));}
-        SfntGsubExecutionResult execution{};
+        SfntGsubExecutionResult execution; // the lookup resets it
         const u32 end=sfnt_glyph_count(sfnt_glyph_buffer_view(buffer));const u8 mask=steps.count?steps[index].feature_mask:0;
         // Single-glyph inputs (types 1, 2, 3 and 8) cannot cross a cluster, so only ligature and contextual
         // lookups need the initial clusters as segments (validated by the cluster map).
@@ -142,7 +140,7 @@ SfntStatus sfnt_shape_run(const SfntShapePlan& plan,ConstSlice<SfntClusterGlyph>
         if(scoped&&((stages->per_cluster[index>>6]>>(index&63))&1)&&prepared->type>=4&&prepared->type<=6)segments=boundaries;
         status=validated?sfnt_gsub_execute_validated_lookup(*program,*prepared,&buffer,0,end,0,s.substitutions,{work,limits.match_work},&execution,&clusters,&forest,mask,segments):
             sfnt_gsub_execute_lookup(*program,root,&buffer,0,end,0,s.substitutions,{work,limits.match_work},&execution,&clusters,&forest,mask,segments);
-        result->lookup_operations+=execution.operations;result->substitution_edits+=execution.edits;
+        result->lookup_operations+=execution.operations;
         work-=execution.operations;if(status!=SfntStatus::ok)return status;bounds_current=bounds_current&&!execution.edits;validated=true;
         refresh=plan.refresh_substitution_classes&&execution.edits!=0;
     }
@@ -154,14 +152,14 @@ SfntStatus sfnt_shape_run(const SfntShapePlan& plan,ConstSlice<SfntClusterGlyph>
     status=sfnt_glyph_buffer_seek(&buffer,count,limits.stage_work);if(status!=SfntStatus::ok)return status;
     const auto glyphs=sfnt_glyph_buffer_view(buffer);
     if(policy.prepare){status=policy.prepare(policy.context,{s.glyphs.data,count},{s.flags.data,count},limits.stage_work);if(status!=SfntStatus::ok)return status;}
-    if(policy.clusters){status=policy.clusters(policy.context,&clusters,forest,{s.glyphs.data,count},limits.stage_work);if(status!=SfntStatus::ok)return status;}
+    if(policy.clusters){status=policy.clusters(policy.context,&clusters,forest,limits.stage_work);if(status!=SfntStatus::ok)return status;}
     // One pass resolves final classes, lookup summaries, nominal advances,
-    // cluster flags, initial positions and (unless deferred) first glyphs per
-    // source cluster. Work bounds match the separate export/flag passes.
-    if((!defer_output&&static_cast<u64>(units)*2+static_cast<u64>(count)*(clusters.levels*2+3)>limits.stage_work)||
+    // cluster flags, initial positions and first glyphs per source cluster.
+    // Work bounds match the separate export/flag passes.
+    if(static_cast<u64>(units)*2+static_cast<u64>(count)*(clusters.levels*2+3)>limits.stage_work||
        static_cast<u64>(count)*(clusters.levels*2+4)>limits.stage_work)return SfntStatus::resource_limit;
     constexpr u32 absent=0xffffffffu;
-    if(!defer_output)for(u32 i=0;i<units;++i)s.character_glyphs[i]=absent;
+    for(u32 i=0;i<units;++i)s.character_glyphs[i]=absent;
     SfntGlyphSummary glyph_bounds{},mark_bounds{};u64 metric_slots=0;u32 previous=absent,previous_source=absent;
     const bool position_bounds=plan.positioning_roots.count>1;
     const u32 cache_size=plan.cache_advances?(s.targets.count>=64?64u:s.targets.count>=32?32u:0u):0u;
@@ -176,7 +174,7 @@ SfntStatus sfnt_shape_run(const SfntShapePlan& plan,ConstSlice<SfntClusterGlyph>
         const u32 cluster=source==previous_source?previous:source==previous_source+1?(sfnt_cluster_map_starts(clusters,source)?source:previous):
             sfnt_cluster_map_start(clusters,source);
         if(cluster==absent)return SfntStatus::invalid_input;previous_source=source;
-        if(!defer_output&&s.character_glyphs[cluster]==absent)s.character_glyphs[cluster]=i;
+        if(s.character_glyphs[cluster]==absent)s.character_glyphs[cluster]=i;
         if(position_bounds){sfnt_glyph_summary_add(glyph_bounds,glyph.glyph);if(glyph.glyph_class==SfntGlyphClass::mark)sfnt_glyph_summary_add(mark_bounds,glyph.glyph);}
         const u32 slot=glyph.glyph&(cache_size?cache_size-1:0);const u64 bit=1ull<<slot;
         if(cache_size&&(metric_slots&bit)&&s.glyphs[s.targets[slot]].glyph.glyph==glyph.glyph)s.advances[i]=s.advances[s.targets[slot]];
@@ -187,14 +185,14 @@ SfntStatus sfnt_shape_run(const SfntShapePlan& plan,ConstSlice<SfntClusterGlyph>
         s.flags[i]=static_cast<u8>((cluster!=previous?sfnt_position_cluster_start:0)|(zero?sfnt_position_zero_advance:0));previous=cluster;
         s.positions[i]=sfnt_position_nominal(advance,zero);
     }
-    if(!defer_output)for(u32 i=0,glyph=absent;i<units;++i){
+    for(u32 i=0,glyph=absent;i<units;++i){
         if(sfnt_cluster_map_starts(clusters,i))glyph=s.character_glyphs[i];
         if(glyph==absent)return SfntStatus::invalid_input;s.character_glyphs[i]=glyph;
     }
     u32 targets=0;
     status=sfnt_components_export(&forest,glyphs,s.targets,s.associations,&targets,limits.stage_work);
     if(status!=SfntStatus::ok)return status;
-    status=shape_position_prepared(plan,glyphs,glyph_bounds,mark_bounds,targets,em,rtl,s,result,limits,work,defer_output,joined);
+    status=shape_position_prepared(plan,glyphs,glyph_bounds,mark_bounds,targets,em,rtl,s,result,limits,work,joined);
     if(status==SfntStatus::ok){result->glyph_count=count;result->source_units=units;result->target_count=targets;}
     return status;
 }

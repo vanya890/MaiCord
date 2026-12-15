@@ -1,32 +1,39 @@
 #include "maicord/app/account/login/acceptance_record.hpp"
 #include "maicord/app/net/file_persistence.hpp"
-#include "maicord/core/ascii.hpp"
 #include "maicord/core/byte_range.hpp"
 
 #include "maicord/core/win32_kernel.hpp"
+#include "maicord/core/data_path.hpp"
 #include "maicord/os/file.hpp"
 #include "maicord/os/path.hpp"
 
 namespace maicord {
 namespace {
 AcceptanceRecordResult fail(AcceptanceRecordError error, DWORD native = 0) noexcept { return {error, native}; }
-} // namespace
-
-#if defined(_WIN32)
-// A Windows reserved device name (CON, PRN, AUX, NUL, COM0-9, LPT0-9) before any extension.
-static bool acceptance_record_reserved_name(const wchar_t* name, u32 count) noexcept {
-    u32 stem = 0;
-    while (stem < count && name[stem] != L'.') ++stem;
-    const bool numbered = stem == 4 && name[3] >= L'0' && name[3] <= L'9';
-    if (stem != 3 && !numbered)
-        return false;
-    const wchar_t a = ascii_lower(name[0]), b = ascii_lower(name[1]), c = ascii_lower(name[2]);
-    if (numbered)
-        return (a == L'c' && b == L'o' && c == L'm') || (a == L'l' && b == L'p' && c == L't');
-    return (a == L'c' && b == L'o' && c == L'n') || (a == L'p' && b == L'r' && c == L'n') ||
-        (a == L'a' && b == L'u' && c == L'x') || (a == L'n' && b == L'u' && c == L'l');
+#if defined(__ANDROID__)
+// The length of the app's data root (local_data_root) when `path` lies below it, else 0. Android gives the root under
+// /data/user/0, a link the system made to /data/data, which the walk of acceptance_record_ancestors refuses: the walk
+// starts below the root instead, once the root, followed, is a directory. That is checked at the first record of the
+// process and kept, so nothing of it runs at start.
+u32 android_data_root(const wchar_t* path, u32 count) noexcept {
+    static i32 g_followed = -1; // -1 not checked yet, else whether the followed root is a directory
+    wchar_t root[kAcceptanceRecordMaximumPathCharacters + 2];
+    const u32 length = local_data_root(root, kAcceptanceRecordMaximumPathCharacters);
+    if (!length || length >= count || length >= kAcceptanceRecordMaximumPathCharacters || path[length] != kPathSeparator)
+        return 0;
+    for (u32 i = 0; i < length; ++i)
+        if (path[i] != root[i]) return 0;
+    if (g_followed < 0) {
+        // A final separator makes the lookup follow a link.
+        root[length] = kPathSeparator;
+        root[length + 1] = 0;
+        FileKind kind{};
+        g_followed = file_path_kind(root, &kind) && kind == FileKind::directory;
+    }
+    return g_followed ? length : 0;
 }
 #endif
+}
 
 bool acceptance_record_path_valid(const ConstSlice<wchar_t>& path) noexcept {
 #if defined(_WIN32)
@@ -37,7 +44,7 @@ bool acceptance_record_path_valid(const ConstSlice<wchar_t>& path) noexcept {
     for (u32 i = 3; i <= path.count; ++i) {
         if (i == path.count || path[i] == L'\\') {
             if (i == component || path[i - 1] == L'.' || path[i - 1] == L' ' ||
-                acceptance_record_reserved_name(path.data + component, i - component)) return false;
+                path_reserved_device_name({path.data + component, i - component})) return false;
             component = i + 1;
         } else if (path[i] < 32 || path[i] == L'/' || path[i] == L':' || path[i] == L'*' ||
                    path[i] == L'?' || path[i] == L'"' || path[i] == L'<' || path[i] == L'>' || path[i] == L'|') return false;
@@ -78,20 +85,20 @@ AcceptanceRecordResult acceptance_record_ancestors(wchar_t* path, u32 count) noe
 #if defined(_WIN32)
     wchar_t root[4]{path[0], L':', L'\\', 0};
     if (GetDriveTypeW(root) != DRIVE_FIXED) return fail(AcceptanceRecordError::path, ERROR_NOT_SUPPORTED);
-    constexpr wchar_t kSeparator = L'\\';
     constexpr u32 kFirst = 3;
+#elif defined(__ANDROID__)
+    const u32 kFirst = android_data_root(path, count) + 1;
 #else
-    constexpr wchar_t kSeparator = L'/';
     constexpr u32 kFirst = 1;
 #endif
-    for (u32 i = kFirst; i < count; ++i) if (path[i] == kSeparator) {
+    for (u32 i = kFirst; i < count; ++i) if (path[i] == kPathSeparator) {
         path[i] = 0;
-        FileStat stat{};
-        const bool found = file_path_stat(path, &stat);
+        FileKind kind{};
+        const bool found = file_path_kind(path, &kind);
         const u32 native = found ? 0 : thread_last_error();
-        path[i] = kSeparator;
+        path[i] = kPathSeparator;
         if (!found) return fail(AcceptanceRecordError::path, native);
-        if (stat.kind != FileKind::directory) return fail(AcceptanceRecordError::path, ERROR_BAD_PATHNAME);
+        if (kind != FileKind::directory) return fail(AcceptanceRecordError::path, ERROR_BAD_PATHNAME);
     }
     return {};
 }
@@ -153,4 +160,4 @@ AcceptanceRecordResult acceptance_record_lock(const wchar_t* path, u32 count, HA
     return {};
 }
 
-} // namespace maicord
+}

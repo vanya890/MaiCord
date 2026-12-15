@@ -4,19 +4,17 @@
 // instead of through the SDK projection headers (more than a second of
 // front-end time each): objects are opaque and called by vtable slot, and
 // strings go in as HSTRING references held in caller storage.
-// tests/platform/desktop/toast_abi.cpp checks every IID, slot and class name against the SDK
+// tests/platform/sdk_abi.cpp checks every IID, slot and class name against the SDK
 // and the reference layout against combase.
-#include "maicord/core/slice.hpp"
+#include "maicord/core/base.hpp"
 #include "maicord/sys/winrt.hpp"
 
-// RoGetActivationFactory and WindowsDeleteString (maicord/sys/winrt.hpp) are
-// combase.dll exports, imported by name through the import library that
-// cmake/libraries.cmake generates from src/platform/desktop/combase.def.
+// RoGetActivationFactory (maicord/sys/winrt.hpp) is a combase.dll export, imported by name through the import
+// library that rules/windows.txt generates from src/platform/desktop/combase.def.
 
 namespace maicord::toast_abi {
 
-// The HSTRING_HEADER that WindowsCreateStringReference fills. Owned HSTRINGs
-// returned by Windows begin with the same length and text fields.
+// The HSTRING_HEADER that WindowsCreateStringReference fills.
 struct StringHeader {
     u32 flags; // 1: a reference; Windows never copies or frees the text
     u32 length;
@@ -34,19 +32,8 @@ struct StringReference {
     template <usize N>
     explicit StringReference(const wchar_t (&literal)[N]) noexcept : StringReference(literal, N - 1) {
     }
-    HSTRING get() noexcept {
-        return reinterpret_cast<HSTRING>(&header);
-    }
+    HSTRING get() noexcept { return reinterpret_cast<HSTRING>(&header); }
 };
-
-// The text of an HSTRING Windows returned (null is the empty string), valid
-// until the string is deleted.
-inline ConstSlice<wchar_t> string_text(HSTRING string) noexcept {
-    if (!string)
-        return {};
-    const auto* header = reinterpret_cast<const StringHeader*>(string);
-    return {header->text, header->length};
-}
 
 // A COM or Windows Runtime interface pointer.
 struct Object {
@@ -83,8 +70,6 @@ inline constexpr GUID kIidXmlDocumentIO{
     0x6cd0e74e, 0xee65, 0x4489, {0x9e, 0xbf, 0xca, 0x43, 0xe8, 0x7b, 0xa6, 0x37}};
 inline constexpr GUID kIidToastNotification2{
     0x9dfb9fd1, 0x143a, 0x490e, {0x90, 0xbf, 0xb9, 0xfb, 0xa7, 0x13, 0x2d, 0xe7}};
-inline constexpr GUID kIidToastNotificationHistory2{
-    0x3bc3d253, 0x2f31, 0x4092, {0x91, 0x29, 0x8a, 0xd5, 0xab, 0xf0, 0x67, 0xda}};
 inline constexpr GUID kIidToastNotificationFactory{
     0x04124b20, 0x82c6, 0x4229, {0xb1, 0x09, 0xfd, 0x9e, 0xd4, 0x66, 0x2b, 0x53}};
 inline constexpr GUID kIidToastNotificationManagerStatics{
@@ -98,23 +83,13 @@ inline constexpr GUID kIidToastNotificationManagerStatics2{
 inline constexpr u32 kActivateInstance = 6;
 // IXmlDocumentIO::LoadXml(HSTRING)
 inline constexpr u32 kXmlLoad = 6;
-// IXmlDocument::get_DocumentElement(IXmlElement**)
-inline constexpr u32 kXmlDocumentElement = 8;
-// IXmlElement::GetAttribute(HSTRING name, HSTRING* value)
-inline constexpr u32 kXmlGetAttribute = 7;
-// IToastNotification::get_Content(IXmlDocument**)
-inline constexpr u32 kToastContent = 6;
 // IToastNotification2::put_Tag(HSTRING), put_Group(HSTRING)
 inline constexpr u32 kToastPutTag = 6, kToastPutGroup = 8;
-// IVectorView<ToastNotification*>::GetAt(unsigned, IToastNotification**), get_Size(unsigned*)
-inline constexpr u32 kViewGetAt = 6, kViewSize = 7;
 // IToastNotifier::Show(IToastNotification*), get_Setting(NotificationSetting*)
 inline constexpr u32 kNotifierShow = 6, kNotifierSetting = 8;
 // IToastNotificationHistory::RemoveGroupWithId(HSTRING group, HSTRING app_id),
-// RemoveGroupedTagWithId(HSTRING tag, HSTRING group, HSTRING app_id)
-inline constexpr u32 kHistoryRemoveGroup = 7, kHistoryRemoveTag = 8;
-// IToastNotificationHistory2::GetHistoryWithId(HSTRING app_id, IVectorView<ToastNotification*>**)
-inline constexpr u32 kHistoryGetWithId = 7;
+// RemoveGroupedTagWithId(HSTRING tag, HSTRING group, HSTRING app_id), ClearWithId(HSTRING app_id)
+inline constexpr u32 kHistoryRemoveGroup = 7, kHistoryRemoveTag = 8, kHistoryClear = 12;
 // IToastNotificationFactory::CreateToastNotification(IXmlDocument*, IToastNotification**)
 inline constexpr u32 kCreateToast = 6;
 // IToastNotificationManagerStatics::CreateToastNotifierWithId(HSTRING app_id, IToastNotifier**)
@@ -123,8 +98,6 @@ inline constexpr u32 kCreateNotifierWithId = 7;
 inline constexpr u32 kManagerHistory = 6;
 
 // Windows.UI.Notifications.NotificationSetting.
-enum NotificationSetting : int {
-    NotificationSetting_Enabled = 0
-};
+enum NotificationSetting : int { NotificationSetting_Enabled = 0 };
 
 } // namespace maicord::toast_abi

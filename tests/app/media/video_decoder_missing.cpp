@@ -8,23 +8,15 @@
 //    refused stream is tried again after 60 s;
 //  - the worker's retained failure reports the missing decoder again.
 // The decoders' own status is maicord_mp4_decoder_missing (Linux).
-#include "../../support/test_output.hpp"
+#include "../../support/test_check.hpp"
 #include "maicord/app/media/account_media.hpp"
 #include "maicord/app/media/account_media_worker.hpp"
 #include "maicord/core/win32_error.hpp"
 #include "../../../src/app/media/account_media_internal.hpp"
 #include "../../../src/app/media/account_media_worker_internal.hpp"
-#if !defined(_WIN32)
-#include "maicord/ui/chat/messages/media_policy.hpp"
-#endif
 
 namespace maicord {
 namespace video_decoder_missing_test {
-
-u32 failures;
-void check(bool valid, const char* label) noexcept {
-    test_check(&failures, valid, label);
-}
 
 AccountMediaRequestResult failure_of(i32 status, bool hevc, H264Error parse = H264Error::none,
                                      Mp4DemuxError demux = Mp4DemuxError::none) noexcept {
@@ -33,7 +25,7 @@ AccountMediaRequestResult failure_of(i32 status, bool hevc, H264Error parse = H2
     decoder.native.status = status;
     decoder.native.parse_error = parse;
     decoder.native.demux_error = demux;
-    return account_media_detail::video_failure(&decoder);
+    return account_media_detail::video_failure(decoder);
 }
 
 void results() noexcept {
@@ -89,25 +81,13 @@ void cache() noexcept {
 }
 
 void worker() noexcept {
-    const AccountMediaWorkerRetry retry{media_asset_attachment(71, MediaAttachmentFormat::mp4,
-                                                               MediaResolutionTier::px512),
-                                        ~0ull, AccountMediaVideoFailure::missing_hevc_decoder};
+    const AccountMediaFailure retry{media_asset_attachment(71, MediaAttachmentFormat::mp4, MediaResolutionTier::px512),
+                                    ~0ull, AccountMediaVideoFailure::missing_hevc_decoder};
     const auto waiting = account_media_worker_detail::retry_wait_for(retry);
     check(waiting.state == AccountMediaRequestState::retry_wait && waiting.retry_at_ms == ~0ull &&
               waiting.video_failure == AccountMediaVideoFailure::missing_hevc_decoder,
           "worker: a retained missing decoder is reported again");
 }
-
-#if !defined(_WIN32)
-// The Linux labels (the Windows ones: maicord_core's test_unplayable_video): H.264 names the library to install.
-void labels() noexcept {
-    check(utf8_equal(message_media_unplayable_label(MessageMediaUnplayable::h264),
-                     utf8_literal("Install OpenH264 to play this video")) &&
-              utf8_equal(message_media_unplayable_label(MessageMediaUnplayable::hevc),
-                         utf8_literal("No decoder for this video format")),
-          "label: H.264 names OpenH264, HEVC has no library to name");
-}
-#endif
 
 } // namespace video_decoder_missing_test
 } // namespace maicord
@@ -117,8 +97,5 @@ MAICORD_TEST_ENTRY(maicord_video_decoder_missing_entry) {
     results();
     cache();
     worker();
-#if !defined(_WIN32)
-    labels();
-#endif
-    maicord::test_exit(failures, "maicord_video_decoder_missing");
+    maicord::test_exit(maicord::g_failures, "maicord_video_decoder_missing");
 }

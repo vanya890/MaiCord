@@ -25,10 +25,8 @@ struct NotificationIdentityConfig {
     ConstSlice<wchar_t> icon_path;
     // ASCII ownership nonce (16..64 alphanumerics) recorded in both keys.
     ConstSlice<wchar_t> ownership_nonce;
-    // HKCU subkey standing in for Software\Classes; empty selects the real one.
-    // Tests point it at a scratch key so they never register with Windows.
-    ConstSlice<wchar_t> classes_key;
 };
+// The executable and icon paths are local absolute paths without "." or ".." segments.
 bool notification_identity_valid(const NotificationIdentityConfig&) noexcept;
 // Read-only. absent: neither key exists. foreign_resource: a key exists without
 // this nonce. stale: owned but incomplete or with drifted values.

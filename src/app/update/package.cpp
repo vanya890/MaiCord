@@ -1,5 +1,4 @@
 #include "maicord/app/update/package.hpp"
-#include "package_admission.hpp"
 #include "maicord/platform/crypto/hash_stream.hpp"
 #include "maicord/core/crc32.hpp"
 #include "maicord/core/win32_image.hpp"
@@ -26,7 +25,7 @@ struct Reader {
         if (offset > bytes || count > bytes - offset) return fail(UpdatePackageError::size);
         if (cursor != offset) {
             cursor = kUnknownCursor;
-            if (!file_seek(file, static_cast<i64>(offset), FileSeek::begin)) return fail(UpdatePackageError::read, thread_last_error());
+            if (!file_seek(file, offset)) return fail(UpdatePackageError::read, thread_last_error());
         }
         cursor = kUnknownCursor;
         u32 done = 0;
@@ -59,7 +58,6 @@ struct Reader {
             if (!read(offset, buffer, chunk)) return false;
             const i32 native = hash_stream_update(hash, buffer, chunk);
             if (native < 0) return fail(UpdatePackageError::hash, 0, native);
-            // Chain the published IEEE CRC over the same bounded read chunks.
             if (crc) check = crc32_extend(check, buffer, chunk);
             if (destination) {
                 u32 done = 0;
@@ -179,20 +177,6 @@ bool image(Reader& reader, u64 base, u64 bytes) noexcept {
     if (pe.verify()) return true;
     return reader.status.error == UpdatePackageError::none ? reader.fail(UpdatePackageError::pe) : false;
 }
-// The signed package bytes, then its member's bytes, CRC and image.
-bool inspect(Reader& reader, const UpdateManifest& manifest, Member* member, u8* sha256) noexcept {
-    if (manifest.artifact_bytes > kUpdatePackageMaximumBytes || reader.bytes != manifest.artifact_bytes)
-        return reader.fail(UpdatePackageError::size);
-    if (!regular(reader.file, manifest.artifact_bytes, &reader.status)) return false;
-    u8 package_hash[32]{};
-    if (!reader.stream(0, reader.bytes, package_hash, nullptr)) return false;
-    if (!bytes_equal(package_hash, manifest.artifact_sha256, 32)) return reader.fail(UpdatePackageError::digest);
-    if (!zip(reader, member)) return false;
-    u32 crc = 0;
-    if (!reader.stream(member->data, member->bytes, sha256, &crc)) return false;
-    if (crc != member->crc) return reader.fail(UpdatePackageError::crc);
-    return image(reader, member->data, member->bytes);
-}
 bool readback(HANDLE file, u64 bytes, const u8* sha256, Reader& reader) noexcept {
     reader.file = file; reader.bytes = bytes; reader.cursor = Reader::kUnknownCursor;
     u8 digest[32];
@@ -214,20 +198,17 @@ UpdatePackageResult finish(Reader& reader, HANDLE* files, u32 count) noexcept {
     return reader.status;
 }
 UpdatePackageResult invalid() noexcept { UpdatePackageResult result{}; result.error = UpdatePackageError::invalid_input; return result; }
-} // namespace
+}
 
-UpdatePackageResult update_package_extract(UpdateArtifact* source, const UpdatePackageOffer& offer,
-    const P256Key& key, KdfSha256Workspace& workspace, const UpdateManifestPolicy& policy,
-    const UpdateAcceptanceTransaction& acceptance, Slice<u32> scratch, ConstSlice<wchar_t> destination,
+UpdatePackageResult update_package_extract(const UpdateArtifact& source, ConstSlice<wchar_t> destination,
     UpdatePackage* output) noexcept {
-    UpdateManifest manifest{};
-    const auto admitted = package_detail::admit(source, offer, key, workspace, policy, acceptance, scratch, destination, &manifest);
-    if (!admitted.ok()) return admitted;
-    Reader reader{source->file, source->bytes, {}};
+    if (destination.count > kUpdateArtifactMaximumPathCharacters) return invalid();
+    Reader reader{source.file, source.bytes, {}};
     Member member{}; UpdatePackage candidate{};
     // owned[0] is the output while writable, owned[1] once sealed.
     HANDLE owned[2]{};
-    if (!inspect(reader, manifest, &member, candidate.sha256)) return finish(reader, owned, 2);
+    // The artifact's handle denies writers and deletion since its SHA-256 was taken (update_artifact_verify).
+    if (!regular(reader.file, reader.bytes, &reader.status) || !zip(reader, &member)) return finish(reader, owned, 2);
     wchar_t path[kUpdateArtifactMaximumPathCharacters + 1];
     copy_bytes(path, destination.data, destination.count * sizeof(wchar_t)); path[destination.count] = 0;
     const HANDLE created = file_open(path, {FileAccess::read_write, FileCreate::create_new, kFileShareRead,
@@ -235,9 +216,9 @@ UpdatePackageResult update_package_extract(UpdateArtifact* source, const UpdateP
     if (created == INVALID_HANDLE_VALUE) { reader.fail(UpdatePackageError::create, thread_last_error()); return finish(reader, owned, 2); }
     owned[0] = created;
     if (!regular(owned[0], 0, &reader.status)) return finish(reader, owned, 2);
-    u8 digest[32];
-    if (!reader.stream(member.data, member.bytes, digest, nullptr, owned[0])) return finish(reader, owned, 2);
-    if (!bytes_equal(digest, candidate.sha256, 32)) { reader.fail(UpdatePackageError::digest); return finish(reader, owned, 2); }
+    u32 crc = 0;
+    if (!reader.stream(member.data, member.bytes, candidate.sha256, &crc, owned[0])) return finish(reader, owned, 2);
+    if (crc != member.crc) { reader.fail(UpdatePackageError::crc); return finish(reader, owned, 2); }
     if (!file_flush(owned[0])) { reader.fail(UpdatePackageError::flush, thread_last_error()); return finish(reader, owned, 2); }
     // Seal: the same file object with read and DELETE access only; its
     // sharing still denies other writers and deletion.
@@ -248,7 +229,7 @@ UpdatePackageResult update_package_extract(UpdateArtifact* source, const UpdateP
     owned[0] = nullptr;
     if (!readback(owned[1], member.bytes, candidate.sha256, reader)) return finish(reader, owned, 2);
     candidate.file = owned[1]; owned[1] = nullptr;
-    candidate.version = manifest.version; candidate.bytes = member.bytes;
+    candidate.version = source.version; candidate.bytes = member.bytes;
     *output = candidate;
     return finish(reader, owned, 2);
 }
@@ -263,4 +244,4 @@ UpdatePackageResult update_package_release(UpdatePackage* package, bool discard)
     }
     SecureZeroMemory(package, sizeof(*package)); return status;
 }
-} // namespace maicord
+}

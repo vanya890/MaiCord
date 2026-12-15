@@ -11,16 +11,10 @@ inline constexpr u32 kDaveMaxMembers = 1024;
 inline constexpr u64 kDaveEpochGraceMs = 10'000;
 inline constexpr u64 kDavePassthroughForever = ~u64{0};
 
-enum class DaveTransitionKind : u8 {
-    none,
-    protocol,
-    commit,
-    welcome
-};
+enum class DaveTransitionKind : u8 { none, protocol, commit, welcome };
 struct DaveTransition {
     u16 id, version;
     DaveTransitionKind kind;
-    bool allow_pending_group;
 };
 enum class DaveGroupState : u8 {
     none,    // Waiting for our KeyPackage and the gateway ExternalSender.
@@ -67,7 +61,7 @@ struct DaveSession {
     // executes, as libdave's decryptor does. Zero once fully encrypted.
     u64 passthrough_until_ms;
     u32 receiver_count, external_sender_bytes, outbound_bytes, outbound_commit_bytes;
-    u16 protocol_version, active_protocol_version;
+    u16 protocol_version;
     DaveGroupState group_state;
     u8 active_state, active_context, pending_state_a, pending_state_b, pending_context;
     bool key_package_ready, external_sender_ready, sealer_ready, initialized;
@@ -92,11 +86,11 @@ MlsStatus dave_session_proposals(DaveSession* session, ConstSlice<u8> input, Con
 MlsStatus dave_session_commit(DaveSession* session, u16 transition_id, ConstSlice<u8> message) noexcept;
 MlsStatus dave_session_welcome(DaveSession* session, u16 transition_id, ConstSlice<u8> welcome,
                                ConstSlice<u64> recognized) noexcept;
-// Opcode 21/24. allow_pending_group lets a protocol transition to a nonzero
-// version execute while only our pending group exists (no sender key yet:
-// media waits for the commit that establishes the group).
-MlsStatus dave_session_prepare_transition(DaveSession* session, u16 transition_id, u16 protocol_version,
-                                          bool allow_pending_group) noexcept;
+// Opcode 21/24 with a nonzero version (the connection refuses downgrades). A
+// protocol transition may execute while only our pending group exists (no
+// sender key yet: media waits for the commit that establishes the group).
+MlsStatus dave_session_prepare_transition(DaveSession* session, u16 transition_id,
+                                          u16 protocol_version) noexcept;
 bool dave_session_transition_prepared(const DaveSession& session, u16 transition_id) noexcept;
 // Opcode 22. Installs the epoch's sender key and re-keys every receiver with
 // the new exporter secret; previous receive epochs stay for the grace period.
@@ -107,31 +101,21 @@ DaveSealResult dave_session_encrypt(DaveSession* session, ConstSlice<u8> opus, S
 // One encoded video frame (encoder output, before RTP); passthrough copies it
 // unchanged. Otherwise dave_frame_prepare into prepared (frame.count +
 // frame.count / 4 + 4 bytes), seal with its clear ranges into output
-// (prepared + 255 bytes) through scratch (as large as prepared); H.264/H.265
-// retry with the next nonce, as libdave does up to 10 times, while a start
-// code shows in the encrypted bytes. All four spans are disjoint.
+// (prepared + 255 bytes); H.264/H.265 retry with the next nonce, as libdave
+// does up to 10 times, while a start code shows in the encrypted bytes. All
+// three spans are disjoint.
 DaveSealResult dave_session_encrypt_video(DaveSession* session, DaveVideoCodec codec, ConstSlice<u8> frame,
-                                          Slice<u8> prepared, Slice<u8> scratch, Slice<u8> output) noexcept;
-enum class DaveMediaError : u8 {
-    none,
-    invalid_input,
-    not_ready,
-    unknown_sender,
-    rejected
-};
+                                          Slice<u8> prepared, Slice<u8> output) noexcept;
+enum class DaveMediaError : u8 { none, invalid_input, not_ready, unknown_sender, rejected };
 struct DaveMediaResult {
     DaveSenderOpenResult sender;
     u32 bytes;
     DaveMediaError error;
-    bool passthrough;
-    constexpr bool ok() const noexcept {
-        return error == DaveMediaError::none;
-    }
+    constexpr bool ok() const noexcept { return error == DaveMediaError::none; }
 };
 // Complete media frame from a mapped remote user (RTP/transport already
 // removed). Only a successful result may be played. Unmarked frames pass
 // through only within passthrough_until_ms; the Opus silence frame always does.
 DaveMediaResult dave_session_decrypt(DaveSession* session, u64 user_id, const ConstSlice<u8>& frame,
-                                     u64 now_ms, const Slice<u8>& scratch,
-                                     const Slice<u8>& output) noexcept;
-} // namespace maicord
+                                     u64 now_ms, const Slice<u8>& output) noexcept;
+}

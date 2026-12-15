@@ -6,6 +6,11 @@ namespace maicord {
 inline constexpr u32 kUiSearchFilterQueryBytes = 256;
 inline constexpr u32 kUiSearchFilterChoiceMaximum = 10;
 inline constexpr u16 kUiSearchFilterNoSelection = 0xffff;
+#if defined(MAICORD_TOUCH_SHELL)
+// A row of a from: list (the touch page's matches on a server's page) that names a channel, not a person: it shows the
+// channel glyph, not an avatar (its semantic).
+inline constexpr u32 kUiSearchTouchChannelRow = 1;
+#endif
 enum class UiSearchFilterKind : u8 {
     none,
     from,
@@ -28,17 +33,14 @@ struct UiSearchFilterContext {
     u16 other_value_count;
     UiSearchFilterKind kind;
     bool has_value;
-    Utf8View value() const noexcept {
-        return {decoded, value_bytes};
-    }
-    Utf8View prefix() const noexcept {
-        return {decoded, prefix_bytes};
-    }
+    Utf8View value() const noexcept { return {decoded, value_bytes}; }
+    Utf8View prefix() const noexcept { return {decoded, prefix_bytes}; }
 };
 static_assert(sizeof(UiSearchFilterContext) <= 320);
 
-// Tolerates an unfinished quoted value; invalid input/UTF-8/endpoints and
-// selections crossing a value return an entirely empty context. The prefix is
+// The query is composer text (valid UTF-8, endpoints on scalar boundaries).
+// Tolerates an unfinished quoted value; an over-long query, control characters
+// and selections crossing a value return an entirely empty context. The prefix is
 // decoded only through the caret (an unfinished escape pair is excluded);
 // replacement always covers the whole value, including quote delimiters.
 // other_value_count is a lexical count, not distinct IDs: callers must still run

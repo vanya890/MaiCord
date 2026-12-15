@@ -1,7 +1,6 @@
 #pragma once
 #include "maicord/media/core/asset_key.hpp"
 #include "maicord/ui/widgets/hover_card.hpp"
-#include "maicord/ui/core/paint.hpp"
 #include "maicord/ui/text/presentation.hpp"
 
 namespace maicord {
@@ -42,10 +41,8 @@ struct UiNamesCardScene : UiHoverCard {
 // below); measure sizes the lines when given. A new identity restarts the entrance.
 bool ui_names_card_show(UiNamesCardScene*, u64 identity, const UiNamesCardContent&, UiRect anchor, UiRect viewport,
                         u64 now_ms, bool reduced_motion, UiTextMeasureCache* measure) noexcept;
-void ui_names_card_close(UiNamesCardScene*) noexcept;
 bool ui_names_card_tick(UiNamesCardScene*, u64 now_ms, bool reduced_motion) noexcept;
 u64 ui_names_card_next_wake(const UiNamesCardScene&, bool reduced_motion) noexcept;
-bool ui_names_card_contains(const UiNamesCardScene&, float x, float y) noexcept;
 // Server picture `index` (row * kUiNamesCardIcons + icon) the host draws round; false past the shown ones and for
 // a server without a picture.
 struct UiNamesCardMedia {

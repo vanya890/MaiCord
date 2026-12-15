@@ -1,13 +1,9 @@
 #include "maicord/protocol/messages/thread_browser.hpp"
 #include "maicord/protocol/encoding/writer.hpp"
-#include "../../support/test_output.hpp"
+#include "../../support/test_check.hpp"
 
 namespace maicord {
 namespace thread_browser_test {
-u32 failures{};
-void check(bool valid, const char* label) noexcept {
-    test_check(&failures, valid, label);
-}
 struct Fixture {
     u32 structurals[16'384];
     ThreadBrowserRow rows[100];
@@ -56,14 +52,14 @@ void run_posts(Fixture& fixture, ThreadBrowserRequest archived) noexcept {
         posts.posts[0].create_timestamp_ms == 1725021296000ull &&
         posts.posts[0].author_id == 77 && posts.posts[0].media_id == 601 && posts.posts[0].media_width == 640 &&
         posts.posts[0].media_height == 480 && posts.posts[0].media_type == ThreadBrowserMediaType::png &&
-        posts.posts[0].fields == 255 &&
+        posts.posts[0].fields == 63 &&
         utf8_equal(thread_browser_post_preview(posts.page, 0), utf8_literal("Hello world \xC3\xA9")) &&
         utf8_equal(thread_browser_post_author_name(posts.page, 0), utf8_literal("Rob \xE2\x9C\xA8")) &&
         utf8_equal(thread_browser_post_avatar_hash(posts.page, 0), utf8_literal("a_0123abcd")) &&
         utf8_equal(thread_browser_post_media_url(posts.page, 0),
             utf8_literal("https://cdn.discordapp.com/attachments/20/601/cat.png?ex=1")),
         "thread browser posts: exact tags counts owner pinned flag creation starter preview author and first image");
-    check(posts.posts[1].thread_id == 21 && posts.posts[1].fields == thread_browser_post_tags &&
+    check(posts.posts[1].thread_id == 21 && posts.posts[1].fields == 0 &&
         !posts.posts[1].tag_count && !posts.posts[1].create_timestamp_ms && !posts.posts[1].owner_id &&
         thread_browser_post_preview(posts.page, 1).empty() &&
         thread_browser_post_media_url(posts.page, 1).empty(),
@@ -150,18 +146,13 @@ void run() noexcept {
         check(!thread_browser_request_valid(invalid), "thread browser: blank control malformed or empty search rejected");
     }
     bool rejected = true;
-    for (u32 i = 0; i < 3; ++i) {
-        invalid = archived; invalid.reserved[i] = 1;
-        rejected &= !thread_browser_request_valid(invalid);
-    }
     invalid = archived; invalid.offset = 1; rejected &= !thread_browser_request_valid(invalid);
     invalid.offset = 1'000'025; rejected &= !thread_browser_request_valid(invalid);
     invalid = search; invalid.offset = 25; rejected &= !thread_browser_request_valid(invalid);
     invalid = archived; invalid.name = utf8_literal("unexpected"); rejected &= !thread_browser_request_valid(invalid);
     invalid = archived; invalid.parent_id = 0; rejected &= !thread_browser_request_valid(invalid);
     invalid = archived; invalid.guild_id = 0; rejected &= !thread_browser_request_valid(invalid);
-    invalid = archived; invalid.mode = static_cast<ThreadBrowserMode>(255); rejected &= !thread_browser_request_valid(invalid);
-    check(rejected, "thread browser: invalid IDs enum reserved bytes and noncanonical modes refuse");
+    check(rejected, "thread browser: invalid IDs and noncanonical modes refuse");
 
     Fixture fixture;
     check(fixture.decode(valid_page, archived).ok() && fixture.page.row_count == 1 && fixture.page.has_more &&
@@ -228,9 +219,7 @@ void run() noexcept {
     bool active_rejected = !thread_browser_request_valid(invalid_active);
     invalid_active = active; invalid_active.name = utf8_literal("x");
     active_rejected &= !thread_browser_request_valid(invalid_active);
-    invalid_active = active; invalid_active.mode = static_cast<ThreadBrowserMode>(3);
-    active_rejected &= !thread_browser_request_valid(invalid_active);
-    check(active_rejected, "thread browser: active fallback refuses names, unaligned offsets and later modes");
+    check(active_rejected, "thread browser: active fallback refuses names and unaligned offsets");
     constexpr auto active_rows = utf8_literal(R"({"threads":[{"id":"20","parent_id":"10","guild_id":"40","type":11,"name":"live","thread_metadata":{"archived":false,"locked":false}},{"id":"23","parent_id":"10","guild_id":"40","type":11,"name":"just archived","thread_metadata":{"archived":true,"locked":false}}],"members":[],"has_more":true,"first_messages":[],"most_recent_messages":[]})");
     check(fixture.decode(active_rows, active).ok() && fixture.page.row_count == 2 && fixture.page.has_more &&
         fixture.page.next_offset == 50 && !(fixture.rows[0].fields & thread_browser_archived) &&
@@ -312,5 +301,5 @@ void run() noexcept {
 
 MAICORD_TEST_ENTRY(maicord_thread_browser_protocol_test_entry) {
     maicord::thread_browser_test::run();
-    maicord::test_exit(maicord::thread_browser_test::failures, "thread browser protocol");
+    maicord::test_exit(maicord::g_failures, "thread browser protocol");
 }

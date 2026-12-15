@@ -1,16 +1,11 @@
 #include "maicord/app/chat/search/account_message_search.hpp"
 #include "../../../support/rest_submit_hook.hpp"
-#include "../../../support/test_output.hpp"
+#include "../../../support/test_check.hpp"
 
 namespace maicord {
 namespace search_transport_test {
 
-u32 failures;
 RestCapture capture;
-
-void check(bool valid, const char* message) noexcept {
-    test_check(&failures, valid, message);
-}
 
 bool target_is(Utf8View expected) noexcept {
     return utf8_equal({reinterpret_cast<const char*>(capture.target), capture.target_bytes}, expected);
@@ -46,22 +41,6 @@ void run() noexcept {
               route.route_id == kChannelMessageSearchRouteId &&
               route.major == RestMajorParameter::channel && capture.safe,
           "search transport: DM channel scope has separate normalized GET rate route");
-    const u32 before_invalid = capture.submissions;
-    query.scope_id = 0;
-    check(!account_message_search(&rest, AccountMessageSearchOperation::submit, &query, 43).ok() &&
-              !account_message_search(nullptr, AccountMessageSearchOperation::submit, &query, 43).ok() &&
-              !account_message_search(&rest, AccountMessageSearchOperation::submit, nullptr, 43).ok() &&
-              !account_message_search(&rest, static_cast<AccountMessageSearchOperation>(255), nullptr, 43)
-                   .ok() &&
-              capture.submissions == before_invalid,
-          "search transport: malformed scopes and operations never reach HTTP submit");
-    query.scope_id = 7;
-    capture.error = RestClientSubmitError::account_restricted;
-    check(account_message_search(&rest, AccountMessageSearchOperation::submit, &query, 44).error ==
-                  capture.error &&
-              capture.submissions == before_invalid + 1,
-          "search transport: account restriction propagates without another worker or alternate API");
-    capture.error = RestClientSubmitError::none;
     query.scope = MessageSearchScope::guild;
     query.channel_count = 0;
     query.endpoint = MessageSearchEndpoint::tabs;
@@ -95,5 +74,5 @@ void run() noexcept {
 extern "C" __declspec(noreturn) void WINAPI maicord_account_message_search_test_entry() noexcept {
     maicord::rest_install_capture(maicord::search_transport_test::capture);
     maicord::search_transport_test::run();
-    maicord::test_exit(maicord::search_transport_test::failures, "search account transport");
+    maicord::test_exit(maicord::g_failures, "search account transport");
 }

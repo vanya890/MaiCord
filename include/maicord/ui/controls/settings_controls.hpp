@@ -10,11 +10,11 @@ struct UiSettingsLayoutTokens;
 // Stateless settings controls: geometry, paint and hit-testing over resolved
 // tokens. Callers own state, animation clocks and text emission.
 struct UiControlState {
-    bool enabled{true}, hovered{}, pressed{}, focused{};
+    bool enabled{true}, hovered, pressed, focused;
     // While `fading`, `hover` is a hover colour fade's amount in [0, 1] (UiMotionHover); otherwise the colours
     // follow `hovered`. A zero-filled state follows `hovered`.
-    bool fading{};
-    float hover{};
+    bool fading;
+    float hover;
 };
 // How far a control's colours have eased to their hover value.
 constexpr float ui_control_hover(const UiControlState& state) noexcept {
@@ -32,7 +32,6 @@ bool ui_settings_focus_paint(PaintStream*, const UiSettingsTokens&, const UiRect
 bool ui_switch_paint(PaintStream*, const UiSettingsTokens&, const UiRect& track, bool checked, float motion,
                      bool reduced_motion, UiControlState) noexcept;
 
-// Radio group: one option per line, indicator at the start.
 float ui_radio_group_height(const UiSettingsLayoutTokens&, u32 count) noexcept;
 UiRect ui_radio_option(const UiSettingsLayoutTokens&, const UiRect& group, u32 index) noexcept;
 UiRect ui_radio_indicator(const UiSettingsLayoutTokens&, const UiRect& option) noexcept;
@@ -40,6 +39,12 @@ UiRect ui_radio_label(const UiSettingsLayoutTokens&, const UiRect& option) noexc
 u32 ui_radio_hit(const UiSettingsLayoutTokens&, const UiRect& group, u32 count, float x, float y) noexcept;
 bool ui_radio_paint(PaintStream*, const UiSettingsTokens&, const UiRect& indicator, bool selected,
                     UiControlState) noexcept;
+// The touch shell's radio (Discord Android's, touch_table.hpp: kUiTouchRadio across with a kUiTouchRadioDot dot), the
+// one look of the settings pages' option rows, the menus' radio items and the sign-in's methods: a thin ring in the
+// subtle text colour, or chosen the brand disc with its on-brand dot. `chosen` (0..1) crossfades them while a choice
+// moves (kUiTouchSelectionMotion); `alpha` dims a disabled one.
+bool ui_touch_radio_paint(PaintStream*, const UiSettingsTokens&, const UiRect& radio, float chosen,
+                          float alpha = 1) noexcept;
 
 // Slider with optional value marks above the bar; the default mark is tinted.
 // Hovered, pressed or focused sliders paint a larger grabber and thicker bar
@@ -67,14 +72,12 @@ bool ui_slider_meter_paint(PaintStream*, const UiSettingsTokens&, const UiSlider
 bool ui_slider_paint(PaintStream*, const UiSettingsTokens&, const UiSliderGeometry&, u32 count,
                      u32 default_index, UiControlState) noexcept;
 
-// Input shell shared by select, text field and search. Focus (or an open
-// select) draws a 2 DIP outline over the border: brand, or critical while the
-// field shows an error.
+// Input shell shared by select, text field and search. Focus draws a 2 DIP
+// outline over the border: brand, or critical while the field shows an error.
 bool ui_input_shell_paint(PaintStream*, const UiSettingsTokens&, const UiRect&, UiControlState,
                           bool error = false) noexcept;
 UiRect ui_select_text_rect(const UiSettingsLayoutTokens&, const UiRect& field) noexcept;
-bool ui_select_paint(PaintStream*, const UiSettingsTokens&, const UiRect& field, bool open, UiControlState,
-                     bool error = false) noexcept;
+bool ui_select_paint(PaintStream*, const UiSettingsTokens&, const UiRect& field, UiControlState, bool error) noexcept;
 
 enum class UiSettingsButtonVariant : u8 {
     secondary,
@@ -84,10 +87,7 @@ enum class UiSettingsButtonVariant : u8 {
     critical_secondary
 };
 // Button sizes: sm is 32 DIP, md 40 DIP.
-enum class UiSettingsButtonSize : u8 {
-    compact,
-    regular
-};
+enum class UiSettingsButtonSize : u8 { compact, regular };
 float ui_settings_button_width(const UiSettingsLayoutTokens&, UiSettingsButtonSize, float label_width) noexcept;
 bool ui_settings_button_paint(PaintStream*, const UiSettingsTokens&, const UiRect&, UiSettingsButtonVariant,
                               UiControlState) noexcept;
@@ -105,7 +105,6 @@ float ui_swatch_label_height() noexcept;
 bool ui_swatch_paint(PaintStream*, const UiSettingsTokens&, const UiRect& swatch, const Color& fill,
                      const BackgroundTheme* gradient, bool selected, UiControlState) noexcept;
 
-// Sidebar rows, search field and the close button.
 bool ui_settings_nav_item_paint(PaintStream*, const UiSettingsTokens&, const UiRect&, bool selected, bool destructive,
                                 UiControlState) noexcept;
 Color ui_settings_nav_item_text(const UiSettingsTokens&, bool selected, bool destructive,
@@ -116,9 +115,15 @@ UiRect ui_settings_nav_label_rect(const UiSettingsLayoutTokens&, const UiRect& i
 UiRect ui_settings_nav_badge_rect(const UiRect& item, bool dot, float digits_width) noexcept;
 bool ui_settings_nav_badge_paint(PaintStream*, const UiSettingsTokens&, const UiRect& badge) noexcept;
 bool ui_settings_separator_paint(PaintStream*, const UiSettingsTokens&, const UiRect& row) noexcept;
-// The search field: leading glyph, then the text, then a "Ctrl F" hint (empty) or the clear button.
+// The search field: leading glyph, then the text, then a "Ctrl F" hint (empty; on a touch screen only with `hint`) or
+// the clear button.
+#if defined(MAICORD_TOUCH_SHELL)
+bool ui_settings_search_paint(PaintStream*, const UiSettingsTokens&, const UiRect& field, bool has_text,
+                              UiControlState, bool hint) noexcept;
+#else
 bool ui_settings_search_paint(PaintStream*, const UiSettingsTokens&, const UiRect& field, bool has_text,
                               UiControlState) noexcept;
+#endif
 UiRect ui_settings_search_text_rect(const UiRect& field) noexcept;
 UiRect ui_settings_search_clear_rect(const UiRect& field) noexcept;
 UiRect ui_settings_search_hint_rect(const UiRect& field) noexcept;
@@ -164,9 +169,6 @@ bool ui_admin_dot_paint(PaintStream*, const UiSettingsTokens&, const UiRect& lea
 bool ui_admin_avatar_paint(PaintStream*, const UiSettingsTokens&, const UiRect& avatar, const Color& fill, float alpha) noexcept;
 // Initials of up to two words, uppercase ASCII where possible; output is borrowed from storage.
 Utf8View ui_admin_initials(const Utf8View& label, const Slice<char>& storage) noexcept;
-
-// Layered soft shadow approximated with translucent rounded rectangles.
-bool ui_settings_shadow_paint(PaintStream*, const UiRect&, float radius, float spread, float alpha) noexcept;
 
 // Text metrics used by settings layout. Without a shaping backend at layout
 // time, widths are estimated from per-character advances of a UI sans face.

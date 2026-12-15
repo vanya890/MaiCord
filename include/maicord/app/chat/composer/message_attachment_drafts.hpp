@@ -10,6 +10,8 @@ struct MessageAttachmentFile { ConstSlice<wchar_t> path; FileSnapshot snapshot; 
 // The UTF-8 display name a file gets as a draft: the clipboard file's own name, else the path's last component.
 // Zero when it has none or does not convert.
 u32 message_attachment_file_name(const MessageAttachmentFile& file, Slice<char> output) noexcept;
+// The largest file over `limit` bytes (the allowance of the account and the channel), or files.count when all fit.
+u32 message_attachment_files_over(ConstSlice<MessageAttachmentFile> files, u64 limit) noexcept;
 struct MessageAttachmentDraft {
     UploadSource content;
     FileSnapshot source;
@@ -61,6 +63,9 @@ Utf8View message_attachment_drafts_filename(const MessageAttachmentDraftStore* s
 Utf8View message_attachment_drafts_description(const MessageAttachmentDraftStore* store, u64 id) noexcept;
 bool message_attachment_drafts_uploaded(MessageAttachmentDraftStore* store, u64 id,
                                         const Utf8View& uploaded_filename) noexcept;
+// Marks the draft failed. False when there is no such draft or it failed so already.
+bool message_attachment_drafts_fail(MessageAttachmentDraftStore* store, u64 id, MessageAttachmentDraftFailure failure,
+                                    u16 status = 0) noexcept;
 bool message_attachment_drafts_describe(MessageAttachmentDraftStore* store, u64 id,
                                         const Utf8View& description, bool spoiler) noexcept;
 bool message_attachment_drafts_set_spoiler(MessageAttachmentDraftStore* store, u64 id, bool spoiler) noexcept;

@@ -1,7 +1,7 @@
 // log.hpp on Linux: the same buffered file log as src/core/log.cpp, on open/write/rename and an SRW lock (the futex
 // twin of os/linux/srwlock.hpp). Lines end in "\n". Time stamps are local time in the user's zone (os/local_time.hpp:
 // $TZ or the /etc/localtime TZif database; UTC when none is readable), as on Windows. The file is <state
-// directory>/logs/maicord.log (D19: $XDG_STATE_HOME/maicord, see state_path in data_path.hpp).
+// directory>/logs/maicord.log ($XDG_STATE_HOME/maicord, see state_path in data_path.hpp).
 //
 // Lines are formatted in place after the buffered bytes, under the lock: one lock and one copy per line, whatever its
 // fields (core/log_event.hpp builds a multi-field event on the caller's stack first). Warning and error lines, a full
@@ -11,7 +11,6 @@
 // traffic.
 #include "maicord/core/log.hpp"
 #include "maicord/core/data_path.hpp"
-#include "maicord/core/decimal.hpp"
 #include "maicord/core/memory.hpp"
 #include "maicord/core/time.hpp"
 #include "maicord/os/local_time.hpp"
@@ -39,11 +38,12 @@ struct LogState {
     int file_plus_one; // the descriptor plus one; 0 without a file, so that the whole state is zero (.bss, not .data)
     SRWLOCK lock;
     u64 file_bytes;
-    // The flush thread sleeps while `flush_wanted` is 0 and flushes once the delay after it became 1.
+    // The flush thread sleeps while `flush_wanted` is 0 and flushes once the delay after it became 1. It waits out
+    // the delay on `stopping`, so log_close ends the delay at once instead of joining after it.
     unsigned long flush_thread;
     volatile u32 flush_wanted;
+    volatile u32 stopping;
     bool flush_thread_started;
-    bool stopping;
     u64 stamp_second;
     u32 buffered;
     char stamp[kStampCharacters];
@@ -53,15 +53,11 @@ struct LogState {
 LogState g_log;
 
 // The log file's descriptor, or -1.
-int log_file() noexcept {
-    return g_log.file_plus_one - 1;
-}
+int log_file() noexcept { return g_log.file_plus_one - 1; }
 
-void set_log_file(int descriptor) noexcept {
-    g_log.file_plus_one = descriptor + 1;
-}
+void set_log_file(int descriptor) noexcept { g_log.file_plus_one = descriptor + 1; }
 
-// Caller holds the lock. The date/time prefix changes once per second.
+// The date/time prefix changes once per second.
 void copy_stamp_locked(char* line, u64 second) noexcept {
     if (g_log.stamp_second != second) {
         const i64 shifted = static_cast<i64>(second) + local_utc_offset(static_cast<i64>(second));
@@ -75,13 +71,10 @@ void copy_stamp_locked(char* line, u64 second) noexcept {
     copy_bytes(line, g_log.stamp, kStampCharacters);
 }
 
-// Caller holds the lock.
 void flush_locked() noexcept {
     if (g_log.buffered != 0 && log_file() >= 0) {
         const long written = sys_write(log_file(), g_log.buffer, g_log.buffered);
-        if (!syscall_failed(written)) {
-            g_log.file_bytes += static_cast<u64>(written);
-        }
+        if (!syscall_failed(written)) g_log.file_bytes += static_cast<u64>(written);
     }
     g_log.buffered = 0;
 }
@@ -89,16 +82,12 @@ void flush_locked() noexcept {
 void* flush_thread_main(void*) {
     for (;;) {
         while (!__atomic_load_n(&g_log.flush_wanted, __ATOMIC_ACQUIRE)) {
-            AcquireSRWLockExclusive(&g_log.lock);
-            const bool stop = g_log.stopping;
-            ReleaseSRWLockExclusive(&g_log.lock);
-            if (stop) {
-                return nullptr;
-            }
+            if (__atomic_load_n(&g_log.stopping, __ATOMIC_ACQUIRE)) return nullptr;
             sys_futex_wait(&g_log.flush_wanted, 0, nullptr);
         }
+        // Returns after the delay, or at once when log_close has set `stopping` (before the wait or during it).
         const TimeSpec delay{0, kFlushDelayMilliseconds * 1'000'000};
-        sys_nanosleep(&delay);
+        sys_futex_wait(&g_log.stopping, 0, &delay);
         AcquireSRWLockExclusive(&g_log.lock);
         flush_locked();
         __atomic_store_n(&g_log.flush_wanted, 0u, __ATOMIC_RELEASE);
@@ -106,22 +95,20 @@ void* flush_thread_main(void*) {
     }
 }
 
-// Caller holds the lock. False when the flush thread could not be started.
+// False when the flush thread could not be started.
 bool start_flush_thread_locked() noexcept {
     if (!g_log.flush_thread_started) {
-        g_log.stopping = false;
+        g_log.stopping = 0; // no flush thread runs: pthread_create orders this store before the new thread
         g_log.flush_thread_started = pthread_create(&g_log.flush_thread, nullptr, flush_thread_main, nullptr) == 0;
     }
     return g_log.flush_thread_started;
 }
 
-LineWriter begin_line(LogLevel level, const char* component) noexcept {
+void write_line(LogLevel level, const char* component, const char* first, const char* second) noexcept {
     TimeSpec now;
     clock_gettime(kClockRealtime, &now);
     AcquireSRWLockExclusive(&g_log.lock);
-    if (kBufferBytes - g_log.buffered < kLineBytes) {
-        flush_locked();
-    }
+    if (kBufferBytes - g_log.buffered < kLineBytes) flush_locked();
     char* line = g_log.buffer + g_log.buffered;
     copy_stamp_locked(line, static_cast<u64>(now.seconds));
     line[kStampCharacters] = '.';
@@ -129,14 +116,11 @@ LineWriter begin_line(LogLevel level, const char* component) noexcept {
     copy_bytes(line + kStampCharacters + 4, " [?] [", 6);
     line[kStampCharacters + 6] = level_letter(level);
     LineWriter writer{line + kPrefixCharacters, line + kLineBytes};
-    writer.put(component ? component : "unknown");
+    writer.put(component);
     writer.put("] ");
-    return writer;
-}
-
-void commit_line(LineWriter writer, LogLevel level) noexcept {
+    writer.put(first);
+    writer.put(second);
     writer.put("\n");
-    const char* line = g_log.buffer + g_log.buffered;
     const u32 length = static_cast<u32>(writer.at - line);
     if (log_file() >= 0) {
         const u64 pending = g_log.file_bytes + g_log.buffered;
@@ -160,9 +144,7 @@ void commit_line(LineWriter writer, LogLevel level) noexcept {
 // Opens `path` (UTF-16) for appending; the descriptor, or -1.
 int open_log(const wchar_t* path) noexcept {
     char text[kPathCapacity * 3];
-    if (path_to_utf8(path, text, sizeof(text)) == 0) {
-        return -1;
-    }
+    if (path_to_utf8(path, text, sizeof(text)) == 0) return -1;
     const long file = sys_open(text, kOpenWriteOnly | kOpenCreate | kOpenAppend, 0600);
     return syscall_failed(file) ? -1 : static_cast<int>(file);
 }
@@ -180,9 +162,7 @@ bool log_open() noexcept {
 
     wchar_t path[kPathCapacity];
     const DataPathResult built = state_path(path, kPathCapacity, L"logs/maicord.log", true);
-    if (!built.ok()) {
-        return false;
-    }
+    if (!built.ok()) return false;
     u32 path_length = built.length;
     const u32 directory_length = path_length - 12; // without "/maicord.log"
 
@@ -195,30 +175,24 @@ bool log_open() noexcept {
         sys_close(log_file());
         set_log_file(-1);
         wchar_t previous[kPathCapacity];
-        for (u32 index = 0; index <= directory_length; ++index) {
-            previous[index] = path[index];
-        }
+        for (u32 index = 0; index <= directory_length; ++index) previous[index] = path[index];
         u32 previous_length = directory_length;
         char from[kPathCapacity * 3];
         char to[kPathCapacity * 3];
         const bool rotated = wide_append(previous, kPathCapacity, &previous_length, L"/maicord.previous.log") &&
                              path_to_utf8(path, from, sizeof(from)) != 0 &&
                              path_to_utf8(previous, to, sizeof(to)) != 0 && !syscall_failed(sys_rename(from, to));
-        if (rotated) {
-            size = 0;
-        } else {
+        if (!rotated) {
             // The file could not be moved aside. Keep diagnostics live in a bounded spill file
             // instead of reopening the saturated log.
             path_length = directory_length;
             path[path_length] = 0;
-            if (!wide_append(path, kPathCapacity, &path_length, L"/maicord.overflow.log")) {
-                return false;
-            }
+            if (!wide_append(path, kPathCapacity, &path_length, L"/maicord.overflow.log")) return false;
         }
         set_log_file(open_log(path));
+        size = log_file() >= 0 ? file_size(log_file()) : 0;
     }
-    if (log_file() >= 0 && (size = file_size(log_file())) > 0)
-        g_log.file_bytes = static_cast<u64>(size);
+    if (size > 0) g_log.file_bytes = static_cast<u64>(size);
     return log_file() >= 0;
 }
 
@@ -231,16 +205,16 @@ void log_flush() noexcept {
 void log_close() noexcept {
     AcquireSRWLockExclusive(&g_log.lock);
     flush_locked();
-    if (log_file() >= 0) {
-        sys_close(log_file());
-    }
+    if (log_file() >= 0) sys_close(log_file());
     set_log_file(-1);
     g_log.file_bytes = 0;
     const bool thread_started = g_log.flush_thread_started;
-    g_log.stopping = true;
     ReleaseSRWLockExclusive(&g_log.lock);
     if (thread_started) {
-        // Without a file a late wake has nothing to write; joining keeps the thread from outliving the state.
+        // Without a file a late wake has nothing to write; joining keeps the thread from outliving the state. The
+        // first wake ends a delay in progress, the second an idle wait.
+        __atomic_store_n(&g_log.stopping, 1u, __ATOMIC_RELEASE);
+        sys_futex_wake(&g_log.stopping, 1);
         __atomic_store_n(&g_log.flush_wanted, 1u, __ATOMIC_RELEASE);
         sys_futex_wake(&g_log.flush_wanted, 1);
         pthread_join(g_log.flush_thread, nullptr);

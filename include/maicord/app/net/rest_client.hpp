@@ -15,8 +15,7 @@ struct ClientSessionMetadata;
 // Room for a kick, whose audit reason travels percent-encoded in the query.
 inline constexpr u32 kRestClientMaximumTargetBytes = 128 + kRestAuditReasonMaximumEncodedBytes;
 inline constexpr u32 kRestClientMaximumRequestBodyBytes = 64 * 1024;
-// Opt-in ceiling for rest_client_submit_large (image data URIs and
-// multipart uploads). The bank exists only for that one transaction.
+// Opt-in ceiling for rest_client_submit_large (image data URIs and multipart uploads).
 inline constexpr u32 kRestClientMaximumLargeRequestBodyBytes = 12 * 1024 * 1024;
 inline constexpr u32 kRestClientMinimumResponseBytes = 4 * 1024;
 inline constexpr u32 kRestClientMaximumResponseBytes = 2 * 1024 * 1024;
@@ -30,29 +29,21 @@ inline constexpr u32 kUserAuthMaximumRequestBodyBytes = 32 * 1024;
 inline constexpr u32 kUserAuthResetRequestBodyBytes = 72 * 1024;
 inline constexpr u32 kUserAuthMaximumResponseBytes = 32 * 1024;
 
-enum class RestTransactionPhase : u8 {
-    idle,
-    acquired,
-    sending,
-    receiving,
-    complete,
-    cancelled,
-    failed,
-};
+enum class RestTransactionPhase : u8 { idle, acquired, sending, receiving, complete, cancelled, failed };
 
 // Pure transaction lifetime used by the asynchronous worker. Plaintext bytes
 // are committed only after the complete encrypted TLS record has been sent.
 struct RestTransaction {
-    RestRateLease lease;
     u64 deadline_ms;
     u32 request_bytes;
     u32 committed_bytes;
     RestTransactionPhase phase;
     bool reused_connection;
+    // A byte of the answer arrived: the request is never sent again.
+    bool answered;
 };
 
-void rest_transaction_acquire(RestTransaction* transaction, const RestRateLease& lease, u64 deadline_ms,
-                              bool reused_connection) noexcept;
+void rest_transaction_acquire(RestTransaction* transaction, u64 deadline_ms, bool reused_connection) noexcept;
 void rest_transaction_begin_send(RestTransaction* transaction, u32 request_bytes) noexcept;
 void rest_transaction_commit_plaintext(RestTransaction* transaction, u32 bytes) noexcept;
 bool rest_transaction_cancel(RestTransaction* transaction) noexcept;
@@ -106,22 +97,15 @@ enum class RestClientSubmitError : u8 {
     memory,
 };
 
-constexpr RestClientError rest_client_response_error(
-    RestResponseError error) noexcept {
+constexpr RestClientError rest_client_response_error(HttpResponseDecoderError error) noexcept {
     // A clean TLS close_notify can still truncate an HTTP response (including
     // an idle keep-alive socket closed before the next request). It is a
     // transport failure, not a malformed response to be permanently rejected.
-    return error == RestResponseError::unexpected_close ? RestClientError::receive
+    return error == HttpResponseDecoderError::unexpected_close ? RestClientError::receive
                                                                : RestClientError::response;
 }
 
-enum class RestClientTakeError : u8 {
-    none,
-    invalid_input,
-    empty,
-    output_too_small,
-    consumer_rejected,
-};
+enum class RestClientTakeError : u8 { none, invalid_input, empty, output_too_small, consumer_rejected };
 
 struct RestClientRequest {
     ConstSlice<u8> target;
@@ -139,11 +123,14 @@ struct RestClientRequest {
     ConstSlice<u8> multipart_boundary;
     // With an empty audit_reason, still sends the header with no value (the
     // official client's "" reason). Refused on GET like any reason.
-    bool send_empty_audit_reason = false;
+    bool send_empty_audit_reason;
+    // The answer carries a credential (a token, backup codes, or a nonce or ticket that gives one): the client erases
+    // its body when the caller took it. Other answers of a signed-in client are ordinary data and stay.
+    bool credential_answer = false;
 };
 
-// All pointed-to values must already reside in locked SecureBuffers. The
-// transport copies them synchronously into its own locked arena; the caller
+// All pointed-to values must already reside in SecureBuffers. The
+// transport copies them synchronously into its own secure arena; the caller
 // may clear its buffers as soon as submit returns.
 struct RestUserAuthRequest {
     const SecureBuffer* body;
@@ -164,13 +151,8 @@ struct RestRequestDiagnostics {
     RestMethod method;
 };
 
-// The server's rate-limit timing for one response; bucket identity and limits
-// stay with the scheduler.
 struct RestClientRate {
-    u64 reset_after_ms;
     u64 retry_after_ms;
-    u32 fields;
-    u32 remaining;
 };
 
 struct RestClientResponse {
@@ -193,10 +175,7 @@ struct RestClientResponse {
     ApiRejection rejection;
     RestRequestDiagnostics diagnostics;
 
-    constexpr bool transport_ok() const noexcept {
-        return error == RestClientError::none;
-    }
-    // A completed exchange with a 2xx status.
+    constexpr bool transport_ok() const noexcept { return error == RestClientError::none; }
     constexpr bool succeeded() const noexcept {
         return error == RestClientError::none && status_code >= 200 && status_code < 300;
     }
@@ -212,26 +191,20 @@ struct RestClientResult {
     RestClientPhase phase;
     bool authentication_rejected;
 
-    constexpr bool ok() const noexcept {
-        return error == RestClientError::none;
-    }
+    constexpr bool ok() const noexcept { return error == RestClientError::none; }
 };
 
 struct RestClientSubmitResult {
     RestClientSubmitError error;
 
-    constexpr bool ok() const noexcept {
-        return error == RestClientSubmitError::none;
-    }
+    constexpr bool ok() const noexcept { return error == RestClientSubmitError::none; }
 };
 
 struct RestClientTakeResult {
     u32 body_bytes;
     RestClientTakeError error;
 
-    constexpr bool ok() const noexcept {
-        return error == RestClientTakeError::none;
-    }
+    constexpr bool ok() const noexcept { return error == RestClientTakeError::none; }
 };
 
 struct RestSharedState;
@@ -244,8 +217,9 @@ struct RestClient {
     volatile LONG native_error;
     volatile LONG request_state;
     volatile LONG64 current_request_id;
-    volatile LONG64 requests;
-    volatile LONG64 responses;
+    // The worker thread alone writes and reads these (the diagnostics of each completed response).
+    u64 requests;
+    u64 responses;
     volatile LONG authentication_rejected;
     volatile LONG required_action;
     RestSharedState* shared;
@@ -271,24 +245,23 @@ struct RestEndpointGateEntry {
     u16 generation, in_flight;
 };
 static_assert(sizeof(RestEndpointGateEntry) == 32);
+// The pauses Discord's answers set (rest_rate_pause): each path's, and the
+// global one a global 429 sets for every request.
 struct RestEndpointGate {
     RestEndpointGateEntry entries[kRestEndpointGateCapacity];
+    u64 global_retry_at_ms;
 };
 
-// One account-wide scheduler shared by two independent connections. The lock
-// only covers scheduling and committing results, never DNS, TLS, HTTP, decoding
-// or waiting.
+// The state two independent connections of one account share. The lock only
+// covers admission and committing results, never DNS, TLS, HTTP, decoding or
+// waiting.
 struct RestSharedState {
     SrwLock lock;
-    RestRateScheduler scheduler;
-    RestRateBucket buckets[32];
-    RestRateBinding bindings[64];
     RestClient* clients[2];
     RestClient* mutation_owner;
     volatile LONG authentication_rejected;
     volatile LONG required_action;
-    // Future-admission floors are separate from Discord rate-limit buckets.
-    // Preserve these across individual worker replacement, until account reset.
+    // Preserve the pauses across individual worker replacement, until account reset.
     RestEndpointGate endpoint_gate;
 };
 
@@ -305,7 +278,6 @@ struct RestUserConfiguration {
     // Optional live metadata that outlives the client; each request then
     // carries its current super properties and locale instead of the copied ones.
     ClientSessionMetadata* metadata;
-    // Optional Accept-Language value.
     Utf8View accept_language;
 };
 
@@ -322,8 +294,8 @@ RestClientResult rest_client_start_user(RestClient* client, SecureBuffer* creden
 
 // Starts a credential-free client whose request surface is restricted to the
 // enumerated user-auth operations, including the one-time Remote Auth ticket
-// exchange. Request/TLS-record/decrypted-response storage is VirtualLock-backed
-// and erased before release.
+// exchange. Request/TLS-record/decrypted-response storage is a
+// secure buffer, erased before release.
 // Startup caches nonsecret client-properties, locale, and optional IANA timezone
 // in the ordinary owner allocation. Auth requests never attach Authorization.
 RestClientResult rest_client_start_user_auth(RestClient* client,
@@ -341,8 +313,6 @@ void rest_client_set_required_action(RestClient* client,
                                      AccountRequirement action) noexcept;
 RestClientSubmitResult rest_client_submit(RestClient* client,
                                           const RestClientRequest& request) noexcept;
-// The common request shape: default timeout, no audit reason, extra headers or
-// multipart boundary.
 __declspec(noinline) inline RestClientSubmitResult rest_client_submit(RestClient* client,
                                                                       const ConstSlice<u8>& target,
                                                                       const ConstSlice<u8>& body,
@@ -395,8 +365,7 @@ bool rest_client_cancel(RestClient* client, u64 request_id) noexcept;
 // none when the request was claimed, busy when it was not.
 inline RestClientSubmitResult rest_client_cancel_result(RestClient* client,
                                                         u64 request_id) noexcept {
-    if (!client || !request_id)
-        return {RestClientSubmitError::invalid_input};
+    if (!client || !request_id) return {RestClientSubmitError::invalid_input};
     return {rest_client_cancel(client, request_id) ? RestClientSubmitError::none
                                                            : RestClientSubmitError::busy};
 }
@@ -429,4 +398,4 @@ RestClientResult rest_client_stop(RestClient* client, u32 timeout_ms) noexcept;
 RestClientResult rest_client_stop_user_auth(RestClient* client, u32 timeout_ms,
                                             RestClientResponse* receipt) noexcept;
 
-} // namespace maicord
+}

@@ -1,7 +1,7 @@
-// The log of the UI probe (MaiCordUiProbe), linked in place of src/core/log.cpp: each line goes to standard output,
-// where CTest keeps it beside the probe's result, in the client's line format; nothing reaches maicord.log.
+// The log of the showcase probe (MaiCordShowcaseProbe), linked in place of src/core/log.cpp: each line goes to
+// standard output, where the test run keeps it beside the probe's result, in the client's line format; nothing reaches
+// maicord.log.
 #include "maicord/core/log.hpp"
-#include "maicord/core/decimal.hpp"
 #include "maicord/core/memory.hpp"
 
 #include "maicord/core/win32_kernel.hpp"
@@ -19,7 +19,7 @@ constexpr u32 kPrefixCharacters = kStampCharacters + 10; // stamp, ".mmm [L] ["
 SRWLOCK g_lock{};
 char g_line[kLineBytes];
 
-LineWriter begin_line(LogLevel level, const char* component) noexcept {
+void write_line(LogLevel level, const char* component, const char* first, const char* second) noexcept {
     SYSTEMTIME time{};
     GetLocalTime(&time);
     AcquireSRWLockExclusive(&g_lock);
@@ -29,12 +29,10 @@ LineWriter begin_line(LogLevel level, const char* component) noexcept {
     copy_bytes(g_line + kStampCharacters + 4, " [?] [", 6);
     g_line[kStampCharacters + 6] = level_letter(level);
     LineWriter writer{g_line + kPrefixCharacters, g_line + kLineBytes};
-    writer.put(component ? component : "unknown");
+    writer.put(component);
     writer.put("] ");
-    return writer;
-}
-
-void commit_line(LineWriter writer, LogLevel) noexcept {
+    writer.put(first);
+    writer.put(second);
     writer.put("\r\n");
     DWORD written = 0;
     WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), g_line, static_cast<DWORD>(writer.at - g_line), &written, nullptr);
@@ -43,9 +41,7 @@ void commit_line(LineWriter writer, LogLevel) noexcept {
 
 } // namespace
 
-bool log_open() noexcept {
-    return true;
-}
+bool log_open() noexcept { return true; }
 
 void log_close() noexcept {}
 

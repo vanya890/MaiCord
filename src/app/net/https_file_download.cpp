@@ -8,6 +8,7 @@
 #include "maicord/protocol/media/attachment_download.hpp"
 #include "maicord/core/memory.hpp"
 #include "maicord/core/scratch_pages.hpp"
+#include "maicord/core/deadline.hpp"
 #include "maicord/core/time.hpp"
 #include "maicord/core/deadline.hpp"
 #include "maicord/core/log_event.hpp"
@@ -31,10 +32,7 @@ struct Runtime {
     AttachmentDownloadResponsePolicy policy;
     HttpsFileDownloadResult result;
     SrwLock result_lock;
-    Clock clock;
-    i64 started;
-    u64 deadline, idle_deadline_ms, request_expected_bytes, expected_bytes, notify_at, retry_at_ms;
-    u32 retry_attempts;
+    u64 deadline, expected_bytes, notify_at;
     FileSnapshot destination;
     // The record that the TLS stream decrypted in place. The stream reads no more input while the
     // handler holds a part of it (pause), so the bytes stay where they are until pump takes them all.
@@ -50,14 +48,12 @@ struct Runtime {
     wchar_t path[2 * (kHttpsFileDownloadMaximumPathUnits + 1)];
     // Whole pages, which the stream decommits when it drains (release_pages) instead of writing them.
     alignas(4096) u8 encrypted[128 * 1024];
-    u8 handshake[256 * 1024], record[64 * 1024];
+    u8 handshake[32 * 1024], record[20 * 1024];
 };
 void phase(HttpsFileDownload* owner, HttpsFileDownloadPhase value) noexcept {
-    InterlockedExchange(&owner->phase, static_cast<LONG>(value));
+    write_release(&owner->phase, static_cast<LONG>(value));
 }
-bool cancelled(HttpsFileDownload* owner) noexcept {
-    return ReadAcquire(&owner->cancelled) != 0;
-}
+bool cancelled(HttpsFileDownload* owner) noexcept { return ReadAcquire(&owner->cancelled) != 0; }
 void drain(HttpsFileDownload* owner, Runtime* r, HttpsFileDownloadError error, u32 native = 0) noexcept {
     if (r->draining || r->published) return;
     r->retry_pending = false;
@@ -76,8 +72,7 @@ u64 maximum_bytes(const Runtime* r) noexcept {
                                                                    : r->expected_bytes;
 }
 void hex(wchar_t* output, u64 value, u32 digits) noexcept {
-    for (u32 i = digits; i; --i, value >>= 4)
-        output[i - 1] = L"0123456789abcdef"[value & 15];
+    for (u32 i = digits; i; --i, value >>= 4) output[i - 1] = L"0123456789abcdef"[value & 15];
 }
 StagedFileResult create_stage(NetworkLoop* loop, Runtime* r) noexcept {
     static volatile LONG serial = 0;
@@ -147,12 +142,9 @@ NetworkWorkerStep finish(HttpsFileDownload* owner, Runtime* r) noexcept {
             }
         }
         AcquireSRWLockExclusive(r->result_lock.native());
-        const bool cleanup_changed = r->result.cleanup_pending != r->staged.stage_owned ||
-            r->result.cleanup_native_error != cleanup;
+        const bool cleanup_changed = r->result.cleanup_pending != r->staged.stage_owned;
         r->result.cleanup_pending = r->staged.stage_owned;
-        r->result.cleanup_native_error = cleanup;
         if (!r->published) {
-            r->result.elapsed_us = clock_microseconds(r->clock, r->started, clock_now());
             r->result.file_bytes = known_bytes(r);
             r->result.committed_bytes = static_cast<u64>(ReadAcquire64(&owner->committed_bytes));
             r->result.phase = HttpsFileDownloadPhase::complete;
@@ -177,7 +169,6 @@ bool pump(Runtime* r) noexcept {
         const auto step = http_response_stream_feed(&r->response, input, r->plaintext_closed);
         r->plaintext_offset += step.accepted;
         r->result.status_code = r->response.parsed_head.status_code;
-        // A length from the response is exact once the head names it.
         if (r->expected_bytes == kHttpsFileDownloadSizeFromResponse &&
             r->response.expected_body_bytes != kHttpResponseLengthFromHead) {
             r->expected_bytes = r->response.expected_body_bytes;
@@ -205,10 +196,9 @@ TlsStreamReadAction response(void* context, ConstSlice<u8> bytes, bool peer_clos
     return TlsStreamReadAction::continue_read;
 }
 void commit(HttpsFileDownload* owner, Runtime* r) noexcept {
-    phase(owner, HttpsFileDownloadPhase::committing);
-    if (r->response.body_bytes != r->expected_bytes) { drain(owner, r, HttpsFileDownloadError::size_mismatch); return; }
-    if (cancelled(owner)) { drain(owner, r, HttpsFileDownloadError::cancelled, ERROR_OPERATION_ABORTED); return; }
-    if (clock_monotonic_milliseconds() >= r->deadline) { drain(owner, r, HttpsFileDownloadError::timeout, WAIT_TIMEOUT); return; }
+    // The owner shows this phase ("Finishing"): it is told, as of progress and completion.
+    phase(owner, HttpsFileDownloadPhase::committing); event_set(owner->notification);
+    // staged_file_commit checks the size (in the file too), the cancellation and the deadline itself.
     const auto committed = staged_file_commit(&r->staged, r->response.body_bytes, &owner->cancelled, r->deadline);
     HttpsFileDownloadError error = HttpsFileDownloadError::none;
     switch (committed.error) {
@@ -335,12 +325,10 @@ NetworkWorkerStep worker(void* context, NetworkLoop* loop, const NetworkWorkerEv
     auto* owner = static_cast<HttpsFileDownload*>(context);
     auto* r = static_cast<Runtime*>(owner->runtime);
     if (event.kind == NetworkWorkerEventKind::startup_failed) {
-        r->clock = clock_initialize(); r->started = clock_now();
         drain(owner, r, HttpsFileDownloadError::worker, static_cast<u32>(event.poll.completion.native_error));
         finish(owner, r); return {INFINITE, true};
     }
     if (event.kind == NetworkWorkerEventKind::started) {
-        r->clock = clock_initialize(); r->started = clock_now();
         if (cancelled(owner)) drain(owner, r, HttpsFileDownloadError::cancelled, ERROR_OPERATION_ABORTED);
         else start_attempt(owner, loop, r);
     } else if (event.kind == NetworkWorkerEventKind::stop_requested) {
@@ -387,10 +375,7 @@ NetworkWorkerStep worker(void* context, NetworkLoop* loop, const NetworkWorkerEv
     }
     if (r->draining || r->published || r->stopping) return finish(owner, r);
     const u64 now = clock_monotonic_milliseconds();
-    u64 next = r->retry_pending ? minimum(r->retry_at_ms, r->deadline) : r->deadline;
-    if (!r->retry_pending && !r->staged.file.pending)
-        next = minimum(next, r->idle_deadline_ms);
-    return {now >= next ? 0u : static_cast<u32>(minimum<u64>(next - now, 1000)), false};
+    return {wait_milliseconds_until(now, r->deadline), false};
 }
 // The worker has exited, so a stream that started has drained and retired its buffers. The rest is wiped as far as
 // it can hold written bytes: a page that was never written is not made resident only to be cleared.
@@ -418,7 +403,6 @@ inline bool valid_path(ConstSlice<wchar_t> path) noexcept {
     return path[path.count - 1] != L'\\' && path[path.count - 1] != L'/';
 }
 }
-u32 https_file_download_runtime_bytes() noexcept { return static_cast<u32>((sizeof(Runtime) + 4095) & ~4095ull); }
 bool https_file_download_body_settled(const HttpResponseStream& response, u64 expected_bytes) noexcept {
     return response.state == HttpResponseStreamState::complete && !response.pending.count &&
            response.body_bytes == expected_bytes;
@@ -433,7 +417,7 @@ HttpsFileDownloadError https_file_download_start(HttpsFileDownload* owner, const
          (!request.overwrite_authorized || !request.destination.identity.index)))
         return HttpsFileDownloadError::invalid_input;
     reset_value(owner);
-    owner->runtime = commit_pages(https_file_download_runtime_bytes());
+    owner->runtime = commit_pages(sizeof(Runtime));
     if (!owner->runtime) return HttpsFileDownloadError::memory;
     auto* r = static_cast<Runtime*>(owner->runtime);
     // Embed media has no attachment identity: its media-proxy URL is fetched as is.

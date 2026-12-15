@@ -40,8 +40,7 @@ struct MentionMemberQueryOwner {
 // ASCII lower case (toLocaleLowerCase for the queries people type); false
 // when the query cannot be sent (too long or not UTF-8).
 inline bool mention_member_query_fold(Utf8View query, char* output, u32* bytes) noexcept {
-    if (query.bytes > kGatewayGuildMemberQueryMaximumBytes || !utf8_validate(query).valid)
-        return false;
+    if (query.bytes > kGatewayGuildMemberQueryMaximumBytes || !utf8_validate(query).valid) return false;
     for (u32 i = 0; i < query.bytes; ++i)
         output[i] = static_cast<char>(ascii_lower(static_cast<u8>(query.data[i])));
     *bytes = query.bytes;
@@ -49,13 +48,12 @@ inline bool mention_member_query_fold(Utf8View query, char* output, u32* bytes) 
 }
 
 inline u64 mention_member_query_key(u64 guild_id, const Utf8View& folded) noexcept {
-    return hash64_counted_bytes(hash64_mix(kHash64Seed, guild_id), folded.data, folded.bytes) | 1;
+    return hash64_words(hash64_mix(kHash64Seed, guild_id), folded.data, folded.bytes) | 1;
 }
 
 inline bool mention_member_query_recent(const MentionMemberQueryOwner& owner, u64 key, u64 now_ms) noexcept {
     for (const auto& record : owner.sent)
-        if (record.key == key && now_ms - record.sent_at_ms < kMentionMemberQueryCacheMs)
-            return true;
+        if (record.key == key && now_ms - record.sent_at_ms < kMentionMemberQueryCacheMs) return true;
     return false;
 }
 
@@ -72,8 +70,7 @@ inline bool mention_member_query_note(MentionMemberQueryOwner* owner, u64 guild_
                                       Utf8View query, u64 now_ms) noexcept {
     char folded[kGatewayGuildMemberQueryMaximumBytes];
     u32 bytes = 0;
-    if (!mention_member_query_fold(query, folded, &bytes))
-        return false;
+    if (!mention_member_query_fold(query, folded, &bytes)) return false;
     if (mention_member_query_recent(*owner, mention_member_query_key(guild_id, {folded, bytes}), now_ms)) {
         mention_member_query_cancel(owner);
         return false;
@@ -98,8 +95,7 @@ inline u64 mention_member_query_next_wake(const MentionMemberQueryOwner& owner) 
 // The opcode 8 request once the timer expired; false while waiting.
 inline bool mention_member_query_due(const MentionMemberQueryOwner& owner, u64 now_ms,
                                      GatewayGuildMemberRequest* request) noexcept {
-    if (!owner.due_at_ms || now_ms < owner.due_at_ms)
-        return false;
+    if (!owner.due_at_ms || now_ms < owner.due_at_ms) return false;
     reset_value(request);
     request->guild_id = owner.guild_id;
     request->channel_id = owner.channel_id;
@@ -123,4 +119,4 @@ inline void mention_member_query_complete(MentionMemberQueryOwner* owner, const 
     mention_member_query_cancel(owner);
 }
 
-} // namespace maicord
+}

@@ -8,7 +8,7 @@
 # Per release: set pkgver, run `updpkgsums` (the tarball's SHA-256 is also in its .sha256 asset), `makepkg --printsrcinfo >
 # .SRCINFO`, and push both to the AUR repository of maicord-bin (docs: packaging/README.md).
 pkgname=maicord-bin
-pkgver=0.8.3
+pkgver=0.9.0
 pkgrel=1
 pkgdesc='A lightweight, native Discord client (unofficial), from the release tarball'
 arch=('x86_64')
@@ -31,9 +31,8 @@ optdepends=(
     'fontconfig: system fonts and the fallback for scripts the bundled fonts lack'
     'noto-fonts-emoji: colour emoji'
     'noto-fonts-cjk: Chinese, Japanese and Korean text'
-    'hunspell: spell checking'
+    'enchant: spell checking'
     'hunspell-en_us: English dictionary for spell checking (any Hunspell dictionary of your language)'
-    'enchant: spell checking through Enchant when Hunspell is not installed'
     'xdg-desktop-portal: file chooser, settings and global shortcut portals'
     'gnome-keyring: Secret Service to keep the sign-in key (KeePassXC and KWallet work too)'
 )
@@ -42,7 +41,7 @@ conflicts=('maicord')
 # The program is a hardened, stripped, size-optimized image: leave its bytes as released.
 options=('!strip' '!debug')
 source_x86_64=("$pkgname-$pkgver-x86_64.tar.gz::https://github.com/maj113/MaiCord/releases/download/v$pkgver/maicord-$pkgver-linux-x86_64.tar.gz")
-sha256sums_x86_64=('fab0dfba5c532169fb700e0a57dd388c6f45f4e780b1a9035c4a56d1bee9e355') # updpkgsums
+sha256sums_x86_64=('77aee0079b5179e3a27db0872353fe746ffee062113bd5d08f6713088999e518') # updpkgsums
 
 package() {
     cd "maicord-$pkgver-linux-x86_64"

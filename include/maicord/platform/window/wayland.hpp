@@ -15,6 +15,16 @@ namespace maicord {
 // the creation of the window.
 void* window_wayland_connect() noexcept;
 
+// The minimum client size, which the compositor enforces on resizes (Windows answers WM_GETMINMAXINFO instead).
+void window_set_min_size(Window window, u32 width_px, u32 height_px) noexcept;
+
+// Presentation: queues one frame callback on the surface (answered through the frame listener when the compositor
+// wants the next frame); it rides the next commit, which the GPU backend's buffer swap makes. False while the window is
+// hidden: the caller must not present, because no buffer may reach the unmapped surface.
+bool window_frame_callback_request(Window window) noexcept;
+using FrameListener = void (*)(u32 time_ms) noexcept;
+void window_set_frame_listener(Window window, FrameListener listener) noexcept;
+
 // Activation (xdg-activation-v1). window_request_attention(Attention::flash) asks the compositor to focus the window,
 // or mark it urgent when focus stealing is refused; it needs a recent input event for the token.
 // Focuses the window with a token someone else made: the XDG_ACTIVATION_TOKEN of a second launch or the activation-token
@@ -41,7 +51,7 @@ bool window_wayland_system_bell() noexcept;
 // Text input (IME, zwp_text_input_v3). The app says a text field has focus, with the text around the caret and where the
 // caret is; the input method answers with ime_preedit, ime_commit and ime_delete_surrounding events (UTF-16, delete_*
 // in UTF-16 units). Without the protocol the call returns false and the keyboard's own text is all there is.
-enum class TextInputPurpose : u8 { normal, digits, number, phone, url, email, password, pin };
+enum class TextInputPurpose : u8 { normal, digits };
 struct TextInputRequest {
     Utf8View surrounding;  // UTF-8 text around the caret; cut at most 4000 bytes at character boundaries; unused when sensitive
     u32 cursor_byte, anchor_byte;  // caret and selection anchor in `surrounding`

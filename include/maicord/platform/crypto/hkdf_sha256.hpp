@@ -2,20 +2,12 @@
 #include "maicord/platform/crypto/secure_buffer.hpp"
 
 namespace maicord {
-enum class KdfError : u8 {
-    none,
-    invalid_input,
-    not_initialized,
-    storage,
-    platform_failure
-};
+enum class KdfError : u8 { none, invalid_input, not_initialized, storage, platform_failure };
 struct KdfResult {
     u32 bytes;
     i32 native_status;
     KdfError error;
-    constexpr bool ok() const noexcept {
-        return error == KdfError::none;
-    }
+    constexpr bool ok() const noexcept { return error == KdfError::none; }
 };
 // Shared by a single worker, not per sender/key. No copying or concurrent use.
 // One locked hash-object buffer is reused, then erased after every operation;
@@ -46,9 +38,9 @@ inline KdfResult hkdf_sha256_extract(KdfSha256Workspace& workspace, ConstSlice<u
                                      ConstSlice<u8> input_key_material, Slice<u8> output) noexcept {
     return hmac_sha256_prefixed(workspace, salt, {}, {&input_key_material, 1}, output);
 }
-// Output.count is the requested length, from 1 through 255*32 bytes, with a nonempty PRK. MLS's initial DAVE
-// ratchet seed is 16 bytes, so this implements the Expand operation for that key length too; the caller decides
-// where key material comes from.
+// Output.count is the requested length, from 1 through 32 bytes (one block: the MLS, HPKE and DAVE callers ask for 12,
+// 16 or 32), with a nonempty PRK. MLS's initial DAVE ratchet seed is 16 bytes, so this implements the Expand
+// operation for that key length too; the caller decides where key material comes from.
 KdfResult hkdf_sha256_expand(KdfSha256Workspace& workspace, ConstSlice<u8> prk,
                              ConstSlice<ConstSlice<u8>> info, Slice<u8> output) noexcept;
 } // namespace maicord

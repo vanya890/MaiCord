@@ -11,7 +11,7 @@
 #include "test_mode.hpp"
 #include "maicord/ui/widgets/kit.hpp"
 #include "maicord/core/win32_process.hpp"
-#include "../store/store_host.hpp"
+#include "maicord/core/os_text.hpp"
 #include "user_settings.hpp"
 #include "account_settings.hpp"
 #include "keybinds_settings.hpp"
@@ -26,6 +26,9 @@
 #include "maicord/ui/chat/messages/scene.hpp"
 #include "maicord/ui/chat/messages/rich_layout.hpp"
 #include "maicord/ui/text/timestamp_format.hpp"
+#if defined(MAICORD_TOUCH_SHELL)
+#include "../shell/touch_shell.hpp"
+#endif
 
 namespace maicord::app_detail {
 
@@ -47,7 +50,20 @@ bool settings_allowed() noexcept {
     return g_app.account_ui && (!g_app.login.visible || g_signed_out.active);
 }
 
+#if defined(MAICORD_TOUCH_SHELL)
+// A touch screen leaves the desktop-only pages out (settings_panel_touch), and a desktop the touch screen's own pages
+// (Chat, whose rows Appearance holds there, and Web Browser, a phone's choice).
+static bool touch_hidden(u64 panel) noexcept {
+    return kUiTouchShell ? !settings_panel_touch(static_cast<SettingsPanel>(panel)) : panel >= kSettingsCatalogPanelCount;
+}
+#endif
+
 bool page_allowed(const UiPageKey& page) noexcept {
+#if defined(MAICORD_TOUCH_SHELL)
+    if (page.owner_id == kSettingsNativeOwner && page.page_id >= 1 && page.page_id <= kSettingsPanelCount &&
+        touch_hidden(page.page_id - 1))
+        return false;
+#endif
     return !g_signed_out.active ||
            (page.owner_id == kSettingsNativeOwner && page.page_id >= 1 &&
             page.page_id <= kSettingsPanelCount &&
@@ -80,8 +96,7 @@ bool theme_binding(SettingBinding binding) noexcept {
 const UiSettingsSchemaNode* control_node(u64 id, SettingBinding* binding) noexcept {
     UiSettingsSchemaLocation location{};
     const auto* node = settings_control_location(id, &location) ? settings_catalog_node(location) : nullptr;
-    if (binding)
-        *binding = node ? binding_of(*node) : SettingBinding::none;
+    if (binding) *binding = node ? binding_of(*node) : SettingBinding::none;
     return node;
 }
 BackgroundTheme gradient_edit_base() noexcept {
@@ -99,10 +114,8 @@ bool persist() noexcept {
                                                          &g_app.preferences_request_revision);
     g_app.preferences_save_failed = !result;
     g_app.preferences_save_pending = result;
-    if (g_app.settings)
-        g_app.settings->save_failed = !result;
-    if (!result)
-        log_u64(LogLevel::warning, "preferences", "save_queue_failed", thread_last_error());
+    if (g_app.settings) g_app.settings->save_failed = !result;
+    if (!result) log_u64(LogLevel::warning, "preferences", "save_queue_failed", thread_last_error());
     return result;
 }
 
@@ -127,9 +140,9 @@ static Utf8View g_theme_tiles[kInstalledThemeTiles + 1];
 // Accessibility's preview sample: your name, the official preview's role colour (#dd80f4) at the user-colour
 // saturation and Role Colors' style, and the display choices it follows. Projected with its row; the row's
 // selected_choice carries a digest so a change repaints the page.
-UiSettingsPreview g_accessibility_preview{};
-char g_preview_author[kUserDisplayNameMaximumBytes], g_preview_time[48];
-UiSettingsAvatarMedia g_preview_avatars[4];
+static UiSettingsPreview g_accessibility_preview;
+static char g_preview_author[kUserDisplayNameMaximumBytes], g_preview_time[48];
+static UiSettingsAvatarMedia g_preview_avatars[4];
 u32 project_accessibility_preview() noexcept {
     auto& s = g_accessibility_preview;
     const auto& p = g_app.preferences;
@@ -138,8 +151,7 @@ u32 project_accessibility_preview() noexcept {
         if (const auto* self = user_store_find(g_app.account_ui->user_store, g_app.account_ui->chat_state.self_user_id))
             s.author = {g_preview_author, utf8_copy_truncated(g_preview_author, sizeof(g_preview_author),
                                                               user_store_name(g_app.account_ui->user_store, *self))};
-    if (!s.author.bytes)
-        s.author = utf8_literal("You");
+    if (!s.author.bytes) s.author = utf8_literal("You");
     s.compact = g_app.message_scene.display.compact;
     s.reactions = message_rich_display().reactions;
     s.underline = p.underline_links;
@@ -164,8 +176,7 @@ u32 project_accessibility_preview() noexcept {
     if (!avatars[0].hash_bytes)
         avatars[0] = application_listed_user_avatar_media(
             g_app.account_ui ? g_app.account_ui->chat_state.self_user_id : 0, {}, 0);
-    for (u16 i = 1; i < 4; ++i)
-        avatars[i] = application_listed_user_avatar_media(1, {}, i + 1);
+    for (u16 i = 1; i < 4; ++i) avatars[i] = application_listed_user_avatar_media(1, {}, i + 1);
     s.avatars = avatars;
     u64 digest = hash64_bytes(kHash64Seed, s.author.data, s.author.bytes) ^ hash64_bytes(kHash64Seed, s.time.data, s.time.bytes) ^
                  hash64_bytes(kHash64Seed, avatars[0].hash, avatars[0].hash_bytes);
@@ -183,8 +194,11 @@ static bool project_node(const ApplicationSettings& settings, u32 panel, u32 ind
     const auto binding = binding_of(node);
 #if !defined(_WIN32)
     // A row this system has no backing for is left out, and so is its search hit (settings_binding_unavailable).
-    if (settings_binding_unavailable(binding))
-        return false;
+    if (settings_binding_unavailable(binding)) return false;
+#endif
+#if defined(MAICORD_TOUCH_SHELL)
+    // A touch screen leaves the desktop's rows out (settings_node_touch), and their search hits.
+    if (kUiTouchShell && !settings_node_touch(node)) return false;
 #endif
     const auto custom = application_custom_theme_view();
     const bool theme_idle = !custom.busy && !custom.previewing;
@@ -193,7 +207,7 @@ static bool project_node(const ApplicationSettings& settings, u32 panel, u32 ind
     *presentation = {static_cast<UiSettingsVariant>(node.variant),
                      static_cast<u8>(node.flags & ui_settings_schema_marks ? ui_settings_presentation_marks : 0),
                      node.default_choice_slot}; // 0xffff is kUiSettingsNoDefault
-    if (binding == SettingBinding::accessibility_preview) {
+    if (!kUiTouchShell && binding == SettingBinding::accessibility_preview) {
         // Discord's example messages, avatars and button.
         static constexpr Utf8View texts[]{utf8_literal("what happened to all the beans"),
                                           utf8_literal("here\xE2\x80\x99s a link "),
@@ -206,10 +220,16 @@ static bool project_node(const ApplicationSettings& settings, u32 panel, u32 ind
     }
     if (binding == SettingBinding::update_changelog)
         return application_updates_project(binding, control, presentation);
-    if (node.kind == UiSettingsControlKind::category)
+    if (node.kind == UiSettingsControlKind::category) {
+#if defined(MAICORD_TOUCH_SHELL)
+        // Appearance's Messages heading says "Show images, videos, and lolcats...", which titles the rows that moved
+        // to the Chat page on a touch screen. The rows it keeps there (avatars, role colors, reply times) take no line.
+        if (kUiTouchShell && utf8_equal(node.key(), utf8_literal("appearance.messages")))
+            control->description = {};
+#endif
         return true;
-    if (application_desktop_settings_project(binding, control))
-        return true;
+    }
+    if (application_desktop_settings_project(binding, control)) return true;
     if (binding != SettingBinding::game_detection && application_activity_settings_project(binding, control))
         return true;
     const auto backend = settings_binding_backend(binding);
@@ -219,11 +239,10 @@ static bool project_node(const ApplicationSettings& settings, u32 panel, u32 ind
         return application_user_settings_project(binding, control, presentation);
     if (backend == SettingBackend::account)
         return application_account_settings_project(binding, control, presentation);
-    if (backend == SettingBackend::keybinds)
+    if (!kUiTouchShell && backend == SettingBackend::keybinds)
         return application_keybinds_settings_project(binding, control);
     auto preferences = g_app.preferences;
-    if (theme_binding(binding))
-        preferences.gradient = gradient_edit_base();
+    if (theme_binding(binding)) preferences.gradient = gradient_edit_base();
     SettingValue value{};
     if (settings_store_read(preferences, binding, &value)) {
         control->checked = value.checked;
@@ -234,33 +253,26 @@ static bool project_node(const ApplicationSettings& settings, u32 panel, u32 ind
     if (binding == SettingBinding::group_spacing) {
         const u16 fallback = g_app.message_scene.display.compact ? 0 : 3;
         presentation->default_choice = fallback;
-        if (control->selected_choice == kUiSettingsNoChoice)
-            control->selected_choice = fallback;
+        if (control->selected_choice == kUiSettingsNoChoice) control->selected_choice = fallback;
     }
-    // Text size in chat left to the theme marks the size nearest its body size.
     if (binding == SettingBinding::chat_font_size && control->selected_choice == kUiSettingsNoChoice) {
         const auto* styles = application_theme().styles;
         control->selected_choice = client_preferences_nearest_mark(
             kClientPreferencesFontSizes, styles && styles->ready ? styles->typography.body_size : 16.f);
     }
-    // Enable Reduced Motion shows what applies: the switch, or the computer's setting while it is followed.
     if (binding == SettingBinding::reduced_motion)
         control->checked = client_preferences_reduced_motion(g_app.preferences, application_system_reduced_motion());
-    // Installed package effects follow the built-in effects.
-    if (binding == SettingBinding::background_effect)
-        application_effects_project(control);
+    if (binding == SettingBinding::background_effect) application_effects_project(control);
     switch (binding) {
     case SettingBinding::theme_base:
     case SettingBinding::theme_color:
         // A custom theme only borrows its base: no built-in tile is the current theme.
-        if (custom.custom_active)
-            control->selected_choice = kUiSettingsNoChoice;
+        if (custom.custom_active) control->selected_choice = kUiSettingsNoChoice;
         control->enabled = theme_idle;
         return true;
     case SettingBinding::background_effect:
     case SettingBinding::gradient_direction:
     case SettingBinding::gradient_intensity:
-        // These edit the built-in gradient. An installed theme is edited with Customize, which keeps its own look.
         control->enabled = theme_idle && !custom.custom_active;
         if (custom.custom_active && binding == SettingBinding::background_effect) {
             static char hint[128 + kClientThemeNameMaximumBytes];
@@ -276,10 +288,8 @@ static bool project_node(const ApplicationSettings& settings, u32 panel, u32 ind
         control->enabled = theme_idle;
         return true;
     case SettingBinding::browse_effects:
-    case SettingBinding::import_theme:
-        return true;
+    case SettingBinding::import_theme: return true;
     case SettingBinding::installed_themes: {
-        // Installed and imported themes, then the tile that opens Themes; the active one is checked.
         const auto installed = application_custom_theme_installed();
         const u32 active = application_custom_theme_installed_active();
         const u32 shown = minimum(installed.count, kInstalledThemeTiles);
@@ -287,8 +297,7 @@ static bool project_node(const ApplicationSettings& settings, u32 panel, u32 ind
         for (u32 i = 0; i < shown; ++i) {
             const u32 at = installed_theme_at(i);
             g_theme_tiles[i] = {installed[at].name, installed[at].name_bytes};
-            if (at == active)
-                control->selected_choice = i;
+            if (at == active) control->selected_choice = i;
         }
         g_theme_tiles[shown] = utf8_literal("Browse");
         control->choices = {g_theme_tiles, shown + 1};
@@ -300,10 +309,14 @@ static bool project_node(const ApplicationSettings& settings, u32 panel, u32 ind
     case SettingBinding::notification_setup:
         control->description = application_notifications_status(&g_app);
         return true;
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__ANDROID__)
     case SettingBinding::windows_notification_settings:
         if (settings.notifications_settings_failed)
+#if defined(_WIN32)
             control->description = utf8_literal("Windows notification settings couldn't open. Try again.");
+#else
+            control->description = utf8_literal("Android's notification settings couldn't open. Try again.");
+#endif
         return true;
 #endif
     case SettingBinding::preferences_retry:
@@ -324,8 +337,7 @@ static bool project_node(const ApplicationSettings& settings, u32 panel, u32 ind
     case SettingBinding::update_notice:
     case SettingBinding::update_release_notes:
         return application_updates_project(binding, control, presentation);
-    default:
-        return true;
+    default: return true;
     }
 }
 
@@ -368,7 +380,8 @@ static u32 project_panel(ApplicationSettings& settings, u32 panel, bool* changed
                 binding == SettingBinding::blocked_list || binding == SettingBinding::ignored_list)
                 count += application_account_settings_list(binding, {controls + count, capacity - count},
                                                            {presentation + count, capacity - count});
-            if (binding == SettingBinding::keybinds_custom || binding == SettingBinding::keybinds_defaults)
+            if (!kUiTouchShell &&
+                (binding == SettingBinding::keybinds_custom || binding == SettingBinding::keybinds_defaults))
                 count += application_keybinds_settings_list(binding, {controls + count, capacity - count},
                                                             {presentation + count, capacity - count});
             if (binding == SettingBinding::registered_games)
@@ -378,7 +391,6 @@ static u32 project_panel(ApplicationSettings& settings, u32 panel, bool* changed
                 count += application_updates_settings_list({controls + count, capacity - count},
                                                            {presentation + count, capacity - count});
         }
-    // A category left without rows (every dynamic row hidden) is dropped.
     u32 kept = 0;
     for (u32 i = 0; i < count; ++i) {
         if (controls[i].kind == UiSettingsControlKind::category &&
@@ -398,48 +410,96 @@ static u32 project_search(ApplicationSettings& settings, bool* changed) noexcept
     const u32 found = ui_settings_schema_search(schema, search_query(settings), {hits, kSettingsSearchHits});
     u32 count = 0;
     const auto emit = [&](const UiSettingsControl& control, const UiSettingsControlPresentation& presentation) noexcept {
-        if (count >= kSettingsControlCapacity)
-            return;
+        if (count >= kSettingsControlCapacity) return;
         const auto look = bounded_look(settings, settings.presentation, count, presentation);
         *changed = *changed || !same_control(settings.controls[count], control) ||
                    !same_presentation(settings.presentation[count], look);
         settings.controls[count] = control;
         settings.presentation[count++] = look;
     };
+#if defined(MAICORD_TOUCH_SHELL)
+    const auto link = [&](u64 id, const Utf8View& label) noexcept {
+        if constexpr (kUiTouchShell)
+            emit({id, label, {}, UiSettingsControlKind::disclosure, true, false},
+                 {UiSettingsVariant::standard, 0, kUiSettingsNoDefault});
+        else
+            emit({id, label, {}, UiSettingsControlKind::category, true, false},
+                 {UiSettingsVariant::standard, ui_settings_presentation_link, kUiSettingsNoDefault});
+    };
+#endif
+#if defined(MAICORD_TOUCH_SHELL)
+    // A phone lists the hits by relevance, not in page order: the hits of a page that the query names, then those whose
+    // label has it, then the rest (a keyword or a description), each in catalog order.
+    for (u32 pass = 0; pass < 3; ++pass)
+#endif
     for (u32 panel = 0; panel < schema.panels.count; ++panel) {
-        if (g_signed_out.active && !settings_panel_signed_out(static_cast<SettingsPanel>(panel)))
-            continue;
+        if (g_signed_out.active && !settings_panel_signed_out(static_cast<SettingsPanel>(panel))) continue;
+#if defined(MAICORD_TOUCH_SHELL)
+        if (touch_hidden(panel)) continue;
+#endif
         const auto& source = schema.panels[panel];
         bool header = false;
         const auto group = [&]() noexcept {
-            if (header)
-                return;
+            if (header) return;
             header = true;
+#if defined(MAICORD_TOUCH_SHELL)
+            link(kSettingsPanelLinkFirst + panel, source.title);
+#else
             emit({kSettingsPanelLinkFirst + panel, source.title, {}, UiSettingsControlKind::category, true, false},
                  {UiSettingsVariant::standard, ui_settings_presentation_link, kUiSettingsNoDefault});
+#endif
         };
+#if defined(MAICORD_TOUCH_SHELL)
+        const bool named = ui_settings_search_text_matches(search_query(settings), source.title);
+#endif
         for (u32 node = 0; node < source.nodes.count; ++node) {
             bool hit = false;
-            for (u32 i = 0; i < found && !hit; ++i)
-                hit = hits[i].panel == panel && hits[i].node == node;
+            for (u32 i = 0; i < found && !hit; ++i) hit = hits[i].panel == panel && hits[i].node == node;
+#if defined(MAICORD_TOUCH_SHELL)
+            if (hit && (named ? 0u
+                        : ui_settings_search_text_matches(search_query(settings), source.nodes[node].label()) ? 1u
+                                                                                                              : 2u) != pass)
+                continue;
+#endif
             UiSettingsControl control{};
             UiSettingsControlPresentation presentation{};
-            if (!hit || !project_node(settings, panel, node, &control, &presentation))
-                continue;
-            group();
+            if (!hit || !project_node(settings, panel, node, &control, &presentation)) continue;
+#if defined(MAICORD_TOUCH_SHELL)
+            if constexpr (kUiTouchShell) {
+                static char crumbs[kSettingsControlCapacity][96];
+                if (count >= kSettingsControlCapacity) continue;
+                control = {control.id,
+                           control.label,
+                           settings_search_crumb_touch(panel, node, crumbs[count], sizeof(crumbs[count])),
+                           UiSettingsControlKind::disclosure,
+                           control.enabled,
+                           false};
+                presentation = {UiSettingsVariant::standard, 0, kUiSettingsNoDefault};
+            } else
+#endif
+                group();
             emit(control, presentation);
         }
-        if (!header && (ui_settings_search_text_matches(search_query(settings), source.title) ||
-                        ui_settings_search_text_matches(search_query(settings), source.keywords)))
+#if defined(MAICORD_TOUCH_SHELL)
+        if (!header && pass == (named ? 0u : 1u) &&
+#else
+        if (!header &&
+#endif
+            (ui_settings_search_text_matches(search_query(settings), source.title) ||
+             ui_settings_search_text_matches(search_query(settings), source.keywords)))
             group();
     }
     for (u32 page = 0; page < settings.registry.count; ++page) {
         const auto& entry = settings.registry.storage[page];
         if (entry.key.owner_id != kSettingsNativeOwner && !g_signed_out.active &&
             ui_settings_search_text_matches(search_query(settings), entry.label))
+#if defined(MAICORD_TOUCH_SHELL)
+            link(kSettingsPanelLinkFirst + 0x100 + page, entry.label);
+#else
             emit({kSettingsPanelLinkFirst + 0x100 + page, entry.label, {}, UiSettingsControlKind::category, true,
                   false},
                  {UiSettingsVariant::standard, ui_settings_presentation_link, kUiSettingsNoDefault});
+#endif
     }
     if (!count)
         emit({kSettingsPanelLinkFirst - 1, utf8_literal("No results"), utf8_literal("Try a different word."),
@@ -466,135 +526,96 @@ void project(ApplicationSettings& settings) noexcept {
     }
     const u32 native = native_page_of(settings);
     if (settings.native_page != native) {
-        // Release the previous borrow before building the next native page.
         for (u32 i = 0; i < kSettingsSearchPage; ++i) {
-            if (settings.content[i].controls.count)
-                changed[i] = true;
+            if (settings.content[i].controls.count) changed[i] = true;
             reset_value(&settings.content[i].controls);
-            settings.content[i].presentation = nullptr;
-            settings.content[i].meters = nullptr;
-            settings.content[i].avatar_media = nullptr;
-            settings.content[i].list_items = nullptr;
         }
         settings.native_page = native;
         application_voice_settings_visible(native == static_cast<u32>(SettingsPanel::voice) + 1);
         application_updates_visible(native == static_cast<u32>(SettingsPanel::updates) + 1);
-        application_keybinds_settings_visible(native == static_cast<u32>(SettingsPanel::keybinds) + 1);
+        if (!kUiTouchShell)
+            application_keybinds_settings_visible(native == static_cast<u32>(SettingsPanel::keybinds) + 1);
         application_account_settings_visible(native >= 1 && native <= kSettingsPanelCount
                                                  ? static_cast<SettingsPanel>(native - 1)
                                                  : SettingsPanel::count);
     }
-    auto& appearance = settings.content[static_cast<u32>(SettingsPanel::appearance)];
-    // The page's one-line subtitle; theme import and save feedback lives on the Themes page.
-    const Utf8View summary = settings_catalog_panel(SettingsPanel::appearance).summary;
-    if (!utf8_equal(appearance.description, summary)) {
-        appearance.description = summary;
-        changed[static_cast<u32>(SettingsPanel::appearance)] = true;
-    }
-    CatalogKind store_kind{};
-    if (application_store_kind(native, &store_kind)) {
-        // A host page: the store scene draws its own column in the rectangle the settings scene gives it.
-    } else if (native == static_cast<u32>(SettingsPanel::updates) + 1 && application_updates_settings_bank()) {
-        // Updates borrows its own bank for the changelog rows and the status
-        // card's progress meter.
+    // The store pages are host pages: their scene draws its own column in the rectangle the settings scene gives it.
+    if (native && !settings.content[native - 1].host) {
+        // Updates (its changelog rows and the status card's meter), Keybinds (every default shortcut), Connected Apps
+        // (every connection's display options and authorized app) and Messaging Permissions (every blocked and
+        // ignored account) borrow banks of their own; the other panels and the search results share this one.
         auto& page = changed[native - 1];
         auto& content = settings.content[native - 1];
-        auto& bank = *application_updates_settings_bank();
-        const u32 count = project_panel(settings, native - 1, &page, bank.controls, bank.presentation,
-                                        kApplicationUpdatesSettingsRows);
-        UiSettingsSchemaLocation location{};
-        const u64 status = settings_catalog_binding(SettingBinding::update_status, &location)
-                               ? settings_control_id(location.panel, location.node)
-                               : 0;
-        for (u32 i = 0; i < count; ++i)
-            bank.meters[i] = bank.controls[i].id == status ? application_updates_meter() : kUiSettingsNoMeter;
-        page = page || content.controls.count != count || content.controls.data != bank.controls;
-        content.controls = {bank.controls, count};
-        content.presentation = bank.presentation;
-        content.list_items = nullptr;
-        content.meters = bank.meters;
-        content.avatar_media = nullptr;
-    } else if (native == static_cast<u32>(SettingsPanel::keybinds) + 1) {
-        // Keybinds borrows its own bank, sized for every default shortcut.
-        auto& page = changed[native - 1];
-        auto& content = settings.content[native - 1];
-        UiSettingsControl* controls = nullptr;
-        UiSettingsControlPresentation* presentation = nullptr;
-        application_keybinds_settings_bank(&controls, &presentation);
-        const u32 count =
-            project_panel(settings, native - 1, &page, controls, presentation, kKeybindsSettingsBankCapacity);
-        page = page || content.controls.count != count || content.controls.data != controls;
-        content.controls = {controls, count};
-        content.presentation = presentation;
-        content.avatar_media = nullptr;
-        content.meters = nullptr;
-    } else if (UiSettingsControl* controls = nullptr;
-               (native == static_cast<u32>(SettingsPanel::authorized_apps) + 1 ||
-                native == static_cast<u32>(SettingsPanel::content_social) + 1) &&
-               application_account_settings_bank(&controls, nullptr)) {
-        // Connected Apps (every connection's display options and every authorized app) and Messaging Permissions
-        // (every blocked and ignored account) borrow the account bank.
-        auto& page = changed[native - 1];
-        auto& content = settings.content[native - 1];
-        UiSettingsControlPresentation* presentation = nullptr;
-        application_account_settings_bank(&controls, &presentation);
-        const u32 count = project_panel(settings, native - 1, &page, controls, presentation, kAccountSettingsBankRows);
-        page = page || content.controls.count != count || content.controls.data != controls;
-        content.controls = {controls, count};
-        content.presentation = presentation;
-        content.avatar_media = nullptr;
-        content.meters = nullptr;
-    } else if (native) {
-        auto& page = changed[native - 1];
+        auto* updates =
+            native == static_cast<u32>(SettingsPanel::updates) + 1 ? application_updates_settings_bank() : nullptr;
+        UiSettingsControl* controls = settings.controls;
+        UiSettingsControlPresentation* presentation = settings.presentation;
+        u32 capacity = kSettingsControlCapacity;
+        if (updates) {
+            controls = updates->controls;
+            presentation = updates->presentation;
+            capacity = kApplicationUpdatesSettingsRows;
+        } else if (!kUiTouchShell && native == static_cast<u32>(SettingsPanel::keybinds) + 1) {
+            application_keybinds_settings_bank(&controls, &presentation);
+            capacity = kKeybindsSettingsBankCapacity;
+        } else if ((native == static_cast<u32>(SettingsPanel::authorized_apps) + 1 ||
+                    native == static_cast<u32>(SettingsPanel::content_social) + 1) &&
+                   application_account_settings_bank(&controls, &presentation))
+            capacity = kAccountSettingsBankRows;
         const u32 count = native == kSettingsSearchPage
                               ? project_search(settings, &page)
-                              : project_panel(settings, native - 1, &page, settings.controls, settings.presentation,
-                                              kSettingsControlCapacity);
-        auto& content = settings.content[native - 1];
-        page = page || content.controls.count != count;
-        content.controls = {settings.controls, count};
-        content.presentation = settings.presentation;
-        // Accessibility's preview row draws this sample (project_accessibility_preview).
-        content.preview = &g_accessibility_preview;
-        // The account card draws the cached self avatar over its initials,
-        // through the same user-avatar key as the footer and message authors.
-        UiSettingsSchemaLocation card{};
-        const u64 card_id =
-            settings_catalog_binding(SettingBinding::account_card, &card) ? settings_control_id(card.panel, card.node) : 0;
-        const auto self = self_avatar_media();
-        for (u32 i = 0; i < count; ++i) {
-            const auto media = card_id && settings.controls[i].id == card_id && i < kSettingsAvatarRows
-                                   ? self
-                                   : UiSettingsAvatarMedia{};
-            if (i < kSettingsAvatarRows && !same_avatar_media(settings.avatar_media[i], media)) {
-                settings.avatar_media[i] = media;
-                page = true;
+                              : project_panel(settings, native - 1, &page, controls, presentation, capacity);
+        // A page that moved banks, or was released, has other rows: the shared bank's avatar media follow its rows.
+        page = page || content.controls.count != count || content.controls.data != controls;
+        content.controls = {controls, count};
+        content.presentation = presentation;
+        content.avatar_media = nullptr;
+        content.meters = nullptr;
+        if (updates) {
+            UiSettingsSchemaLocation location{};
+            const u64 status = settings_catalog_binding(SettingBinding::update_status, &location)
+                                   ? settings_control_id(location.panel, location.node)
+                                   : 0;
+            for (u32 i = 0; i < count; ++i)
+                updates->meters[i] = controls[i].id == status ? application_updates_meter() : kUiSettingsNoMeter;
+            content.meters = updates->meters;
+        } else if (controls == settings.controls) {
+            content.preview = &g_accessibility_preview;
+            // The account card draws the cached self avatar over its initials,
+            // through the same user-avatar key as the footer and message authors.
+            UiSettingsSchemaLocation card{};
+            const u64 card_id = settings_catalog_binding(SettingBinding::account_card, &card)
+                                    ? settings_control_id(card.panel, card.node)
+                                    : 0;
+            const auto self = self_avatar_media();
+            for (u32 i = 0; i < count; ++i) {
+                const auto media = card_id && controls[i].id == card_id && i < kSettingsAvatarRows
+                                       ? self
+                                       : UiSettingsAvatarMedia{};
+                if (i < kSettingsAvatarRows && !same_avatar_media(settings.avatar_media[i], media)) {
+                    settings.avatar_media[i] = media;
+                    page = true;
+                }
             }
+            content.avatar_media = settings.avatar_media;
+            if (native == static_cast<u32>(SettingsPanel::voice) + 1)
+                content.meters = application_voice_settings_meters({controls, count});
         }
-        page = page || content.avatar_media != settings.avatar_media;
-        content.avatar_media = settings.avatar_media;
-        content.meters = native == static_cast<u32>(SettingsPanel::voice) + 1
-                             ? application_voice_settings_meters({settings.controls, count})
-                             : nullptr;
     }
     for (u32 i = 0; i < kSettingsSearchPage; ++i)
-        if (changed[i])
-            ++settings.content[i].revision;
+        if (changed[i]) ++settings.content[i].revision;
 }
 
-} // namespace settings_detail
+}
 
 UiSettingsAvatarMedia application_user_avatar_media(u64 user_id) noexcept {
     UiSettingsAvatarMedia media{};
-    if (!g_app.account_ui || !user_id)
-        return media;
+    if (!g_app.account_ui || !user_id) return media;
     const auto* user = user_store_find(g_app.account_ui->user_store, user_id);
-    if (!user)
-        return media;
+    if (!user) return media;
     const Utf8View hash = user_store_avatar_hash(*user);
     const u32 variant = user_avatar_variant(hash);
-    if (!variant || !hash.bytes || hash.bytes > kUiSettingsAvatarHashBytes)
-        return media;
+    if (!variant || !hash.bytes || hash.bytes > kUiSettingsAvatarHashBytes) return media;
     media.key = media_asset_user_avatar(user->id, variant, asset_hash_animated(hash));
     media.hash_bytes = static_cast<u8>(hash.bytes);
     copy_bytes(media.hash, hash.data, hash.bytes);
@@ -603,8 +624,7 @@ UiSettingsAvatarMedia application_user_avatar_media(u64 user_id) noexcept {
 
 UiSettingsAvatarMedia application_guild_icon_media(u64 guild_id) noexcept {
     UiSettingsAvatarMedia media{};
-    if (!g_app.account_ui || !guild_id)
-        return media;
+    if (!g_app.account_ui || !guild_id) return media;
     MediaAssetKey key{};
     Utf8View hash{};
     if (!guild_icon_media_key(g_app.account_ui->chat_state, guild_id, &key, &hash) ||
@@ -619,8 +639,7 @@ UiSettingsAvatarMedia application_guild_icon_media(u64 guild_id) noexcept {
 UiSettingsAvatarMedia application_listed_user_avatar_media(u64 user_id, const Utf8View& avatar_hash,
                                                            u16 discriminator) noexcept {
     UiSettingsAvatarMedia media{};
-    if (!user_id)
-        return media;
+    if (!user_id) return media;
     if (const u32 variant = user_avatar_variant(avatar_hash);
         variant && avatar_hash.bytes <= kUiSettingsAvatarHashBytes) {
         media.key = media_asset_user_avatar(user_id, variant, asset_hash_animated(avatar_hash));
@@ -641,25 +660,19 @@ UiSettingsAvatarMedia application_listed_user_avatar_media(u64 user_id, const Ut
 namespace settings_detail {
 
 bool begin_signed_out() noexcept {
-    if (!g_app.login.visible)
-        return g_app.account_ui != nullptr;
-    if (g_signed_out.active)
-        return true;
+    if (!g_app.login.visible) return g_app.account_ui != nullptr;
+    if (g_signed_out.active) return true;
     if (g_signed_out.ending) {
-        // Reopened before the previous session finished: keep its runtime.
         g_signed_out = {true, g_signed_out.created_runtime, false};
         return true;
     }
     const bool created = !g_app.account_ui;
-    if (!application_initialize_account_ui(g_app))
-        return false;
-    // Settings enters over the sign-in screen, not the empty shell behind it.
+    if (!application_initialize_account_ui(g_app)) return false;
     if (!renderer_freeze_login_backdrop(&g_app.renderer, application_theme()))
         log_write(LogLevel::warning, "ui", "login_backdrop_unavailable");
     if (!application_login_view_suspend(true)) {
         renderer_release_settings_backdrop(&g_app.renderer);
-        if (created)
-            application_release_account_ui(g_app);
+        if (created) application_release_account_ui(g_app);
         return false;
     }
     g_signed_out = {true, created, false};
@@ -667,8 +680,7 @@ bool begin_signed_out() noexcept {
 }
 
 void end_signed_out() noexcept {
-    if (g_signed_out.active)
-        g_signed_out = {false, g_signed_out.created_runtime, true};
+    if (g_signed_out.active) g_signed_out = {false, g_signed_out.created_runtime, true};
     // An open that failed after the sign-in screen was frozen must not lend
     // it to a later dialog.
     if (g_app.renderer.settings_backdrop_frozen && !g_app.renderer.settings_scene)
@@ -676,23 +688,19 @@ void end_signed_out() noexcept {
 }
 
 void finish_signed_out() noexcept {
-    if (!g_signed_out.ending)
-        return;
+    if (!g_signed_out.ending) return;
     const bool release = g_signed_out.created_runtime && !g_app.account.instance && g_app.login.visible;
     reset_value(&g_signed_out);
-    if (release)
-        application_release_account_ui(g_app);
+    if (release) application_release_account_ui(g_app);
     if (!application_login_view_suspend(false))
         log_write(LogLevel::warning, "ui", "login_view_resume_failed");
 }
 
 ApplicationSettings* ensure() noexcept {
-    if (g_app.settings)
-        return g_app.settings;
+    if (g_app.settings) return g_app.settings;
     auto* settings = static_cast<ApplicationSettings*>(
         commit_pages(sizeof(ApplicationSettings)));
-    if (!settings)
-        return nullptr;
+    if (!settings) return nullptr;
     // Registration of the native pages cannot fail: the registry is new and holds them all, the keys are distinct and
     // the catalog's panel titles are valid text (settings_runtime checks the catalog).
     static_assert(kSettingsSearchPage <= kSettingsPageCapacity);
@@ -727,17 +735,12 @@ bool recover_rejected_page(ApplicationSettings& settings) noexcept {
     const UiPageKey fallback{kSettingsNativeOwner, static_cast<u64>(SettingsPanel::appearance) + 1};
     if (!ui_page_key_equal(selected->key, fallback) && ui_page_registry_select(&settings.registry, fallback).ok()) {
         project(settings);
-        if (update_scene(settings, application_viewport_dips()))
-            return application_request_frame();
+        if (update_scene(settings, application_viewport_dips())) return application_request_frame();
     }
     application_settings_close(true);
     return true;
 }
-bool refresh() noexcept {
-    if (!application_settings_synchronize())
-        return false;
-    return application_request_frame();
-}
+bool refresh() noexcept { return application_settings_synchronize() && application_request_frame(); }
 
 // Before sign-in no account cache exists; the settings measure through a cache of their own over the renderer.
 static UiTextMeasureRecord g_measure_records[128];
@@ -747,8 +750,7 @@ static u32 g_measure_typography;
 static UiSettingsNavEntry g_navigation[kUiSettingsNavigationMaximum]{};
 
 static UiTextMeasureCache* measure_cache() noexcept {
-    if (g_app.account_ui)
-        return &g_app.account_ui->text_measure_cache;
+    if (g_app.account_ui) return &g_app.account_ui->text_measure_cache;
     if (!g_measure_cache.storage.data &&
         !ui_text_measure_cache_initialize(&g_measure_cache, {g_measure_records, 128}, renderer_text_measure_backend,
                                           &g_app.renderer))
@@ -760,10 +762,51 @@ static UiTextMeasureCache* measure_cache() noexcept {
     return &g_measure_cache;
 }
 
+#if defined(MAICORD_TOUCH_SHELL)
+// The selected choice of `binding`'s row on `panel`, as its page shows it: the touch list's value of the page's row.
+static Utf8View touch_choice(const ApplicationSettings& settings, SettingsPanel panel, SettingBinding binding) noexcept {
+    const auto& nodes = settings_catalog().panels[static_cast<u32>(panel)].nodes;
+    for (u32 i = 0; i < nodes.count; ++i) {
+        if (binding_of(nodes[i]) != binding) continue;
+        UiSettingsControl control{};
+        UiSettingsControlPresentation presentation{};
+        if (!project_node(settings, static_cast<u32>(panel), i, &control, &presentation)) return {};
+        if (control.kind == UiSettingsControlKind::toggle)
+            return control.checked ? control.label : Utf8View{};
+        return control.selected_choice < control.choices.count ? control.choices[control.selected_choice] : Utf8View{};
+    }
+    return {};
+}
+
+}
+
+SettingsTouchValues application_settings_touch_values() noexcept {
+    // App Version's build, Discord's "358.0 (...)".
+    static char build[64];
+    static u32 build_bytes;
+    if (!build_bytes) build_bytes = application_update_build_version_text({build, sizeof(build)});
+    SettingsTouchValues values{utf8_literal("Voice Activity"), {}, {}, {build, build_bytes}};
+    const ApplicationSettings* settings = g_app.settings;
+    if (!settings) return values;
+    // Voice & Video's input mode, Appearance's theme (the base one, else the colour one) and the language.
+    if (const Utf8View push =
+            settings_detail::touch_choice(*settings, SettingsPanel::voice, SettingBinding::voice_input_mode);
+        push.bytes)
+        values.voice = push;
+    values.appearance = settings_detail::touch_choice(*settings, SettingsPanel::appearance, SettingBinding::theme_base);
+    if (!values.appearance.bytes)
+        values.appearance =
+            settings_detail::touch_choice(*settings, SettingsPanel::appearance, SettingBinding::theme_color);
+    values.language = settings_detail::touch_choice(*settings, SettingsPanel::language_time, SettingBinding::language);
+    return values;
+}
+
+namespace settings_detail {
+#endif
+
 static void bind_chrome(ApplicationSettings& settings) noexcept {
     // Widths and wrapped heights come from a text cache (shaped, not estimated).
     ui_settings_scene_bind_measure(&settings.scene, measure_cache());
-    // The signed-out list is a navigation of its own.
     const bool signed_out = g_signed_out.active;
     auto navigation = signed_out ? settings_catalog_navigation_signed_out()
                                  : settings_catalog_navigation(application_account_logout_available());
@@ -771,17 +814,31 @@ static void bind_chrome(ApplicationSettings& settings) noexcept {
     if (attention) {
         const auto dotted = settings_catalog_navigation_dotted(navigation, g_navigation);
         attention = dotted.count != 0;
-        if (attention)
-            navigation = dotted;
+        if (attention) navigation = dotted;
     }
+#if defined(MAICORD_TOUCH_SHELL)
+    u32 revision = settings.registry.revision ^ (signed_out ? 0x8000'0000u : 0u) ^ (attention ? 0x4000'0000u : 0u);
+    if constexpr (kUiTouchShell) {
+        const SettingsTouchValues values = application_settings_touch_values();
+        static UiSettingsNavEntry touch[kUiSettingsNavigationMaximum];
+        navigation = settings_catalog_navigation_touch(navigation, touch, values);
+        // A new value lays the list out again (the entries stay in the same storage).
+        const Utf8View shown[]{values.voice, values.appearance, values.language};
+        for (const Utf8View& value : shown)
+            revision = (revision ^ static_cast<u32>(reinterpret_cast<u64>(value.data) >> 3)) * 0x0100'0193u;
+    }
+    ui_settings_scene_bind_navigation(&settings.scene, navigation, revision);
+#else
     ui_settings_scene_bind_navigation(&settings.scene, navigation,
                                       settings.registry.revision ^ (signed_out ? 0x8000'0000u : 0u) ^ (attention ? 0x4000'0000u : 0u));
+#endif
     // The build and system under the sidebar, as the official client shows its version info.
     static char note[96];
     static u32 note_bytes;
     if (!note_bytes) {
         constexpr Utf8View head = utf8_literal("MaiCord ");
-        constexpr Utf8View system = MAICORD_OS_TEXT("\nWindows x64", "\nLinux x64");
+        // Android: arm64-v8a is the only image the Android build makes.
+        constexpr Utf8View system = MAICORD_OS_TEXT3("\nWindows x64", "\nLinux x64", "\nAndroid arm64 (experimental)");
         copy_bytes(note, head.data, head.bytes);
         const u32 version = application_update_build_version_text({note + head.bytes, 64});
         copy_bytes(note + head.bytes + version, system.data, system.bytes);
@@ -801,8 +858,13 @@ static void bind_chrome(ApplicationSettings& settings) noexcept {
 bool update_scene(ApplicationSettings& settings, const UiRect& viewport) noexcept {
     ui_settings_scene_bind_theme_styles(&settings.scene, application_theme().styles);
     bind_chrome(settings);
+#if defined(MAICORD_TOUCH_SHELL)
+    if constexpr (kUiTouchShell)
+        return ui_settings_scene_update(&settings.scene, &settings.registry,
+                                        application_touch_shell_settings(&settings.scene, viewport));
+#endif
     return ui_settings_scene_update(&settings.scene, &settings.registry, viewport);
 }
 
-} // namespace settings_detail
-} // namespace maicord::app_detail
+}
+}

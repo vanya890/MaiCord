@@ -32,6 +32,8 @@ bool local_thumbnail_begin(LocalThumbnailSink* sink, u32 source_width, u32 sourc
                            Slice<u8> output, Slice<u32> sums) noexcept;
 // One straight RGBA8 source row; the final source row flushes the last block.
 bool local_thumbnail_push_row(LocalThumbnailSink* sink, const u8* rgba) noexcept;
+// local_thumbnail_push_row as the row sink of the streaming WebP and JPEG decoders; `sink` is the LocalThumbnailSink.
+bool local_thumbnail_row(void* sink, u32, const u8* rgba) noexcept;
 constexpr bool local_thumbnail_complete(const LocalThumbnailSink& sink) noexcept {
     return sink.output && sink.row == sink.source_height;
 }
@@ -39,8 +41,8 @@ constexpr bool local_thumbnail_complete(const LocalThumbnailSink& sink) noexcept
 // Expands one reconstructed PNG row (after its filter byte) to RGBA8,
 // including palette, tRNS keys and 16-bit samples.
 bool local_thumbnail_png_row(const PngImage& image, const u8* row, u8* rgba) noexcept;
-// Composites a decoded GIF frame (palette indices) onto a transparent canvas row.
-bool local_thumbnail_gif_row(const GifFrame& frame, const GifPalette& palette, ConstSlice<u8> indices, u32 canvas_width,
+// Composites a decoded GIF frame (its frame.width * frame.height palette indices) onto a transparent canvas row.
+void local_thumbnail_gif_row(const GifFrame& frame, const GifPalette& palette, const u8* indices, u32 canvas_width,
                              u32 y, u8* rgba) noexcept;
 // EXIF orientation 1-8 applied to a small RGBA image; scratch holds a copy.
 bool local_thumbnail_orient(Slice<u8> pixels, u32* width, u32* height, u8 orientation, Slice<u8> scratch) noexcept;
@@ -83,4 +85,4 @@ bool media_fit_begin(MediaFitSink* sink, const MediaFit& fit, MediaFitRegion sou
 // left.
 void media_fit_push_row(MediaFitSink* sink, const u8* rgba) noexcept;
 
-} // namespace maicord
+}

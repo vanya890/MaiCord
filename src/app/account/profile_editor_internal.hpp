@@ -57,6 +57,9 @@ enum : u64 {
     control_misc_error,
     control_status,
     control_status_note,
+#if defined(MAICORD_TOUCH_SHELL)
+    control_profile,
+#endif
 };
 enum Editor : u32 { editor_name, editor_pronouns, editor_bio, editor_count };
 enum class Op : u8 { none, fetch, collectibles, product, save_account, save_profile };
@@ -64,6 +67,11 @@ enum class Pick : u8 { none, avatar, banner };
 enum class Dialog : u8 { none, crop, decoration, effect, nameplate };
 // Settings popups this page opens; their actions are the choice's index + 1 above the popup's base.
 enum : u32 { popup_guild = 0, popup_font = 1000, popup_effect = 2000 };
+#if defined(MAICORD_TOUCH_SHELL)
+// The touch page's sheets: the profile selector's rows (1 Main Profile, 2 + i the server at i) and an item row's
+// Change and Remove (1 + its control's id * 2 + the button).
+enum : u32 { popup_profile = 3000, popup_row = 4000 };
+#endif
 
 // A picked image: file bytes, what the module reported, its crop and its
 // local preview (thumbnail in the preview atlas), and the data URI made
@@ -107,19 +115,26 @@ struct Owner : SettingsModal {
     Utf8View avatar_buttons[2], decoration_buttons[2], effect_buttons[2], banner_buttons[2], nameplate_buttons[2];
     Utf8View theme_choices[2], accent_choices[1], name_color_choices[kProfileNameStyleColors], try_buttons[2];
     Utf8View font_choices[kProfileNameFontCount], effect_choices[kProfileNameEffectCount];
+#if defined(MAICORD_TOUCH_SHELL)
+    // The touch page's profile selector: Main Profile, then the servers (guild_choices).
+    Utf8View profile_choices[kGuildChoices + 1];
+    // The preview's edit button under a pointer that pressed it (none: no press on one).
+    ProfileAction edit_pressed;
+#endif
     ProfileEditorTab tab;
     u64 guild_id;
     u16 guild_generation;
-    // Saved values and the full profile of each tab (the preview's base).
+    // Saved values, the loaded profile with the draft applied (the preview's) and the loaded profile's fixed fields
+    // (all a draft changes; the preview's lists stay as loaded).
     ProfileEditSaved saved;
-    UserProfile base_profile, preview_profile;
+    UserProfile preview_profile;
+    alignas(UserProfile) u8 base_profile[offsetof(UserProfile, roles)];
     ProfileEditorDraft draft;
     ProfileEditorBase base;
     ProfileCollectibleRef base_collectibles[kProfileEditCollectibleMaximum];
     bool loaded, load_failed;
     // Try It Out (no Nitro): Nitro fields are editable for the preview only; Save needs them back to their saved values.
     bool trying;
-    // Pending images and the one being cropped.
     Picked avatar, banner, staged;
     Pick staged_use;
     NativeFilePicker picker;
@@ -132,12 +147,10 @@ struct Owner : SettingsModal {
     bool collectibles_loaded, collectibles_failed;
     ProfileString<64> decoration_asset;
     ProfileString<128> nameplate_asset;
-    // The preview card and its profile effect.
     ProfileScene preview;
     ProfileEffect effect;
     u64 effect_loaded, effect_wanted;
     bool preview_open;
-    // The modal dialog.
     UiProfileDialogScene dialog;
     Dialog dialog_kind;
     UiProfileDialogItem items[kUiProfileDialogItemCapacity];
@@ -163,7 +176,10 @@ struct Owner : SettingsModal {
 
 extern Owner* owner;
 extern u64 lifetime_serial;
-bool connected() noexcept;
+#if defined(MAICORD_TOUCH_SHELL)
+// The editor shows as a touch page (the Settings pages' stack): the touch rows and the header's Save.
+inline bool touch_page() noexcept { return owner && owner->scene.stack_width > 0; }
+#endif
 ChatStateStore& state() noexcept;
 // The UI thread's transient JSON scratch (AccountUiRuntime::message_history_page_structurals): a response is decoded
 // and applied before its handler returns.
@@ -178,7 +194,6 @@ bool editable() noexcept;
 using Editors = SettingsEditors<&owner, editable>;
 // What the account may save, and what the page lets it edit (Try It Out adds the Nitro fields).
 ProfileEditorGate gate() noexcept;
-ProfileEditorGate shown_gate() noexcept;
 char* editor_buffer(u32 index) noexcept;
 u32 editor_capacity(u32 index) noexcept;
 void load_editor(u32 index, const Utf8View& text) noexcept;
@@ -207,10 +222,9 @@ void describe(Picked& picked) noexcept;
 void poll_picker() noexcept;
 bool color_valid(TextFormOwnerKey key) noexcept;
 bool guard() noexcept;
-void select_guild(u32 index) noexcept;
 void choose_option(u32 action) noexcept;
 void collect_guilds() noexcept;
 void activate(SettingsLayer*, const SettingsLayerActivation& activation) noexcept;
 
-} // namespace profile_editor_detail
-} // namespace maicord::app_detail
+}
+}

@@ -4,7 +4,9 @@
 // at least 40 dB PSNR against the source. Also: keyframes on request, the self-preview picture and a reconfiguration.
 //
 // Status 77: no EGL device, no VA-API encoder (WSL has no VA-API driver for its GPU), or no /dev/udmabuf.
-#include "../../support/test_output.hpp"
+#include "../../support/psnr.hpp"
+#include "../../support/stream_decoder_wait.hpp"
+#include "../../support/test_check.hpp"
 #include "maicord/core/memory.hpp"
 #include "maicord/core/time.hpp"
 #include "maicord/gpu/api.hpp"
@@ -12,7 +14,8 @@
 #include "maicord/platform/decode/video_capability.hpp"
 #include "maicord/platform/encode/gpu_stream_encoder.hpp"
 #include "maicord/render/media/video_frame_gpu.hpp"
-#include "maicord/sys/linux/calls.hpp"
+#include "../../support/linux_calls.hpp"
+#include "../../support/test_readback.hpp"
 
 namespace maicord {
 namespace {
@@ -20,7 +23,6 @@ namespace {
 constexpr u32 kWidth = 1280, kHeight = 720, kFrames = 4, kKeyframeAt = 2, kBitrate = 12'000'000;
 constexpr u64 kFrameUs = 16'667;
 constexpr u32 kUnits = 32, kUnitBytes = 8u * 1024u * 1024u;
-constexpr double kMaximumMse = 65025.0 / 10000.0; // 40 dB
 constexpr u32 kDrmXrgb8888 = 0x34325258;
 // <linux/udmabuf.h>: UDMABUF_CREATE and its argument.
 constexpr unsigned long kUdmabufCreate = 0x40187542;
@@ -29,13 +31,8 @@ struct UdmabufCreate {
     u64 offset, size;
 };
 
-u32 g_failures;
 alignas(64) u8 g_unit_bytes[kUnitBytes];
 alignas(64) u8 g_rgba[kWidth * kHeight * 4];
-
-void check(bool valid, const char* label) noexcept {
-    test_check(&g_failures, valid, label);
-}
 
 struct Unit {
     u32 offset, bytes, rtp;
@@ -59,9 +56,7 @@ void on_unit(void*, const GpuStreamAccessUnit& unit) noexcept {
     }
     ReleaseSRWLockExclusive(&g_collector.lock);
 }
-void on_ended(void*, GpuStreamEncoderEnd) noexcept {
-    g_collector.ended = true;
-}
+void on_ended(void*, GpuStreamEncoderEnd) noexcept { g_collector.ended = true; }
 u32 unit_count() noexcept {
     AcquireSRWLockShared(&g_collector.lock);
     const u32 count = g_collector.count;
@@ -69,16 +64,14 @@ u32 unit_count() noexcept {
     return count;
 }
 bool wait_units(u32 count) noexcept {
-    for (u32 i = 0; i < 1000 && unit_count() < count; ++i)
-        thread_sleep(1);
+    for (u32 i = 0; i < 1000 && unit_count() < count; ++i) thread_sleep(1);
     return unit_count() >= count;
 }
 u64 next_timestamp(u64 last) noexcept {
     const Clock clock = clock_initialize();
     for (;;) {
         const u64 now = clock_microseconds(clock, 0, clock_now());
-        if (now >= last + kFrameUs)
-            return now;
+        if (now >= last + kFrameUs) return now;
         thread_sleep(1);
     }
 }
@@ -115,8 +108,7 @@ constexpr usize kBufferBytes = usize{kWidth} * kHeight * 4;
 bool buffer_create(Buffer* buffer) noexcept {
     *buffer = {-1, -1, nullptr};
     const long memfd = sys_memfd_create("maicord-encode-test", kMemfdCloseOnExec | kMemfdAllowSealing);
-    if (syscall_failed(memfd))
-        return false;
+    if (syscall_failed(memfd)) return false;
     buffer->memfd = static_cast<int>(memfd);
     const long device = sys_open("/dev/udmabuf", kOpenReadWrite);
     UdmabufCreate create{static_cast<u32>(memfd), 1, 0, kBufferBytes};
@@ -128,20 +120,16 @@ bool buffer_create(Buffer* buffer) noexcept {
         sys_close(static_cast<int>(device));
     }
     const long mapped = sys_mmap_file(buffer->memfd, kBufferBytes, kProtectRead | kProtectWrite, kMapShared);
-    if (syscall_failed(dmabuf) || syscall_failed(mapped))
-        return false;
+    if (syscall_failed(dmabuf) || syscall_failed(mapped)) return false;
     buffer->dmabuf = static_cast<int>(dmabuf);
     buffer->pixels = reinterpret_cast<u8*>(mapped);
     return true;
 }
 
 void buffer_release(Buffer* buffer) noexcept {
-    if (buffer->pixels)
-        sys_munmap(buffer->pixels, kBufferBytes);
-    if (buffer->dmabuf >= 0)
-        sys_close(buffer->dmabuf);
-    if (buffer->memfd >= 0)
-        sys_close(buffer->memfd);
+    if (buffer->pixels) sys_munmap(buffer->pixels, kBufferBytes);
+    if (buffer->dmabuf >= 0) sys_close(buffer->dmabuf);
+    if (buffer->memfd >= 0) sys_close(buffer->memfd);
 }
 
 void fill(const Buffer& buffer, u32 index) noexcept {
@@ -166,48 +154,33 @@ CaptureFrame frame_of(const Buffer& buffer, u64 timestamp) noexcept {
     return frame;
 }
 
-double natural_log(double x) noexcept {
-    i32 exponent = 0;
-    while (x >= 2) {
-        x *= 0.5;
-        ++exponent;
-    }
-    while (x < 1) {
-        x *= 2;
-        --exponent;
-    }
-    const double y = (x - 1) / (x + 1), y2 = y * y;
-    double sum = 0, term = y;
-    for (u32 k = 1; k < 60; k += 2) {
-        sum += term / k;
-        term *= y2;
-    }
-    return 2 * sum + exponent * 0.6931471805599453;
-}
-
 struct Decode {
     GpuDevice* device;
     GpuContext* context;
     GpuTexture* target;
     GpuUav* uav;
     VideoFrameGpu converter;
+    TestStreamPicture latest;
     u32 rtp[kUnits], picture[kUnits], units;
     u32 frames, measured, failures;
     double worst_mse;
 };
 
 void on_frame(void* context, u32, const GpuStreamFrame& frame) noexcept {
-    auto* d = static_cast<Decode*>(context);
+    test_stream_picture_take(&static_cast<Decode*>(context)->latest, frame);
+}
+
+// Converts the newest picture on this thread, which owns the GL context, and compares it with its source picture.
+void judge(Decode* d) noexcept {
     ++d->frames;
-    const GpuVideoFrame& gpu = *frame.gpu;
+    const GpuVideoFrame& gpu = d->latest.frame;
     if (gpu.width != kWidth || gpu.height != kHeight)
         return; // The reconfigured pictures are checked for decoding only.
     u32 index = kUnits;
     for (u32 i = 0; i < d->units; ++i)
-        if (d->rtp[i] == frame.rtp_timestamp)
-            index = d->picture[i];
+        if (d->rtp[i] == d->latest.rtp_timestamp) index = d->picture[i];
     if (index == kUnits || !gpu_ok(video_frame_gpu_present(&d->converter, d->device, d->context, gpu, d->uav, 0, 0)) ||
-        !gpu_ok(gpu_readback(d->device, d->context, d->target, {0, 0, kWidth, kHeight}, g_rgba, kWidth * 4))) {
+        !gpu_ok(test_readback(d->device, d->context, d->target, {0, 0, kWidth, kHeight}, g_rgba, kWidth * 4))) {
         ++d->failures;
         return;
     }
@@ -223,8 +196,7 @@ void on_frame(void* context, u32, const GpuStreamFrame& frame) noexcept {
             }
         }
     const double mse = sum / (3.0 * kWidth * kHeight);
-    if (mse > d->worst_mse)
-        d->worst_mse = mse;
+    if (mse > d->worst_mse) d->worst_mse = mse;
     ++d->measured;
 }
 void on_keyframe(void*, u32) noexcept {}
@@ -234,31 +206,26 @@ void run_codec(GpuDevice* device, GpuContext* context, const Buffer& buffer, Gpu
     GpuStreamEncoder* encoder =
         gpu_stream_encoder_create({device, codec, {kWidth, kHeight, 60, kBitrate}, {nullptr, on_unit, on_ended}});
     check(encoder != nullptr, "the encoder starts");
-    if (!encoder)
-        return;
+    if (!encoder) return;
     u32 picture_of_unit[kUnits]{};
     u32 expected = 0;
     u64 timestamp = 0;
-    for (u32 i = 0; encoder && i < kFrames; ++i) {
+    for (u32 i = 0; i < kFrames; ++i) {
         fill(buffer, i);
-        if (i == kKeyframeAt)
-            gpu_stream_encoder_request_keyframe(encoder);
+        if (i == kKeyframeAt) gpu_stream_encoder_request_keyframe(encoder);
         timestamp = next_timestamp(timestamp);
         check(gpu_stream_encoder_submit(encoder, frame_of(buffer, timestamp)), "every picture is taken");
         picture_of_unit[expected++] = i;
         check(wait_units(expected), "every picture becomes a unit");
     }
-    if (encoder) {
-        thread_sleep(150);
-        gpu_stream_encoder_request_keyframe(encoder);
-        picture_of_unit[expected++] = kFrames - 1;
-        check(wait_units(expected), "a keyframe request with a still capture is answered");
-        if (unit_count())
-            timestamp = clock_microseconds(clock_initialize(), 0, clock_now());
-    }
+    thread_sleep(150);
+    gpu_stream_encoder_request_keyframe(encoder);
+    picture_of_unit[expected++] = kFrames - 1;
+    check(wait_units(expected), "a keyframe request with a still capture is answered");
+    if (unit_count()) timestamp = clock_microseconds(clock_initialize(), 0, clock_now());
     GpuVideoFrame preview{};
     u32 preview_sequence = 0;
-    const bool previewed = encoder && gpu_stream_encoder_preview(encoder, &preview, &preview_sequence);
+    const bool previewed = gpu_stream_encoder_preview(encoder, &preview, &preview_sequence);
     check(previewed && preview_sequence != 0 && preview.texture && preview.luma && preview.chroma &&
               preview.width == kWidth,
           "the preview is the newest NV12 picture");
@@ -268,15 +235,13 @@ void run_codec(GpuDevice* device, GpuContext* context, const Buffer& buffer, Gpu
         gpu_release(preview.texture);
     }
     const u32 before_reconfiguration = expected;
-    if (encoder) {
-        gpu_stream_encoder_configure(encoder, {960, 544, 60, kBitrate / 2});
-        for (u32 i = 0; i < 2; ++i) {
-            timestamp = next_timestamp(timestamp);
-            check(gpu_stream_encoder_submit(encoder, frame_of(buffer, timestamp)),
-                  "pictures after the reconfiguration are taken");
-            picture_of_unit[expected++] = kFrames - 1;
-            check(wait_units(expected), "pictures after the reconfiguration are encoded");
-        }
+    gpu_stream_encoder_configure(encoder, {960, 544, 60, kBitrate / 2});
+    for (u32 i = 0; i < 2; ++i) {
+        timestamp = next_timestamp(timestamp);
+        check(gpu_stream_encoder_submit(encoder, frame_of(buffer, timestamp)),
+              "pictures after the reconfiguration are taken");
+        picture_of_unit[expected++] = kFrames - 1;
+        check(wait_units(expected), "pictures after the reconfiguration are encoded");
     }
     const GpuStreamEncoderStats stats = gpu_stream_encoder_stats(encoder);
     gpu_stream_encoder_destroy(encoder);
@@ -316,21 +281,24 @@ void run_codec(GpuDevice* device, GpuContext* context, const Buffer& buffer, Gpu
                                     nullptr, &decode.target)) &&
               gpu_ok(gpu_uav_create(device, decode.target, &decode.uav)),
           "the conversion target");
-    GpuStreamDecoder* decoder = gpu_stream_decoder_create({device, 0xE0, {&decode, on_frame, on_keyframe}, codec, true});
+    GpuStreamDecoder* decoder = gpu_stream_decoder_create({device, 0xE0, {&decode, on_frame, on_keyframe}, codec});
     check(decoder != nullptr, "MaiCord's decoder opens the stream");
     for (u32 i = 0; decoder && i < g_collector.count; ++i)
-        gpu_stream_decoder_push(decoder, {g_unit_bytes + g_collector.units[i].offset, g_collector.units[i].bytes},
-                                g_collector.units[i].rtp);
+        if (test_stream_push_picture(decoder, &decode.latest,
+                                     {g_unit_bytes + g_collector.units[i].offset, g_collector.units[i].bytes},
+                                     g_collector.units[i].rtp))
+            judge(&decode);
     gpu_stream_decoder_destroy(decoder);
+    test_stream_picture_release(&decode.latest);
     video_frame_gpu_release(&decode.converter);
     gpu_release(decode.uav);
     gpu_release(decode.target);
     check(decode.frames == g_collector.count && decode.measured == before_reconfiguration && !decode.failures,
           "every unit decodes");
-    check(decode.worst_mse <= kMaximumMse, "every picture reaches 40 dB PSNR");
-    const double db = decode.worst_mse > 0 ? 10 * natural_log(65025.0 / decode.worst_mse) / natural_log(10.0) : 99.99;
+    const double db = psnr_db(decode.worst_mse, 1);
+    check(db >= 40, "every picture reaches 40 dB PSNR");
     test_write_text(codec == GpuStreamCodec::h264 ? "h264" : codec == GpuStreamCodec::h265 ? "h265" : "av1");
-    test_write_metric(" worst picture PSNR (centi-dB): ", db > 0 ? static_cast<u64>(db * 100) : 0);
+    test_write_metric(" worst picture PSNR (centi-dB): ", static_cast<u64>(db * 100));
 }
 
 } // namespace
@@ -355,8 +323,7 @@ MAICORD_TEST_ENTRY(maicord_stream_encoder_vaapi_entry) {
     }
     constexpr GpuStreamCodec kCodecs[]{GpuStreamCodec::av1, GpuStreamCodec::h265, GpuStreamCodec::h264};
     for (const GpuStreamCodec codec : kCodecs)
-        if (codecs & gpu_stream_codec_bit(codec))
-            run_codec(device, context, buffer, codec);
+        if (codecs & gpu_stream_codec_bit(codec)) run_codec(device, context, buffer, codec);
     buffer_release(&buffer);
     gpu_device_destroy(&device, &context);
     test_exit(g_failures, "maicord_stream_encoder_vaapi");

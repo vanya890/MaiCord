@@ -7,13 +7,10 @@
 namespace maicord::markdown_detail {
 
 inline constexpr u32 kDelimiterCapacity = 32;
+// List levels the official client nests (its list rule stops at the eleventh).
+inline constexpr u32 kListLevels = 11;
 
-enum class DelimiterKind : u8 {
-    emphasis,
-    code,
-    masked_link,
-    spoiler,
-};
+enum class DelimiterKind : u8 { emphasis, code, masked_link, spoiler };
 
 enum class OutputMode : u8 { transformed, source, recognition };
 
@@ -70,6 +67,16 @@ struct SourceSink {
     SourceCacheEntry cache[kDelimiterCapacity];
 };
 
+// A masked link "[text](target)" (masked_link_at): the "]" that ends its
+// text, its URL, the ")" and whether it passes the link checks.
+struct MaskedLink {
+    u32 text_end;
+    u32 url_begin;
+    u32 url_end;
+    u32 close;
+    bool safe;
+};
+
 struct Parser {
     Utf8View input;
     Slice<char> output;
@@ -84,9 +91,17 @@ struct Parser {
     u32 depth;
     u32 syntax_tokens;
     u32 semantic_count;
+    // The open masked link: walk() stores it when the link opens (masked_link_at).
+    MaskedLink link;
     u64 next_timestamp_update_unix_seconds;
     u32 line_style;
     u32 persistent_style;
+    // A heading's text ends before its closing "#" characters (block_prefix): input.bytes stops the walk at the end of
+    // the text, which then goes on at heading_resume with heading_input_bytes as the input's length. 0: none.
+    u32 heading_resume;
+    u32 heading_input_bytes;
+    // The open list levels of the lines above (block_prefix, list_item_depth); 0: no open list.
+    u8 list_levels;
     bool line_start;
     bool emoji_only;
     bool syntax_truncated;
@@ -96,6 +111,11 @@ struct Parser {
     OutputMode output_mode;
     // Read only below depth: push_delimiter writes a slot when it raises depth. Only the fields above start cleared.
     Delimiter delimiters[kDelimiterCapacity];
+    // Read only below list_levels, and only at a line start outside any delimiter, which a replay walk never reaches
+    // (it ends when its opener closes): each level's first item, its indentation and the width of its prefix
+    // (indentation, marker and spaces), counted inside the item above. list_item_depth writes a level when it opens it.
+    u16 list_indent[kListLevels];
+    u16 list_prefix[kListLevels];
 };
 
 static_assert(is_standard_layout_v<Parser> && is_trivially_copyable_v<Parser>);
@@ -110,7 +130,7 @@ bool append_semantic(Parser* parser, MessageMarkdownSemanticKind kind, u64 targe
                      u32 byte_count, u32 source_offset, u32 source_bytes, u8 reserved = 0) noexcept;
 void close_delimiter(Parser* parser, const Delimiter& delimiter) noexcept;
 bool valid_url(Utf8View input, u32 begin, u32 end) noexcept;
-bool masked_link_closes(const Parser& parser) noexcept;
+bool masked_link_at(const Parser& parser, MaskedLink* link) noexcept;
 bool try_close_masked_link(Parser* parser) noexcept;
 bool try_emit_autolink(Parser* parser, bool* matched) noexcept;
 bool marker_occurs_later(const Parser& parser, u8 marker) noexcept;

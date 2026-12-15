@@ -1,8 +1,5 @@
-#include "maicord/core/win32_process.hpp"
-#include "maicord/core/memory.hpp"
+#include "maicord/platform/net/socket.hpp"
 #include "native.hpp"
-
-#include "maicord/sys/winsock.hpp"
 
 #if defined(MAICORD_TEST_HOOKS)
 #include "maicord/platform/net/test_server.hpp"
@@ -11,11 +8,7 @@
 namespace maicord {
 namespace {
 
-volatile LONG g_winsock_pinned = 0;
-
-NetworkResult success() noexcept {
-    return NetworkResult{0, NetworkError::none};
-}
+NetworkResult success() noexcept { return NetworkResult{0, NetworkError::none}; }
 
 NetworkResult failure(NetworkError error, i32 native_error) noexcept {
     return NetworkResult{native_error, error};
@@ -42,10 +35,10 @@ void publish_addresses(NetworkResolver* resolver) noexcept {
     for (ADDRINFOEXW* entry = resolver->results;
          entry && resolver->address_count < kNetworkResolverMaximumAddresses; entry = entry->ai_next) {
         if (network_address_from_socket(entry->ai_addr, entry->ai_addrlen,
-                                        &resolver->addresses[resolver->address_count])) {
+                                        &resolver->addresses[resolver->address_count]))
             ++resolver->address_count;
-        }
     }
+    network_interleave_families(resolver->addresses, resolver->address_count);
     if (resolver->results) {
         FreeAddrInfoExW(resolver->results);
         resolver->results = nullptr;
@@ -73,10 +66,9 @@ NetworkResult network_socket_start(SOCKET socket, NetworkLoop* loop, NetworkOper
                           native(&operation->overlapped), nullptr)
                 : WSASend(socket, native(&operation->buffer), 1, &transferred, 0, native(&operation->overlapped), nullptr);
     if (started == SOCKET_ERROR) {
-        const i32 native_error = WSAGetLastError();
-        if (native_error != WSA_IO_PENDING) {
+        const i32 native_error = thread_last_error();
+        if (native_error != WSA_IO_PENDING)
             return failure(receive ? NetworkError::receive_start : NetworkError::send_start, native_error);
-        }
     } else if (loop) {
         operation->overlapped.Internal = 0;
         // The port also gets its turn: after a batch of ready operations with no wait on it, the next ones go
@@ -105,35 +97,17 @@ NetworkResult network_socket_start(SOCKET socket, NetworkLoop* loop, NetworkOper
 NetworkResult network_loop_initialize(NetworkLoop* loop) noexcept {
     reset_value<NetworkLoop>(loop);
 
-    WSADATA data{};
-    const i32 startup_error = WSAStartup(MAKEWORD(2, 2), &data);
-    if (startup_error != 0) {
-        return failure(NetworkError::winsock_startup, startup_error);
-    }
-    loop->winsock_started = true;
-    // A cancelled GetAddrInfoExW lookup keeps running on a Winsock pool thread
-    // after its WSA_E_CANCELLED completion, and the last WSACleanup frees the
-    // namespace catalog under it. Pin one reference for the process lifetime.
-    if (InterlockedCompareExchange(&g_winsock_pinned, 1, 0) == 0 && WSAStartup(MAKEWORD(2, 2), &data) != 0) {
-        InterlockedExchange(&g_winsock_pinned, 0);
-    }
+    const i32 startup_error = socket_startup();
+    if (startup_error != 0) return failure(NetworkError::winsock_startup, startup_error);
 
     loop->completion_port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0, 1);
-    if (!loop->completion_port) {
-        const i32 native_error = static_cast<i32>(thread_last_error());
-        network_loop_release(loop);
-        return failure(NetworkError::completion_port_create, native_error);
-    }
+    if (!loop->completion_port)
+        return failure(NetworkError::completion_port_create, static_cast<i32>(thread_last_error()));
     return success();
 }
 
 void network_loop_release(NetworkLoop* loop) noexcept {
-    if (loop->completion_port) {
-        CloseHandle(loop->completion_port);
-    }
-    if (loop->winsock_started) {
-        WSACleanup();
-    }
+    if (loop->completion_port) CloseHandle(loop->completion_port);
     reset_value<NetworkLoop>(loop);
 }
 
@@ -141,26 +115,30 @@ NetworkResult network_connection_connect(NetworkLoop* loop, NetworkConnection* c
                                          const NetworkAddress& address) noexcept {
     sockaddr_storage target;
     const i32 address_bytes = socket_address(address, &target);
-    if (!loop->completion_port || address_bytes <= 0) {
+    if (!loop->completion_port || address_bytes <= 0)
         return failure(NetworkError::invalid_argument, WSAEINVAL);
-    }
     const i32 family = target.ss_family;
 
     reset_value<NetworkConnection>(connection);
     connection->socket = INVALID_SOCKET;
     connection->generation = 1;
     const SOCKET socket_value = WSASocketW(family, SOCK_STREAM, IPPROTO_TCP, nullptr, 0, WSA_FLAG_OVERLAPPED);
-    if (socket_value == INVALID_SOCKET) {
-        return failure(NetworkError::socket_create, WSAGetLastError());
-    }
+    if (socket_value == INVALID_SOCKET) return failure(NetworkError::socket_create, thread_last_error());
     connection->socket = socket_value;
     const BOOL no_delay = TRUE;
     if (setsockopt(socket_value, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&no_delay),
                    sizeof(no_delay)) == SOCKET_ERROR) {
-        const i32 native_error = WSAGetLastError();
+        const i32 native_error = thread_last_error();
         network_connection_close(connection);
         return failure(NetworkError::socket_create, native_error);
     }
+    // An address whose packets vanish (an IPv6 route that a VPN drops) fails in 3 s, as on Linux: a SYN, one more
+    // 1 s later, and WSAETIMEDOUT 2 s after that, where Windows waits 21 s by default. The owner then has the time of
+    // its budget to try the next address. A provider without the control keeps the default.
+    TCP_INITIAL_RTO_PARAMETERS initial_rto{1000, 1};
+    DWORD returned = 0;
+    WSAIoctl(socket_value, SIO_TCP_INITIAL_RTO, &initial_rto, sizeof(initial_rto), nullptr, 0, &returned, nullptr,
+             nullptr);
 
     const HANDLE associated =
         CreateIoCompletionPort(reinterpret_cast<HANDLE>(socket_value), loop->completion_port,
@@ -173,11 +151,10 @@ NetworkResult network_connection_connect(NetworkLoop* loop, NetworkConnection* c
 
     GUID identifier = WSAID_CONNECTEX;
     LPFN_CONNECTEX connect_ex = nullptr;
-    DWORD returned = 0;
     if (WSAIoctl(socket_value, SIO_GET_EXTENSION_FUNCTION_POINTER, &identifier, sizeof(identifier),
                  &connect_ex, sizeof(connect_ex), &returned, nullptr, nullptr) == SOCKET_ERROR ||
         !connect_ex) {
-        const i32 native_error = WSAGetLastError();
+        const i32 native_error = thread_last_error();
         network_connection_close(connection);
         return failure(NetworkError::connect_extension, native_error);
     }
@@ -185,7 +162,7 @@ NetworkResult network_connection_connect(NetworkLoop* loop, NetworkConnection* c
     sockaddr_storage local{};
     local.ss_family = target.ss_family;
     if (bind(socket_value, reinterpret_cast<const sockaddr*>(&local), address_bytes) != 0) {
-        const i32 native_error = WSAGetLastError();
+        const i32 native_error = thread_last_error();
         network_connection_close(connection);
         return failure(NetworkError::bind_local, native_error);
     }
@@ -198,7 +175,7 @@ NetworkResult network_connection_connect(NetworkLoop* loop, NetworkConnection* c
                                     nullptr,
                                     native(&connection->connect_operation.overlapped));
     if (!started) {
-        const i32 native_error = WSAGetLastError();
+        const i32 native_error = thread_last_error();
         if (native_error != WSA_IO_PENDING) {
             connection->connect_pending = false;
             connection->state = NetworkConnectionState::failed;
@@ -212,9 +189,8 @@ NetworkResult network_connection_connect(NetworkLoop* loop, NetworkConnection* c
 // Every caller gives the address of its connection and a buffer with bytes (the TLS stream and the Gateway check the
 // queue space and the send span first).
 NetworkResult network_connection_receive(NetworkConnection* connection, Slice<u8> buffer) noexcept {
-    if (connection->state != NetworkConnectionState::connected || connection->receive_pending) {
+    if (connection->state != NetworkConnectionState::connected || connection->receive_pending)
         return failure(NetworkError::invalid_argument, WSAEINVAL);
-    }
     network_operation_initialize(&connection->receive_operation, connection, NetworkOperationKind::receive,
                                  connection->generation);
     connection->receive_operation.buffer.buf = reinterpret_cast<char*>(buffer.data);
@@ -224,9 +200,8 @@ NetworkResult network_connection_receive(NetworkConnection* connection, Slice<u8
 }
 
 NetworkResult network_connection_send(NetworkConnection* connection, ConstSlice<u8> buffer) noexcept {
-    if (connection->state != NetworkConnectionState::connected || connection->send_pending) {
+    if (connection->state != NetworkConnectionState::connected || connection->send_pending)
         return failure(NetworkError::invalid_argument, WSAEINVAL);
-    }
     network_operation_initialize(&connection->send_operation, connection, NetworkOperationKind::send,
                                  connection->generation);
     connection->send_operation.buffer.buf = reinterpret_cast<char*>(const_cast<u8*>(buffer.data));
@@ -236,9 +211,7 @@ NetworkResult network_connection_send(NetworkConnection* connection, ConstSlice<
 }
 
 void network_connection_close(NetworkConnection* connection) noexcept {
-    if (connection->socket != INVALID_SOCKET && connection->socket != 0) {
-        closesocket(connection->socket);
-    }
+    if (connection->socket != INVALID_SOCKET && connection->socket != 0) closesocket(connection->socket);
     connection->socket = INVALID_SOCKET;
     ++connection->generation;
     connection->state = NetworkConnectionState::closed;
@@ -246,17 +219,15 @@ void network_connection_close(NetworkConnection* connection) noexcept {
 
 NetworkResult network_resolver_start(NetworkLoop* loop, NetworkResolver* resolver,
                                      const wchar_t* hostname, const wchar_t* service) noexcept {
-    if (!loop->completion_port || resolver->pending || resolver->results || hostname[0] == 0) {
+    if (!loop->completion_port || resolver->pending || resolver->results || hostname[0] == 0)
         return failure(NetworkError::invalid_argument, WSAEINVAL);
-    }
 
 #if defined(MAICORD_TEST_HOOKS)
     // MAICORD_TEST_SERVER: every lookup answers with the fake server's address (platform/net/test_server.hpp).
     const TestServerEndpoint* test_server = nullptr;
     const TestServerState test_server_state = test_server_endpoint(&test_server);
-    if (test_server_state == TestServerState::invalid) {
+    if (test_server_state == TestServerState::invalid)
         return failure(NetworkError::invalid_argument, WSAEINVAL);
-    }
     if (test_server_state == TestServerState::active) {
         hostname = test_server->host;
         service = test_server->service;
@@ -278,9 +249,7 @@ NetworkResult network_resolver_start(NetworkLoop* loop, NetworkResolver* resolve
     const i32 started = GetAddrInfoExW(hostname, service, NS_DNS, nullptr, native(&resolver->hints),
                                       &resolver->results, nullptr, native(&resolver->operation.overlapped),
                                       resolve_complete, &resolver->cancel_handle);
-    if (started == WSA_IO_PENDING) {
-        return success();
-    }
+    if (started == WSA_IO_PENDING) return success();
 
     // Winsock only invokes the callback for the pending path. Normalize an
     // immediate success or failure into the same NetworkLoop completion stream.
@@ -294,31 +263,24 @@ NetworkResult network_resolver_start(NetworkLoop* loop, NetworkResolver* resolve
 
 NetworkResult network_resolver_cancel(NetworkResolver* resolver) noexcept {
     if (!resolver->pending || resolver->state != NetworkResolverState::resolving ||
-        !resolver->cancel_handle) {
+        !resolver->cancel_handle)
         return failure(NetworkError::invalid_argument, WSAEINVAL);
-    }
     const i32 cancelled = GetAddrInfoExCancel(&resolver->cancel_handle);
-    if (cancelled != 0) {
-        return failure(NetworkError::resolve_cancel, cancelled);
-    }
+    if (cancelled != 0) return failure(NetworkError::resolve_cancel, cancelled);
     return success();
 }
 
 bool network_resolver_release(NetworkResolver* resolver) noexcept {
-    if (resolver->pending) {
-        return false;
-    }
-    if (resolver->results) {
-        FreeAddrInfoExW(resolver->results);
-    }
+    if (resolver->pending) return false;
+    if (resolver->results) FreeAddrInfoExW(resolver->results);
     reset_value<NetworkResolver>(resolver);
     return true;
 }
 
 NetworkResult network_signal_post(NetworkLoop* loop, NetworkSignal* signal, u32 value) noexcept {
-    if (!loop->completion_port || InterlockedCompareExchange(&signal->pending, 1, 0) != 0) {
+    // A loop with no port fails the post below: the system refuses a null handle.
+    if (InterlockedCompareExchange(&signal->pending, 1, 0) != 0)
         return failure(NetworkError::invalid_argument, ERROR_INVALID_PARAMETER);
-    }
     network_operation_initialize(&signal->operation, signal, NetworkOperationKind::signal, 0);
     signal->value = value;
     if (!PostQueuedCompletionStatus(loop->completion_port, 0, reinterpret_cast<ULONG_PTR>(signal),
@@ -331,12 +293,9 @@ NetworkResult network_signal_post(NetworkLoop* loop, NetworkSignal* signal, u32 
 }
 
 NetworkPollResult network_loop_poll(NetworkLoop* loop, u32 timeout_milliseconds) noexcept {
+    // A loop with no port fails the wait below as an error: the system refuses a null handle.
     NetworkPollResult result{};
     result.state = NetworkPollState::error;
-    if (!loop->completion_port) {
-        result.completion.native_error = ERROR_INVALID_PARAMETER;
-        return result;
-    }
 
     // The order of a poll's sources: the batch that the last wait removed from the port, then the ready list, then
     // one wait, which removes every completion already queued, up to a batch. Only the wait is a system call.
@@ -346,9 +305,7 @@ NetworkPollResult network_loop_poll(NetworkLoop* loop, u32 timeout_milliseconds)
     if (loop->batch_next == loop->batch_count && loop->ready_head) {
         operation = loop->ready_head;
         loop->ready_head = static_cast<NetworkOperation*>(operation->overlapped.hEvent);
-        if (!loop->ready_head) {
-            loop->ready_tail = nullptr;
-        }
+        if (!loop->ready_head) loop->ready_tail = nullptr;
         completion_key = reinterpret_cast<ULONG_PTR>(operation->owner);
         transferred = static_cast<DWORD>(operation->overlapped.InternalHigh);
     } else {
@@ -389,9 +346,7 @@ NetworkPollResult network_loop_poll(NetworkLoop* loop, u32 timeout_milliseconds)
         result.completion.kind = NetworkOperationKind::signal;
         result.completion.succeeded = signal != nullptr;
         result.completion.stale = !signal || completion_key != reinterpret_cast<ULONG_PTR>(signal);
-        if (signal) {
-            InterlockedExchange(&signal->pending, 0);
-        }
+        if (signal) InterlockedExchange(&signal->pending, 0);
         return result;
     }
     if (operation->kind == NetworkOperationKind::resolve) {
@@ -401,9 +356,7 @@ NetworkPollResult network_loop_poll(NetworkLoop* loop, u32 timeout_milliseconds)
         result.completion.kind = NetworkOperationKind::resolve;
         result.completion.succeeded = resolver && resolver->native_error == 0;
         result.completion.stale = !owned(resolver);
-        if (result.completion.stale) {
-            return result;
-        }
+        if (result.completion.stale) return result;
         resolver->pending = false;
         resolver->cancel_handle = nullptr;
         if (resolver->native_error == 0) {
@@ -455,9 +408,7 @@ NetworkPollResult network_loop_poll(NetworkLoop* loop, u32 timeout_milliseconds)
     auto* connection = static_cast<NetworkConnection*>(operation->owner);
     result.completion.connection = connection;
     result.completion.stale = !owned(connection);
-    if (result.completion.stale) {
-        return result;
-    }
+    if (result.completion.stale) return result;
 
     switch (operation->kind) {
     case NetworkOperationKind::connect:
@@ -465,13 +416,11 @@ NetworkPollResult network_loop_poll(NetworkLoop* loop, u32 timeout_milliseconds)
         if (succeeded &&
             setsockopt(connection->socket, SOL_SOCKET, SO_UPDATE_CONNECT_CONTEXT, nullptr, 0) == 0) {
             connection->state = NetworkConnectionState::connected;
-            if (network_socket_skip_port(connection->socket)) {
-                connection->loop = loop;
-            }
+            if (network_socket_skip_port(connection->socket)) connection->loop = loop;
         } else {
             if (succeeded) {
                 result.completion.succeeded = false;
-                result.completion.native_error = WSAGetLastError();
+                result.completion.native_error = thread_last_error();
             }
             connection->state = NetworkConnectionState::failed;
         }
@@ -486,17 +435,14 @@ NetworkPollResult network_loop_poll(NetworkLoop* loop, u32 timeout_milliseconds)
         break;
     case NetworkOperationKind::send:
         connection->send_pending = false;
-        if (!succeeded) {
-            connection->state = NetworkConnectionState::failed;
-        }
+        if (!succeeded) connection->state = NetworkConnectionState::failed;
         break;
     case NetworkOperationKind::resolve:
     case NetworkOperationKind::signal:
     case NetworkOperationKind::file_read:
     case NetworkOperationKind::file_write:
     case NetworkOperationKind::datagram_receive:
-    case NetworkOperationKind::datagram_send:
-        break;
+    case NetworkOperationKind::datagram_send: break;
     }
     return result;
 }
@@ -505,27 +451,16 @@ void network_connection_reset(NetworkConnection* connection) noexcept {
     connection->socket = INVALID_SOCKET;
 }
 
-bool network_connection_has_socket(const NetworkConnection& connection) noexcept {
-    return connection.socket != INVALID_SOCKET && connection.socket != 0;
-}
+i32 network_last_error() noexcept { return static_cast<i32>(thread_last_error()); }
 
-i32 network_last_error() noexcept {
-    return WSAGetLastError();
-}
-
+// The callers (the voice setup and the IP discovery) give nul-terminated arrays of their own. A failed parse leaves
+// family 0, the address "none".
 bool network_address_parse(const char* text, u16 port, NetworkAddress* address) noexcept {
     clear_bytes(address, sizeof(*address));
-    IN_ADDR v4{};
-    IN6_ADDR v6{};
-    if (!text) {
-        return false;
-    }
-    if (InetPtonA(AF_INET, text, &v4) == 1) {
+    if (InetPtonA(AF_INET, text, address->ip) == 1) {
         address->family = 4;
-        copy_bytes(address->ip, &v4, 4);
-    } else if (InetPtonA(AF_INET6, text, &v6) == 1) {
+    } else if (InetPtonA(AF_INET6, text, address->ip) == 1) {
         address->family = 6;
-        copy_bytes(address->ip, &v6, 16);
     } else {
         return false;
     }
@@ -533,9 +468,10 @@ bool network_address_parse(const char* text, u16 port, NetworkAddress* address) 
     return true;
 }
 
+// The one caller (the TLS stream's host name check) gives a nul-terminated host name.
 bool network_address_is_ipv6_literal(const wchar_t* text) noexcept {
     IN6_ADDR address{};
-    return text && InetPtonW(AF_INET6, text, &address) == 1;
+    return InetPtonW(AF_INET6, text, &address) == 1;
 }
 
 } // namespace maicord

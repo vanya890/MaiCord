@@ -1,5 +1,4 @@
 #include "maicord/text/opentype/glyph_buffer.hpp"
-#include "maicord/core/byte_range.hpp"
 #include "maicord/core/memory.hpp"
 
 namespace maicord {namespace {
@@ -21,14 +20,14 @@ bool sfnt_glyph_view_valid(const SfntGlyphView& v) noexcept {
     return v.record_size>=sizeof(SfntGsubGlyph) && v.record_size%alignof(SfntGsubGlyph)==0 && (!v.prefix_count || (v.prefix && aligned(v.prefix))) && (!v.suffix_count || (v.suffix && aligned(v.suffix))) && static_cast<u64>(v.prefix_count)+v.suffix_count<=0xffffffffu;
 }
 SfntStatus sfnt_glyph_buffer_open(Slice<u8> storage,u32 record_size,u32 initial_count,SfntGlyphBuffer* output) noexcept {
-    reset_value(output);if(record_size<sizeof(SfntGsubGlyph) || record_size%alignof(SfntGsubGlyph) || (storage.count && (!storage.data || !aligned(storage.data))))return SfntStatus::invalid_input;
+    reset_value(output);if(record_size<sizeof(SfntGsubGlyph) || record_size%alignof(SfntGsubGlyph) || (storage.count && !aligned(storage.data)))return SfntStatus::invalid_input;
     const u32 capacity=storage.count/record_size;if(initial_count>capacity)return SfntStatus::output_too_small;*output={storage,record_size,capacity,initial_count,capacity};return SfntStatus::ok;
 }
 SfntStatus sfnt_glyph_buffer_seek(SfntGlyphBuffer* b,u32 at,u64 work) noexcept {
     if(!valid(*b) || at>count(*b))return SfntStatus::invalid_input;if(distance(*b,at)>work)return SfntStatus::resource_limit;seek(*b,at);return SfntStatus::ok;
 }
 SfntStatus sfnt_glyph_buffer_replace(SfntGlyphBuffer* b,u32 start,ConstSlice<u32> consumed,ConstSlice<u8> replacements,SfntGlyphEdit* output,u64 work) noexcept {
-    reset_value(output);if(!valid(*b) || (consumed.count && !consumed.data) || (replacements.count && !replacements.data) || replacements.count%b->record_size)return SfntStatus::invalid_input;
+    reset_value(output);if(!valid(*b) || replacements.count%b->record_size)return SfntStatus::invalid_input;
     const u32 before=count(*b),inserted=replacements.count/b->record_size;if(start>before || consumed.count>before || (consumed.count && (start==before || consumed.data[0]!=start)))return SfntStatus::invalid_input;
     if(consumed.count>work)return SfntStatus::resource_limit;
     for(u32 i=0;i<consumed.count;++i)if(consumed.data[i]>=before || (i && consumed.data[i]<=consumed.data[i-1]))return SfntStatus::invalid_input;
@@ -38,7 +37,7 @@ SfntStatus sfnt_glyph_buffer_replace(SfntGlyphBuffer* b,u32 start,ConstSlice<u32
     const u32 stationary=early && inserted==b->gap_end-b->gap_begin+1 && consumed.count>1?consumed.data[1]-start-1:0;
     const u64 moved=(!consumed.count && !inserted)?0:static_cast<u64>(distance(*b,start))+inserted+surviving-stationary+(consumed.count && !early?surviving:0);
     if(static_cast<u64>(consumed.count)+moved>work)return SfntStatus::resource_limit;
-    SfntGlyphEdit result{consumed,start,before,static_cast<u32>(after),inserted,moved};if(!consumed.count && !inserted){*output=result;return SfntStatus::ok;}
+    SfntGlyphEdit result{consumed,start,before,inserted,moved};if(!consumed.count && !inserted){*output=result;return SfntStatus::ok;}
     seek(*b,start);
     if(consumed.count){++b->gap_end;if(early){copy_bytes(slot(*b,b->gap_begin),replacements.data,replacements.count);b->gap_begin+=inserted;}
         for(u32 i=1;i<consumed.count;++i){advance(*b,consumed.data[i]-consumed.data[i-1]-1);++b->gap_end;}

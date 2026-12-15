@@ -1,3 +1,4 @@
+#include "maicord/core/data_path.hpp"
 #include "maicord/app/settings/client_theme_storage.hpp"
 #include "maicord/app/net/file_persistence.hpp"
 #include "maicord/core/byte_order.hpp"
@@ -9,8 +10,10 @@ namespace {
 struct StorageFixture {
     u8 record[kClientThemeStorageMaximumBytes], saved[kClientThemeStorageMaximumBytes];
     u32 structurals[kClientThemeImportMaximumBytes];
-    ClientThemeStorageSnapshot output;
 } fixture{};
+// Outside the fixture: the snapshot's member defaults are not zero, and in the fixture they made all 400 KB of it
+// initialized data in the image.
+ClientThemeStorageSnapshot g_snapshot{};
 bool equal(const ClientThemeStorageSnapshot& a, const ClientThemeStorageSnapshot& b) noexcept {
     if (a.custom_present != b.custom_present || a.custom_active != b.custom_active ||
         a.builtin_theme != b.builtin_theme || !background_theme_equal(a.gradient, b.gradient) ||
@@ -18,8 +21,7 @@ bool equal(const ClientThemeStorageSnapshot& a, const ClientThemeStorageSnapshot
         return false;
     for (u32 i = 0; i < kBackgroundEffectProfileCount; ++i) {
         const auto x = a.effect_profiles[i], y = b.effect_profiles[i];
-        if (x.speed != y.speed || x.strength != y.strength || x.density != y.density)
-            return false;
+        if (x.speed != y.speed || x.strength != y.strength || x.density != y.density) return false;
     }
     return true;
 }
@@ -43,7 +45,7 @@ void fix_checksum(u32 bytes) noexcept {
 }
 ClientThemeStorageResult decode(u32 bytes) noexcept {
     return client_theme_storage_decode(
-        {fixture.record, bytes}, {fixture.structurals, kClientThemeImportMaximumBytes}, &fixture.output);
+        {fixture.record, bytes}, {fixture.structurals, kClientThemeImportMaximumBytes}, &g_snapshot);
 }
 bool await(ClientThemeIo* io, u64 generation, ClientThemeIoCompletion* output) noexcept {
     const auto deadline = GetTickCount64() + 1500;
@@ -52,15 +54,11 @@ bool await(ClientThemeIo* io, u64 generation, ClientThemeIoCompletion* output) n
         if (now >= deadline || WaitForSingleObject(client_theme_io_completion_event(io),
                                                    static_cast<DWORD>(deadline - now)) != WAIT_OBJECT_0)
             return false;
-        if (!client_theme_io_poll(io, output))
-            continue;
-        if (output->generation >= generation)
-            return output->generation == generation;
+        if (!client_theme_io_poll(io, output)) continue;
+        if (output->generation >= generation) return output->generation == generation;
     }
 }
-u32 path_units(const wchar_t* path) noexcept {
-    return wide_length(path, kClientThemeIoMaximumPathUnits);
-}
+u32 path_units(const wchar_t* path) noexcept { return wide_length(path, kClientThemeIoMaximumPathUnits); }
 } // namespace
 void test_client_theme_storage(void (*check)(bool, const char*) noexcept) noexcept {
     const auto initial = snapshot();
@@ -73,8 +71,8 @@ void test_client_theme_storage(void (*check)(bool, const char*) noexcept) noexce
           "theme storage explicitly encodes custom document active selector and builtin settings in one "
           "record");
     copy_bytes(fixture.saved, fixture.record, bytes);
-    fixture.output = {};
-    check(decode(bytes).ok() && equal(initial, fixture.output),
+    g_snapshot = {};
+    check(decode(bytes).ok() && equal(initial, g_snapshot),
           "theme storage roundtrip retains inactive builtin profile and complete owning custom theme");
     auto preferences = client_preferences_defaults();
     preferences.desktop_enabled = false;
@@ -85,7 +83,7 @@ void test_client_theme_storage(void (*check)(bool, const char*) noexcept) noexce
     preferences.member_pane_visible = false;
     preferences.output_volume = 173;
     const auto other_preferences = preferences;
-    check(client_theme_storage_apply_theme_fields(fixture.output, &preferences) &&
+    check(client_theme_storage_apply_theme_fields(g_snapshot, &preferences) &&
               preferences.theme == ClientTheme::ocean &&
               preferences.output_volume == other_preferences.output_volume &&
               preferences.desktop_enabled == other_preferences.desktop_enabled &&
@@ -98,9 +96,9 @@ void test_client_theme_storage(void (*check)(bool, const char*) noexcept) noexce
               preferences.effect_profiles[1].density == 9,
           "authoritative theme store applies only theme gradient and profiles preserving every other "
           "legacy preference");
-    const auto sentinel = fixture.output;
+    const auto sentinel = g_snapshot;
     fixture.record[bytes - 1] ^= 1;
-    check(decode(bytes).error == ClientThemeStorageError::checksum && equal(fixture.output, sentinel),
+    check(decode(bytes).error == ClientThemeStorageError::checksum && equal(g_snapshot, sentinel),
           "theme checksum failure preserves complete caller state");
     constexpr u32 reserved[]{18, 19, 66, 67, 72, 73, 74, 75, 76, 77,
                              78, 79, 88, 89, 90, 91, 92, 93, 94, 95};
@@ -110,106 +108,105 @@ void test_client_theme_storage(void (*check)(bool, const char*) noexcept) noexce
         fixture.record[index] = 1;
         fix_checksum(bytes);
         rejected &=
-            decode(bytes).error == ClientThemeStorageError::format && equal(fixture.output, sentinel);
+            decode(bytes).error == ClientThemeStorageError::format && equal(g_snapshot, sentinel);
     }
     check(rejected, "theme checksum-valid reserved envelope bytes are all rejected without publication");
     copy_bytes(fixture.record, fixture.saved, bytes);
     byte_store_le32(fixture.record + 8, 2);
     fix_checksum(bytes);
-    check(decode(bytes).error == ClientThemeStorageError::version && equal(fixture.output, sentinel),
+    check(decode(bytes).error == ClientThemeStorageError::version && equal(g_snapshot, sentinel),
           "theme unsupported storage version preserves state");
     copy_bytes(fixture.record, fixture.saved, bytes);
     fixture.record[16] = 2;
     fix_checksum(bytes);
-    check(!decode(bytes).ok() && equal(fixture.output, sentinel),
+    check(!decode(bytes).ok() && equal(g_snapshot, sentinel),
           "theme active custom selector without retained custom document is rejected");
     copy_bytes(fixture.record, fixture.saved, bytes);
     fixture.record[17] = 255;
     fix_checksum(bytes);
-    check(decode(bytes).error == ClientThemeStorageError::format && equal(fixture.output, sentinel),
+    check(decode(bytes).error == ClientThemeStorageError::format && equal(g_snapshot, sentinel),
           "theme invalid builtin enum cannot overwrite caller preferences");
     copy_bytes(fixture.record, fixture.saved, bytes);
     fixture.record[48] = 101;
     fix_checksum(bytes);
-    check(decode(bytes).error == ClientThemeStorageError::format && equal(fixture.output, sentinel),
+    check(decode(bytes).error == ClientThemeStorageError::format && equal(g_snapshot, sentinel),
           "theme retained effect profile limits are strict");
     copy_bytes(fixture.record, fixture.saved, bytes);
     fixture.record[44] = 6;
     fixture.record[45] = 77;
     fixture.record[46] = 66;
     fixture.record[47] = 55;
-    for (u32 index = 57; index < 66; ++index)
-        fixture.record[index] = static_cast<u8>(0x40 + index);
+    for (u32 index = 57; index < 66; ++index) fixture.record[index] = static_cast<u8>(0x40 + index);
     fix_checksum(bytes);
     const auto none_settings = background_effect_settings_defaults(BackgroundEffect::none);
-    check(decode(bytes).ok() && fixture.output.gradient.effect == BackgroundEffect::none &&
-              fixture.output.gradient.speed == none_settings.speed &&
-              fixture.output.gradient.strength == none_settings.strength &&
-              fixture.output.gradient.density == none_settings.density &&
-              fixture.output.builtin_theme == sentinel.builtin_theme &&
-              fixture.output.effect_profiles[1].density == 9,
+    check(decode(bytes).ok() && g_snapshot.gradient.effect == BackgroundEffect::none &&
+              g_snapshot.gradient.speed == none_settings.speed &&
+              g_snapshot.gradient.strength == none_settings.strength &&
+              g_snapshot.gradient.density == none_settings.density &&
+              g_snapshot.builtin_theme == sentinel.builtin_theme &&
+              g_snapshot.effect_profiles[1].density == 9,
           "theme store: a saved removed effect restores None with default tuning and keeps the theme");
-    fixture.output = sentinel;
+    g_snapshot = sentinel;
     copy_bytes(fixture.record, fixture.saved, bytes);
     fixture.record[96] = '!';
     fix_checksum(bytes);
-    check(decode(bytes).error == ClientThemeStorageError::document && equal(fixture.output, sentinel),
+    check(decode(bytes).error == ClientThemeStorageError::document && equal(g_snapshot, sentinel),
           "theme checksum-valid malformed JSON cannot partially replace stored state");
     auto inactive = initial;
     inactive.custom_active = false;
     check(client_theme_storage_encode(inactive, {fixture.record, sizeof(fixture.record)}, &bytes).ok() &&
-              decode(bytes).ok() && equal(inactive, fixture.output),
+              decode(bytes).ok() && equal(inactive, g_snapshot),
           "theme builtin switch retains imported inactive descriptor in the same atomic snapshot");
     auto absent = inactive;
     absent.custom_present = false;
     check(client_theme_storage_encode(absent, {fixture.record, sizeof(fixture.record)}, &bytes).ok() &&
-              bytes == 96 && decode(bytes).ok() && !fixture.output.custom_present &&
-              fixture.output.builtin_theme == initial.builtin_theme,
+              bytes == 96 && decode(bytes).ok() && !g_snapshot.custom_present &&
+              g_snapshot.builtin_theme == initial.builtin_theme,
           "theme builtin-only authoritative store has a bounded document-free envelope");
 
-    wchar_t directory[MAX_PATH]{}, path[MAX_PATH]{}, import_path[MAX_PATH]{};
+    // The IO owner keeps themes.bin under %LOCALAPPDATA%\MaiCord: a temporary directory stands in for it.
+    wchar_t directory[MAX_PATH]{}, root[MAX_PATH]{}, saved_root[MAX_PATH]{}, path[MAX_PATH]{}, import_path[MAX_PATH]{};
+    const DWORD saved_root_length = GetEnvironmentVariableW(L"LOCALAPPDATA", saved_root, MAX_PATH);
     const u32 directory_length = GetTempPathW(MAX_PATH, directory);
     const bool paths = directory_length && directory_length < MAX_PATH &&
-                       GetTempFileNameW(directory, L"MTS", 0, path) &&
+                       GetTempFileNameW(directory, L"MTS", 0, root) && DeleteFileW(root) &&
+                       CreateDirectoryW(root, nullptr) && SetEnvironmentVariableW(L"LOCALAPPDATA", root) &&
+                       data_path(path, MAX_PATH, L"themes.bin", true).ok() &&
                        GetTempFileNameW(directory, L"MTI", 0, import_path);
-    check(paths, "theme real-file fixtures use OS temporary files outside user settings");
-    if (!paths) {
-        if (path[0])
-            DeleteFileW(path);
-        return;
-    }
+    const HANDLE empty = paths ? CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr)
+                               : INVALID_HANDLE_VALUE;
+    if (empty != INVALID_HANDLE_VALUE) CloseHandle(empty);
     ClientThemeIo* io = nullptr;
     struct Cleanup {
         ClientThemeIo** io;
-        const wchar_t* path;
-        const wchar_t* input;
+        const wchar_t *path, *input, *root, *saved_root;
         ~Cleanup() noexcept {
             client_theme_io_stop(io, INFINITE);
             DeleteFileW(path);
             DeleteFileW(input);
+            wchar_t data[MAX_PATH];
+            if (data_path(data, MAX_PATH, L"").ok()) RemoveDirectoryW(data);
+            RemoveDirectoryW(root);
+            SetEnvironmentVariableW(L"LOCALAPPDATA", saved_root[0] ? saved_root : nullptr);
         }
-    } cleanup{&io, path, import_path};
-    check(client_theme_storage_load_file(path, &fixture.output).error == ClientThemeStorageError::size &&
-              equal(absent, fixture.output),
+    } cleanup{&io, path, import_path, root, saved_root_length && saved_root_length < MAX_PATH ? saved_root : L""};
+    check(paths && empty != INVALID_HANDLE_VALUE, "theme real-file fixtures use a temporary data directory");
+    if (!paths || empty == INVALID_HANDLE_VALUE) return;
+    check(client_theme_storage_load_file(path, &g_snapshot).error == ClientThemeStorageError::size &&
+              equal(absent, g_snapshot),
           "theme invalid empty file preserves caller state");
     check(client_theme_storage_save_file(path, initial).ok() &&
-              client_theme_storage_load_file(path, &fixture.output).ok() && equal(initial, fixture.output),
+              client_theme_storage_load_file(path, &g_snapshot).ok() && equal(initial, g_snapshot),
           "theme actual atomic file save and load retain custom selection and builtin fields together");
     const HANDLE held =
         CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
     const auto failed_save = client_theme_storage_save_file(path, inactive);
-    if (held != INVALID_HANDLE_VALUE)
-        CloseHandle(held);
+    if (held != INVALID_HANDLE_VALUE) CloseHandle(held);
     check(held != INVALID_HANDLE_VALUE && !failed_save.ok() &&
-              client_theme_storage_load_file(path, &fixture.output).ok() && equal(initial, fixture.output),
+              client_theme_storage_load_file(path, &g_snapshot).ok() && equal(initial, g_snapshot),
           "theme failed atomic replacement retains the previous complete selector and document snapshot");
-    wchar_t copied_path[MAX_PATH]{};
-    copy_bytes(copied_path, path, sizeof(path));
-    check(client_theme_io_create(&io, copied_path) && io,
-          "theme IO owner starts lazily with a copied destination path");
-    if (!io)
-        return;
-    copied_path[0] = 0;
+    check(client_theme_io_create(&io) && io, "theme IO owner starts lazily");
+    if (!io) return;
     ClientThemeIoCompletion completion{};
     completion.generation = 99;
     check(!client_theme_io_poll(io, &completion) && completion.generation == 99 &&
@@ -217,10 +214,10 @@ void test_client_theme_storage(void (*check)(bool, const char*) noexcept) noexce
               WaitForSingleObject(client_theme_io_completion_event(io), 0) == WAIT_TIMEOUT,
           "theme empty poll performs no file IO or snapshot publication");
     u64 generation = 0;
-    check(client_theme_io_submit_load(io, &generation) && await(io, generation, &completion) &&
+    check(client_theme_io_load(io, &generation) && await(io, generation, &completion) &&
               completion.result.ok() && equal(initial, completion.snapshot) &&
               completion.operation == ClientThemeIoOperation::load,
-          "theme lazy worker loads one owning authoritative snapshot");
+          "theme load on the caller's thread publishes one owning authoritative snapshot");
     u32 json_bytes = 0;
     const auto written = client_theme_document_write(
         initial.custom, {reinterpret_cast<char*>(fixture.record), kClientThemeImportMaximumBytes},
@@ -232,8 +229,7 @@ void test_client_theme_storage(void (*check)(bool, const char*) noexcept) noexce
     HANDLE input =
         CreateFileW(import_path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
     const bool captured = input != INVALID_HANDLE_VALUE && file_snapshot_read(input, &imported, &native);
-    if (input != INVALID_HANDLE_VALUE)
-        CloseHandle(input);
+    if (input != INVALID_HANDLE_VALUE) CloseHandle(input);
     wchar_t copied_import[MAX_PATH]{};
     copy_bytes(copied_import, import_path, sizeof(import_path));
     const bool accepted = written.ok() && persisted.ok() && captured &&
@@ -254,17 +250,13 @@ void test_client_theme_storage(void (*check)(bool, const char*) noexcept) noexce
               await(io, generation, &completion) &&
               completion.result.error == ClientThemeStorageError::changed,
           "theme changed selected file is rejected by exact worker reopen identity fence");
-    // Import with install copies the picked file into <storage directory>\themes as "<leaf>.json"; a save with
-    // export writes the custom document there as "<name>.json". Both then list in a scan.
     wchar_t themes[MAX_PATH]{}, copied[MAX_PATH]{}, exported[MAX_PATH]{};
     u32 themes_units = path_units(path);
-    while (themes_units && path[themes_units - 1] != L'\\')
-        --themes_units;
+    while (themes_units && path[themes_units - 1] != L'\\') --themes_units;
     copy_bytes(themes, path, themes_units * sizeof(wchar_t));
     copy_bytes(themes + themes_units, L"themes", 7 * sizeof(wchar_t));
     u32 leaf = path_units(import_path);
-    while (leaf && import_path[leaf - 1] != L'\\')
-        --leaf;
+    while (leaf && import_path[leaf - 1] != L'\\') --leaf;
     const u32 leaf_units = path_units(import_path) - leaf;
     copy_bytes(copied, themes, (themes_units + 6) * sizeof(wchar_t));
     copied[themes_units + 6] = L'\\';
@@ -289,8 +281,7 @@ void test_client_theme_storage(void (*check)(bool, const char*) noexcept) noexce
                               installed_catalog->entries[i].preview.color_count >= 2
                           ? 1
                           : 0;
-    if (installed_catalog)
-        VirtualFree(installed_catalog, 0, MEM_RELEASE);
+    if (installed_catalog) VirtualFree(installed_catalog, 0, MEM_RELEASE);
     DeleteFileW(copied);
     DeleteFileW(exported);
     RemoveDirectoryW(themes);
@@ -314,20 +305,18 @@ void test_client_theme_storage(void (*check)(bool, const char*) noexcept) noexce
     }
     check(submissions && await(io, generation, &completion) && completion.result.ok() &&
               equal(latest, completion.snapshot) &&
-              client_theme_storage_load_file(path, &fixture.output).ok() && equal(latest, fixture.output),
+              client_theme_storage_load_file(path, &g_snapshot).ok() && equal(latest, g_snapshot),
           "theme bounded64-save coalescing retains and persists newest complete snapshot without growing "
           "queue");
     bool stable = true;
-    for (u32 i = 0; i < 64; ++i) {
-        stable &= !client_theme_io_poll(io, &completion);
-    }
+    for (u32 i = 0; i < 64; ++i) stable &= !client_theme_io_poll(io, &completion);
     check(stable, "theme64 idle polls publish no work or stale completion");
     check(client_theme_io_stop(&io, 1500) && !io && client_theme_io_stop(&io, 0),
           "theme IO joins before freeing worker storage and null stop remains idempotent");
     DeleteFileW(path);
-    fixture.output = initial;
-    check(client_theme_storage_load_file(path, &fixture.output).error == ClientThemeStorageError::missing &&
-              equal(initial, fixture.output),
+    g_snapshot = initial;
+    check(client_theme_storage_load_file(path, &g_snapshot).error == ClientThemeStorageError::missing &&
+              equal(initial, g_snapshot),
           "theme missing authoritative file preserves caller for80-byte legacy fallback");
 }
 } // namespace maicord

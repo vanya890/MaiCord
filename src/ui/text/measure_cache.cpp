@@ -1,4 +1,5 @@
 #include "maicord/ui/text/measure_cache.hpp"
+#include "maicord/core/hash.hpp"
 #include "maicord/core/memory.hpp"
 
 namespace maicord {
@@ -10,52 +11,36 @@ inline bool key_equal(const UiTextMeasureKey& left, const UiTextMeasureKey& righ
            left.backend_revision == right.backend_revision;
 }
 
-inline u64 mix(u64 hash, u64 value) noexcept {
-    hash ^= value + 0x9e3779b97f4a7c15ull + (hash << 6u) + (hash >> 2u);
-    return hash;
-}
-
 inline u64 key_hash(const UiTextMeasureKey& key) noexcept {
-    u64 hash = mix(0x243f6a8885a308d3ull, key.source_id);
-    hash = mix(hash, key.content_signature);
-    hash = mix(hash, key.source_revision);
-    hash = mix(hash, key.item);
-    return mix(hash, key.backend_revision);
+    const u64 small = key.source_revision | static_cast<u64>(key.item) << 32u |
+                      static_cast<u64>(key.backend_revision) << 48u;
+    return hash64_fold(hash64_pair(key.source_id, key.content_signature), small ^ kHash64Secret[2]);
 }
 
 // The stamp never wraps: one tick per measurement, 2^64 of them take 584 years at one a nanosecond.
-inline u64 next_stamp(UiTextMeasureCache* cache) noexcept {
-    return ++cache->stamp;
-}
+inline u64 next_stamp(UiTextMeasureCache* cache) noexcept { return ++cache->stamp; }
 
 } // namespace
 
 bool ui_text_measure_cache_initialize(UiTextMeasureCache* cache, Slice<UiTextMeasureRecord> storage,
                                       UiTextMeasureBackend backend, void* backend_context) noexcept {
     if (!storage.data || storage.count < kUiTextMeasureCacheWays ||
-        storage.count % kUiTextMeasureCacheWays != 0 || !backend) {
+        storage.count % kUiTextMeasureCacheWays != 0 || !backend)
         return false;
-    }
     reset_value<UiTextMeasureCache>(cache);
     cache->storage = storage;
     cache->backend = backend;
     cache->backend_context = backend_context;
     cache->generation = 1;
-    for (u32 index = 0; index < storage.count; ++index) {
-        storage[index].generation = 0;
-    }
+    for (u32 index = 0; index < storage.count; ++index) storage[index].generation = 0;
     return true;
 }
 
 void ui_text_measure_cache_invalidate(UiTextMeasureCache* cache) noexcept {
-    if (!cache->storage.data) {
-        return;
-    }
+    if (!cache->storage.data) return;
     ++cache->generation;
     if (cache->generation == 0) {
-        for (u32 index = 0; index < cache->storage.count; ++index) {
-            cache->storage[index].generation = 0;
-        }
+        for (u32 index = 0; index < cache->storage.count; ++index) cache->storage[index].generation = 0;
         cache->generation = 1;
     }
 }
@@ -67,9 +52,8 @@ UiTextMeasureResult ui_text_measure_cache_measure(UiTextMeasureCache* cache,
     if (!cache || !cache->storage.data || !value ||
         (request.key.source_id == 0 && request.key.content_signature == 0) ||
         (!request.text.data && request.text.bytes != 0) ||
-        (!request.styles.data && request.styles.count != 0) || !ui_size_valid(request.constraint)) {
+        (!request.styles.data && request.styles.count != 0) || !ui_size_valid(request.constraint))
         return UiTextMeasureResult{UiTextMeasureError::invalid_input, false};
-    }
     // A set count that is a power of two (the message cache has 64 sets) takes the same set without a division.
     const u32 set_count = cache->storage.count / kUiTextMeasureCacheWays;
     const u64 hash = key_hash(request.key);
@@ -86,21 +70,22 @@ UiTextMeasureResult ui_text_measure_cache_measure(UiTextMeasureCache* cache,
             }
             continue;
         }
+        // A width in the record's range keeps its lines; the height is the same, or both heights hold the text.
+        const UiSize asked = request.constraint, kept = record.constraint;
         if (record.face == request.face && key_equal(record.key, request.key) &&
-            record.constraint.width == request.constraint.width &&
-            record.constraint.height == request.constraint.height) {
+            ((kept.width == asked.width && kept.height == asked.height) ||
+             (record.value.size.width <= asked.width && asked.width < record.value.reuse_limit &&
+              (kept.height == asked.height || minimum(kept.height, asked.height) >= record.value.size.height)))) {
             record.access_stamp = next_stamp(cache);
             *value = record.value;
             return UiTextMeasureResult{UiTextMeasureError::none, true};
         }
-        if (!replacement_stale && (!replacement || record.access_stamp < replacement->access_stamp)) {
+        if (!replacement_stale && (!replacement || record.access_stamp < replacement->access_stamp))
             replacement = &record;
-        }
     }
     UiTextMeasureValue measured{};
-    if (!cache->backend(cache->backend_context, request, &measured) || !ui_size_valid_or_empty(measured.size)) {
+    if (!cache->backend(cache->backend_context, request, &measured) || !ui_size_valid_or_empty(measured.size))
         return UiTextMeasureResult{UiTextMeasureError::backend, false};
-    }
     replacement->face = request.face;
     replacement->key = request.key;
     replacement->constraint = request.constraint;
@@ -115,8 +100,7 @@ bool ui_text_measure_failure_log_due(UiTextMeasureFailureLog* log, const UiTextM
     for (u32 index = 0; index < log->count; ++index)
         if (log->sources[index] == key.source_id && log->revisions[index] == key.source_revision)
             return false;
-    if (log->count == kUiTextMeasureFailureLogEntries)
-        return false;
+    if (log->count == kUiTextMeasureFailureLogEntries) return false;
     log->sources[log->count] = key.source_id;
     log->revisions[log->count++] = key.source_revision;
     return true;

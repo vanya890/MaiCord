@@ -6,19 +6,23 @@
 #include "internal.hpp"
 #include "maicord/core/module.hpp"
 #include "maicord/core/utf.hpp"
-#include "maicord/core/win32_kernel.hpp"
 #include "maicord/core/win32_user.hpp"
+
+// user32.dll's GetDpiForMonitorInternal, which no SDK header declares (import library: window/win32/user32.def).
+// shcore's GetDpiForMonitor only calls it with its own four arguments and returns S_OK when it returns nonzero, else
+// HRESULT_FROM_WIN32(GetLastError()); it calls win32u's NtUserGetDpiForMonitor for types 0-2. Disassembled in the
+// x64 user32 and shcore of 10.0.17763.1 and .9376 (1809), 10.0.19041.264 and .7802/.7811 (2004-22H2),
+// 10.0.26100.1 and .10068 (24H2) and 10.0.29648.
+extern "C" __declspec(dllimport) BOOL WINAPI GetDpiForMonitorInternal(HMONITOR monitor, int type, UINT* x, UINT* y);
 
 namespace maicord {
 namespace {
 
 struct Backend {
     WindowSink sink;
-    void* context;
     // A TME_LEAVE request is outstanding; WM_MOUSELEAVE spends it.
     bool leave_armed;
-    // The cursor of the WM_SETCURSOR being dispatched.
-    bool cursor_valid;
+    // The window and point of the cursor query being dispatched (dispatch_cursor); null between queries.
     HWND cursor_window;
     float cursor_x, cursor_y;
 } g{};
@@ -36,37 +40,20 @@ bool blocked_class(UINT message) noexcept {
 // Hover affordances end when the pointer leaves the client, as a DOM mouseleave would: the request is shared by
 // every layer and re-armed by the first move after each WM_MOUSELEAVE.
 void arm_pointer_leave(HWND window) noexcept {
-    if (!g.leave_armed)
-        g.leave_armed = win32_detail::request_pointer_leave(window, TME_LEAVE);
+    if (!g.leave_armed) g.leave_armed = win32_detail::request_pointer_leave(window, TME_LEAVE);
 }
 
-// The system frame follows the dark scheme (DWMWA_USE_IMMERSIVE_DARK_MODE, with its pre-20H1 number as the fallback).
+// The system frame follows the dark scheme: attribute 26, what DWMWA_USE_IMMERSIVE_DARK_MODE sets (win32.hpp).
 void enable_dark_frame(HWND window) noexcept {
-    using SetWindowAttribute = HRESULT(WINAPI*)(HWND, DWORD, const void*, DWORD);
-    const HMODULE dwm = LoadLibraryExW(L"dwmapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!dwm)
-        return;
-    const auto set_attribute = reinterpret_cast<SetWindowAttribute>(GetProcAddress(dwm, "DwmSetWindowAttribute"));
-    if (!set_attribute)
-        return;
-    constexpr DWORD kImmersiveDarkModeCurrent = 20;
-    constexpr DWORD kImmersiveDarkModeBefore20H1 = 19;
-    const BOOL enabled = TRUE;
-    // The module stays mapped: window_frame_inset measures the frame through it too.
-    if (FAILED(set_attribute(window, kImmersiveDarkModeCurrent, &enabled, sizeof(enabled))))
-        set_attribute(window, kImmersiveDarkModeBefore20H1, &enabled, sizeof(enabled));
+    BOOL enabled = TRUE;
+    WINCOMPATTRDATA data{26, &enabled, sizeof(enabled)};
+    SetWindowCompositionAttribute(window, &data);
 }
 
-// The effective DPI of a monitor, zero when the system cannot tell. user32 has no such call: GetDpiForMonitor is
-// shcore's, which stays loaded after the window is made.
+// The effective DPI of a monitor (MDT_EFFECTIVE_DPI, 0), zero when the system cannot tell.
 u32 monitor_dpi(HMONITOR monitor) noexcept {
-    using GetDpiForMonitor = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
-    constexpr int kEffectiveDpi = 0; // MDT_EFFECTIVE_DPI
-    const HMODULE shcore = LoadLibraryExW(L"shcore.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    const auto get_dpi =
-        shcore ? reinterpret_cast<GetDpiForMonitor>(GetProcAddress(shcore, "GetDpiForMonitor")) : nullptr;
     UINT x = 0, y = 0;
-    return get_dpi && SUCCEEDED(get_dpi(monitor, kEffectiveDpi, &x, &y)) ? x : 0;
+    return GetDpiForMonitorInternal(monitor, 0, &x, &y) ? x : 0;
 }
 
 // The outer rectangle a saved placement restores to on the monitors that exist now. The monitor is the one the saved
@@ -77,8 +64,7 @@ bool restored_bounds(const WindowPlacement& placement, RECT* bounds) noexcept {
     const HMONITOR monitor = MonitorFromRect(&saved, MONITOR_DEFAULTTONEAREST);
     MONITORINFO info{};
     info.cbSize = sizeof(info);
-    if (!monitor || !GetMonitorInfoW(monitor, &info))
-        return false;
+    if (!monitor || !GetMonitorInfoW(monitor, &info)) return false;
     const u32 queried = monitor_dpi(monitor);
     const RECT& work = info.rcWork;
     const WindowRect fitted = window_rect_fit(window_placement_at_dpi(placement, queried ? queried : placement.dpi),
@@ -91,20 +77,8 @@ bool restored_bounds(const WindowPlacement& placement, RECT* bounds) noexcept {
 
 namespace win32_detail {
 
-void dispatch_cursor_begin(HWND window, float x, float y) noexcept {
-    g.cursor_valid = true;
-    g.cursor_window = window;
-    g.cursor_x = x;
-    g.cursor_y = y;
-}
-
-void dispatch_cursor_end() noexcept {
-    g.cursor_valid = false;
-}
-
 bool dispatch_cursor(HWND window, float* x, float* y) noexcept {
-    if (!g.cursor_valid || g.cursor_window != window)
-        return false;
+    if (!g.cursor_window || g.cursor_window != window) return false;
     *x = g.cursor_x;
     *y = g.cursor_y;
     return true;
@@ -115,17 +89,13 @@ bool request_pointer_leave(HWND window, DWORD flags) noexcept {
     return TrackMouseEvent(&tracking) != FALSE;
 }
 
-bool deliver(const WindowEvent& event, WindowEventResult* result) noexcept {
-    if (!g.sink)
-        return false;
+void deliver(const WindowEvent& event, WindowEventResult* result) noexcept {
     WindowEventResult local{};
-    g.sink(g.context, event, result ? result : &local);
-    return true;
+    g.sink(event, result ? result : &local);
 }
 
 void deliver_provisional_resize(HWND window, const RECT& client) noexcept {
-    if (client.right <= client.left || client.bottom <= client.top)
-        return;
+    if (client.right <= client.left || client.bottom <= client.top) return;
     WindowEvent provisional{};
     provisional.type = EventType::resize;
     provisional.flags = ev_provisional;
@@ -138,33 +108,19 @@ void deliver_provisional_resize(HWND window, const RECT& client) noexcept {
 LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) noexcept {
     WindowEvent event;
     const bool modeled = win32_translate(window, message, wparam, lparam, &event);
-    struct CursorScope {
-        bool active;
-        ~CursorScope() {
-            if (active)
-                dispatch_cursor_end();
-        }
-    } cursor_scope{event.type == EventType::cursor_query};
-    if (cursor_scope.active)
-        dispatch_cursor_begin(window, event.pointer.x, event.pointer.y);
-    if (message == WM_MOUSEMOVE)
-        arm_pointer_leave(window);
-    else if (message == WM_MOUSELEAVE)
-        g.leave_armed = false;
+    if (message == WM_MOUSEMOVE) arm_pointer_leave(window);
+    else if (message == WM_MOUSELEAVE) g.leave_armed = false;
     else if (message == WM_SETTINGCHANGE) {
         win32_cursor_handles_reset();
         win32_settings_reset();
     }
     LRESULT result = 0;
     // The frame the application draws owns the rows above the content and the non-client messages.
-    if (win32_caption_enabled() && caption_frame_message(window, message, wparam, lparam, &result))
-        return result;
+    if (caption_frame_message(window, message, wparam, lparam, &result)) return result;
     // UI Automation, tray icon callbacks, Explorer restarts and launches forwarded by a second instance.
-    if (win32_shell_message(window, message, wparam, lparam, &result))
-        return result;
+    if (win32_shell_message(window, message, wparam, lparam, &result)) return result;
     switch (message) {
-    case WM_ERASEBKGND:
-        return 1;
+    case WM_ERASEBKGND: return 1;
     case WM_NCCALCSIZE: {
         // Prepare the composition surface before Windows commits the HWND's new origin. Painting in
         // WM_WINDOWPOSCHANGED lets DWM display the old width at the new origin for one frame when dragging the
@@ -179,16 +135,22 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         // GDI DC that no paint path uses.
         ValidateRect(window, nullptr);
         break;
-    default:
-        break;
+    default: break;
     }
     if (!modeled) {
-        if (blocked_class(message) && win32_input_blocked())
-            return 0;
+        if (blocked_class(message) && win32_input_blocked()) return 0;
         return DefWindowProcW(window, message, wparam, lparam);
     }
     WindowEventResult answer{};
-    g.sink(g.context, event, &answer);
+    // Every layer that asks where the pointer is while a cursor query runs reads its point (window_pointer_position).
+    const bool cursor_query = event.type == EventType::cursor_query;
+    if (cursor_query) {
+        g.cursor_window = window;
+        g.cursor_x = event.pointer.x;
+        g.cursor_y = event.pointer.y;
+    }
+    g.sink(event, &answer);
+    if (cursor_query) g.cursor_window = nullptr;
     switch (event.type) {
     case EventType::size_limits:
         if (answer.handled) {
@@ -212,25 +174,21 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
     case EventType::paint:
     case EventType::state_changed:
     case EventType::resize_begin:
-    case EventType::resize_end:
-        return 0;
-    default:
-        break;
+    case EventType::resize_end: return 0;
+    default: break;
     }
-    if (!answer.handled)
-        return DefWindowProcW(window, message, wparam, lparam);
+    if (!answer.handled) return DefWindowProcW(window, message, wparam, lparam);
     // A handled cursor query answers TRUE, which keeps the system from setting its own cursor; the rest answer 0.
     return event.type == EventType::cursor_query ? TRUE : 0;
 }
 
 } // namespace win32_detail
 
-bool win32_window_create(const WindowCreateInfo& info, const Win32WindowOptions& options, WindowSink sink,
-                         void* context, Window* out, const char** reason) noexcept {
+bool win32_window_create(const WindowCreateInfo& info, u32 extra_extended_style, WindowSink sink, Window* out,
+                         const char** reason) noexcept {
     static constexpr wchar_t kClassName[] = L"MaiCordMainWindow";
     g = {};
     g.sink = sink;
-    g.context = context;
     const HINSTANCE instance = module_instance();
     WNDCLASSEXW window_class{};
     window_class.cbSize = sizeof(window_class);
@@ -245,7 +203,7 @@ bool win32_window_create(const WindowCreateInfo& info, const Win32WindowOptions&
         *reason = "register_class_failed";
         return false;
     }
-    const DWORD extended_style = WS_EX_NOREDIRECTIONBITMAP | options.extra_extended_style;
+    const DWORD extended_style = WS_EX_NOREDIRECTIONBITMAP | extra_extended_style;
     DWORD style = WS_OVERLAPPEDWINDOW;
     int x = CW_USEDEFAULT, y = CW_USEDEFAULT;
     RECT bounds{};
@@ -254,8 +212,7 @@ bool win32_window_create(const WindowCreateInfo& info, const Win32WindowOptions&
         y = bounds.top;
         // The window is made maximized and stays hidden. The first show and a reveal from the tray show it maximized,
         // and a restore returns it to `bounds`.
-        if (info.placement->maximized)
-            style |= WS_MAXIMIZE;
+        if (info.placement->maximized) style |= WS_MAXIMIZE;
     } else {
         bounds = {0, 0, static_cast<LONG>(info.client_width_dips), static_cast<LONG>(info.client_height_dips)};
         if (!AdjustWindowRectExForDpi(&bounds, WS_OVERLAPPEDWINDOW, FALSE, extended_style, 96)) {
@@ -265,8 +222,7 @@ bool win32_window_create(const WindowCreateInfo& info, const Win32WindowOptions&
     }
     u16 title[128];
     u32 written = 0, next = 0;
-    if (!utf8_copy_utf16_range(info.title, 0, info.title.bytes, {title, 127}, &written, &next))
-        written = 0;
+    if (!utf8_copy_utf16_range(info.title, 0, info.title.bytes, {title, 127}, &written, &next)) written = 0;
     title[written] = 0;
     // The window keeps the system frame's outer size; the caption moves into the client (WM_NCCALCSIZE).
     const HWND window = CreateWindowExW(extended_style, kClassName, reinterpret_cast<const wchar_t*>(title), style, x,
@@ -277,8 +233,7 @@ bool win32_window_create(const WindowCreateInfo& info, const Win32WindowOptions&
         return false;
     }
     win32_detail::set_main_window(window);
-    if (options.dark_frame)
-        enable_dark_frame(window);
+    enable_dark_frame(window);
     *out = win32_window(window);
     return true;
 }

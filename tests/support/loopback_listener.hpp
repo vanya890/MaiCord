@@ -1,6 +1,6 @@
 #pragma once
 
-#include "maicord/core/utf.hpp"
+#include "maicord/core/slice.hpp"
 #include "maicord/sys/winsock.hpp"
 
 namespace maicord {
@@ -28,8 +28,7 @@ struct TestLoopbackListener {
             reverse[digits++] = static_cast<char>('0' + port % 10);
             port /= 10;
         } while (port);
-        for (u32 i = 0; i < digits; ++i)
-            authority[10 + i] = reverse[digits - 1 - i];
+        for (u32 i = 0; i < digits; ++i) authority[10 + i] = reverse[digits - 1 - i];
         bytes = 10 + digits;
         return true;
     }

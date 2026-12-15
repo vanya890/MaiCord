@@ -35,23 +35,19 @@ struct Wire {
     void string(u32 field, Utf8View text) noexcept {
         message(field, {reinterpret_cast<const u8*>(text.data), text.bytes});
     }
-    ConstSlice<u8> view() const noexcept {
-        return {bytes, used};
-    }
+    ConstSlice<u8> view() const noexcept { return {bytes, used}; }
 };
 
 u16 catalog_index(Utf8View name) noexcept {
     const auto catalog = unicode_emoji_catalog();
     for (u32 i = 0; i < catalog.count; ++i)
-        if (utf8_equal(catalog[i].name(), name))
-            return static_cast<u16>(i);
+        if (utf8_equal(catalog[i].name(), name)) return static_cast<u16>(i);
     return kReactionPreferenceInvalidCatalogIndex;
 }
 
 void frecency_entry(Wire& group, Utf8View key, u32 total, ConstSlice<u64> recent) noexcept {
     Wire packed{}, item{}, entry{};
-    for (u32 i = 0; i < recent.count; ++i)
-        packed.number(recent[i]);
+    for (u32 i = 0; i < recent.count; ++i) packed.number(recent[i]);
     item.scalar(1, total);
     item.message(2, packed.view());
     item.scalar(3, 77);
@@ -75,8 +71,7 @@ bool collect(void* context, Utf8View key) noexcept {
 }
 bool has(const Keys& keys, Utf8View key) noexcept {
     for (u32 i = 0; i < keys.count; ++i)
-        if (utf8_equal({keys.text[i], keys.bytes[i]}, key))
-            return true;
+        if (utf8_equal({keys.text[i], keys.bytes[i]}, key)) return true;
     return false;
 }
 struct Items {
@@ -85,12 +80,10 @@ struct Items {
 };
 bool collect_item(void* context, Utf8View key, const FrecencyItem& item) noexcept {
     auto& items = *static_cast<Items*>(context);
-    if (items.keys.count < 8)
-        items.items[items.keys.count] = item;
+    if (items.keys.count < 8) items.items[items.keys.count] = item;
     return collect(&items.keys, key);
 }
 u8 scratch[3 * (kEmojiPreferencesMaximumGroupBytes + 8) + 32];
-u8 json[kEmojiPreferencesMaximumPatchBytes];
 
 // The application's identity: custom IDs, or a tagged catalog index.
 u64 identity(Utf8View key) noexcept {
@@ -113,8 +106,7 @@ void test_model(Check check) noexcept {
     const auto& table = store.tables[0];
     u32 custom_frecency = 0, thumbs_frecency = 0;
     for (const auto& usage : table.usage) {
-        if (usage.occupied && usage.emoji == custom)
-            custom_frecency = usage.frecency;
+        if (usage.occupied && usage.emoji == custom) custom_frecency = usage.frecency;
         if (usage.occupied && usage.emoji == reaction_emoji_unicode(thumbs))
             thumbs_frecency = usage.frecency;
     }
@@ -136,7 +128,7 @@ void test_model(Check check) noexcept {
     check(store.pending_use_count == 6, "emoji preferences: seeded uses are not queued for sync");
 
     // Favorite edits survive an authoritative snapshot until committed.
-    check(reaction_preferences_toggle_favorite_emoji(&store, custom).favorite &&
+    check(reaction_preferences_toggle_favorite_emoji(&store, custom).ok() &&
               reaction_preferences_is_favorite_emoji(store, custom) && store.favorite_edit_count == 1,
           "emoji preferences: custom emoji favorite toggles locally");
     ReactionEmojiRef remote_favorites[] = {reaction_emoji_unicode(thumbs)};
@@ -208,6 +200,21 @@ void test_keys(Check check) noexcept {
               !reaction_emoji_from_settings_key(utf8_literal("thumbsup_tone6")).valid() &&
               !reaction_emoji_from_settings_key(utf8_literal("100_tone2")).valid(),
           "emoji preferences: skin-tone keys round-trip through Unicode tone variants");
+    // The official clients know these keys; the hyphen keys that earlier versions saved still resolve.
+    const u16 blond_woman = catalog_index(utf8_literal("woman_blond_hair"));
+    const u16 blond_man = catalog_index(utf8_literal("man_blond_hair"));
+    const u16 non_potable = catalog_index(utf8_literal("non_potable_water"));
+    check(key_is(blond_woman, utf8_literal("blond_haired_woman")) &&
+              key_is(blond_man, utf8_literal("blond_haired_man")) &&
+              key_is(non_potable, utf8_literal("non_potable_water")) &&
+              key_is(catalog_index(utf8_literal("woman_medium_skin_tone_blond_hair")),
+                     utf8_literal("blond_haired_woman_tone3")) &&
+              reaction_emoji_from_settings_key(utf8_literal("blond-haired_woman")) ==
+                  reaction_emoji_unicode(blond_woman) &&
+              reaction_emoji_from_settings_key(utf8_literal("blond-haired_man")) == reaction_emoji_unicode(blond_man) &&
+              reaction_emoji_from_settings_key(utf8_literal("non-potable_water")) ==
+                  reaction_emoji_unicode(non_potable),
+          "emoji preferences: blond hair and non-potable water keys are names the official clients know");
     // Names other clients store resolve, whichever alias set they come from.
     const auto resolves = [](const char* key, const char* catalog_name) noexcept {
         const Utf8View name{catalog_name, c_string_length(catalog_name)};
@@ -262,13 +269,11 @@ void test_protocol(Check check) noexcept {
     root.message(13, reaction.view());
     root.scalar(99, 1);
     EmojiPreferencesSnapshot snapshot{};
-    const auto measured = emoji_preferences_decode(root.view(), {}, &snapshot);
-    u8 bank[1024]{};
-    const auto decoded = emoji_preferences_decode(root.view(), {bank, measured.group_bytes}, &snapshot);
-    check(measured.ok() && decoded.ok() && snapshot.data_version == 41 &&
-              snapshot.favorites.count == favorites.used && snapshot.frecency.count == frecency.used &&
-              snapshot.reaction_frecency.count == reaction.used && snapshot.sticker_frecency.count == stickers.used,
-          "emoji preferences: decode isolates groups 4, 5, 6 and 13 with the data version");
+    const auto decoded = emoji_preferences_decode(root.view(), &snapshot);
+    check(decoded == EmojiPreferencesError::none && snapshot.favorites.count == favorites.used &&
+              snapshot.frecency.count == frecency.used && snapshot.reaction_frecency.count == reaction.used &&
+              snapshot.sticker_frecency.count == stickers.used,
+          "emoji preferences: decode isolates groups 4, 5, 6 and 13");
     Items sticker_items{};
     check(emoji_preferences_visit_frecency(snapshot.sticker_frecency, collect_item, &sticker_items) ==
                   EmojiPreferencesError::none &&
@@ -279,10 +284,7 @@ void test_protocol(Check check) noexcept {
     tolerant.message(4, bad_stickers.view());
     tolerant.message(6, frecency.view());
     EmojiPreferencesSnapshot partial{};
-    u8 partial_bank[1024]{};
-    const auto partial_size = emoji_preferences_decode(tolerant.view(), {}, &partial);
-    check(partial_size.ok() && partial_size.group_bytes == frecency.used &&
-              emoji_preferences_decode(tolerant.view(), {partial_bank, partial_size.group_bytes}, &partial).ok() &&
+    check(emoji_preferences_decode(tolerant.view(), &partial) == EmojiPreferencesError::none &&
               !partial.sticker_frecency.count && partial.frecency.count == frecency.used,
           "emoji preferences: a malformed sticker group is dropped without failing the emoji groups");
     Keys keys{};
@@ -294,13 +296,14 @@ void test_protocol(Check check) noexcept {
               items.keys.count == 2 && items.items[0].total_uses == 4 && items.items[0].recent_count == 2 &&
               items.items[0].recent_uses[1] == kNow - kDay && items.items[0].frecency == 77,
           "emoji preferences: favorites and packed frecency samples decode");
-    Wire truncated{};
-    truncated.message(5, favorites.view());
-    truncated.used -= 2;
-    check(emoji_preferences_decode(truncated.view(), {}, &snapshot).error == EmojiPreferencesError::protobuf,
-          "emoji preferences: malformed protos are rejected");
+    Wire truncated{}, cut{};
+    cut.string(1, utf8_literal("thumbsup"));
+    --cut.used;
+    truncated.message(5, cut.view());
+    check(emoji_preferences_decode(truncated.view(), &snapshot) == EmojiPreferencesError::protobuf,
+          "emoji preferences: malformed groups are rejected");
 
-    emoji_preferences_decode(root.view(), {bank, measured.group_bytes}, &snapshot);
+    emoji_preferences_decode(root.view(), &snapshot);
     const EmojiFavoriteEdit edits[] = {{utf8_literal("123456789012345678"), true},
                                        {utf8_literal("heart"), false}};
     EmojiFrecencyEntry ours{};
@@ -318,18 +321,12 @@ void test_protocol(Check check) noexcept {
     patch.observed_reaction_frecency = snapshot.reaction_frecency;
     patch.frecency = {&ours, 1};
     patch.identity = identity;
-    patch.required_data_version = 41;
     patch.write_frecency = true;
-    const auto written = emoji_preferences_write_patch(patch, {scratch, sizeof(scratch)}, {json, sizeof(json)});
-    const Utf8View text{reinterpret_cast<const char*>(json), written.bytes};
-    check(written.ok() && written.favorite_count == 2 &&
-              emoji_preferences_validate_patch_json(text) == EmojiPreferencesError::none &&
-              text.bytes > 29 && bytes_equal(text.data + text.bytes - 29, "\",\"required_data_version\":41}", 29),
-          "emoji preferences: patch is a validated conditional envelope");
-    // Re-decode the written proto to prove what is (and is not) sent.
+    const auto written = emoji_preferences_write(patch, {scratch, sizeof(scratch)});
+    check(written.ok() && written.bytes <= sizeof(scratch),
+          "emoji preferences: the groups fit the output");
     EmojiPreferencesSnapshot sent{};
-    u8 sent_bank[2048]{};
-    const auto sent_result = emoji_preferences_decode({scratch, written.proto_bytes}, {sent_bank, 2048}, &sent);
+    const auto sent_result = emoji_preferences_decode({scratch, written.bytes}, &sent);
     Keys sent_favorites{};
     Items sent_frecency{}, sent_reaction{};
     emoji_preferences_visit_favorites(sent.favorites, collect, &sent_favorites);
@@ -340,9 +337,9 @@ void test_protocol(Check check) noexcept {
         unknown_favorite_field |= sent.favorites[i] == 7 * 8 && sent.favorites[i + 1] == 1;
     for (u32 i = 0; i + 1 < sent.frecency.count; ++i)
         unknown_group_field |= sent.frecency[i] == 9 * 8 && sent.frecency[i + 1] == 3;
-    for (u32 i = 0; i < written.proto_bytes; ++i)
-        gif_sent |= scratch[i] == 'g' && i + 3 < written.proto_bytes && scratch[i + 1] == 'i' && scratch[i + 2] == 'f';
-    check(sent_result.ok() && !sent.data_version && !gif_sent && sent_favorites.count == 2 &&
+    for (u32 i = 0; i < written.bytes; ++i)
+        gif_sent |= scratch[i] == 'g' && i + 3 < written.bytes && scratch[i + 1] == 'i' && scratch[i + 2] == 'f';
+    check(sent_result == EmojiPreferencesError::none && !gif_sent && sent_favorites.count == 2 &&
               has(sent_favorites, utf8_literal("thumbsup")) && has(sent_favorites, utf8_literal("123456789012345678")) &&
               !has(sent_favorites, utf8_literal("heart")) && unknown_favorite_field,
           "emoji preferences: favorite edits rebase on observed entries and keep unknown fields");
@@ -350,7 +347,6 @@ void test_protocol(Check check) noexcept {
               sent_frecency.items[0].total_uses == 5 && sent_frecency.items[0].frecency == 360 &&
               unknown_group_field && sent_reaction.keys.count == 0,
           "emoji preferences: frecency updates represented entries in place and keeps unresolved ones");
-    // The favorite limit is enforced before a write.
     static Wire full{};
     full.used = 0;
     char name[16]{};
@@ -367,12 +363,9 @@ void test_protocol(Check check) noexcept {
     const EmojiFavoriteEdit add[] = {{utf8_literal("thumbsup"), true}};
     overflow.observed_favorites = full.view();
     overflow.favorite_edits = {add, 1};
-    check(emoji_preferences_write_patch(overflow, {scratch, sizeof(scratch)}, {json, sizeof(json)}).error ==
+    check(emoji_preferences_write(overflow, {scratch, sizeof(scratch)}).error ==
               EmojiPreferencesError::capacity,
           "emoji preferences: adding past 250 favorites is refused");
-    check(emoji_preferences_validate_patch_json(utf8_literal("{\"settings\":\"EgA=\",\"required_data_version\":1}")) ==
-              EmojiPreferencesError::envelope,
-          "emoji preferences: patches carrying other settings groups are rejected");
 }
 
 bool same_bytes(ConstSlice<u8> sent, const Wire& expected) noexcept {
@@ -399,8 +392,7 @@ void test_interop(Check check) noexcept {
     root.message(6, frecency.view());
     root.message(13, reaction.view());
     EmojiPreferencesSnapshot snapshot{};
-    u8 bank[1024]{};
-    const bool decoded = emoji_preferences_decode(root.view(), {bank, sizeof(bank)}, &snapshot).ok();
+    const bool decoded = emoji_preferences_decode(root.view(), &snapshot) == EmojiPreferencesError::none;
 
     // The local tables hold the same emoji under this client's own keys.
     char keys[6][96]{};
@@ -436,13 +428,12 @@ void test_interop(Check check) noexcept {
     patch.identity = identity;
     patch.write_frecency = true;
     EmojiPreferencesSnapshot sent{};
-    u8 sent_bank[2048]{};
-    auto written = emoji_preferences_write_patch(patch, {scratch, sizeof(scratch)}, {json, sizeof(json)});
-    bool sent_ok = written.ok() &&
-                   emoji_preferences_decode({scratch, written.proto_bytes}, {sent_bank, sizeof(sent_bank)}, &sent).ok();
+    auto written = emoji_preferences_write(patch, {scratch, sizeof(scratch)});
+    bool sent_ok =
+        written.ok() && emoji_preferences_decode({scratch, written.bytes}, &sent) == EmojiPreferencesError::none;
     Wire appended = favorites;
     appended.string(1, utf8_literal("grinning"));
-    check(decoded && own_keys && sent_ok && written.favorite_count == 5 && same_bytes(sent.favorites, appended) &&
+    check(decoded && own_keys && sent_ok && same_bytes(sent.favorites, appended) &&
               same_bytes(sent.frecency, frecency) && same_bytes(sent.reaction_frecency, reaction),
           "emoji preferences: untouched foreign keys re-encode byte for byte; an add only appends");
 
@@ -453,9 +444,8 @@ void test_interop(Check check) noexcept {
     message[2] = grin;
     const EmojiFavoriteEdit removal[] = {{reactions[0].key, false}};
     patch.favorite_edits = {removal, 1};
-    written = emoji_preferences_write_patch(patch, {scratch, sizeof(scratch)}, {json, sizeof(json)});
-    sent_ok = written.ok() &&
-              emoji_preferences_decode({scratch, written.proto_bytes}, {sent_bank, sizeof(sent_bank)}, &sent).ok();
+    written = emoji_preferences_write(patch, {scratch, sizeof(scratch)});
+    sent_ok = written.ok() && emoji_preferences_decode({scratch, written.bytes}, &sent) == EmojiPreferencesError::none;
     Wire kept{}, updated{}, item{}, packed{}, single{};
     kept.string(1, utf8_literal("thumbup"));
     kept.scalar(7, 1);
@@ -475,7 +465,7 @@ void test_interop(Check check) noexcept {
     single.string(1, utf8_literal("grinning"));
     single.message(2, item.view());
     updated.message(1, single.view());
-    check(sent_ok && written.favorite_count == 3 && same_bytes(sent.favorites, kept) &&
+    check(sent_ok && same_bytes(sent.favorites, kept) &&
               same_bytes(sent.frecency, updated) && same_bytes(sent.reaction_frecency, reaction),
           "emoji preferences: updates keep observed keys, evictions drop, removals match by emoji");
 }

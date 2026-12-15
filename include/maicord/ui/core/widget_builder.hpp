@@ -23,8 +23,6 @@ class UiWidgetBuilder {
 
     UiWidgetResult widget(UiWidgetHandle parent, const UiWidgetKey& key, UiWidgetKind kind, u16 flags,
                           const UiLayoutStyle& style, UiSize intrinsic = {}) noexcept;
-    UiWidgetResult container(UiWidgetHandle parent, const UiWidgetKey& key,
-                             const UiLayoutStyle& style) noexcept;
     // Enables retained text measurement through the manager's callback/key.
     // Without a callback, the supplied intrinsic extent is used.
     UiWidgetResult text(UiWidgetHandle parent, const UiWidgetKey& key, const UiLayoutStyle& style,
@@ -34,12 +32,8 @@ class UiWidgetBuilder {
     UiWidgetResult text_field(UiWidgetHandle parent, const UiWidgetKey& key, const UiLayoutStyle& style,
                               bool keyboard_focusable = true) noexcept;
 
-    bool ok() const noexcept {
-        return error_ == UiWidgetError::none;
-    }
-    UiWidgetError error() const noexcept {
-        return error_;
-    }
+    bool ok() const noexcept { return error_ == UiWidgetError::none; }
+    UiWidgetError error() const noexcept { return error_; }
 
   private:
     UiWidgetManager* manager_;

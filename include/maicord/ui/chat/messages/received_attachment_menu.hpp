@@ -30,11 +30,7 @@ enum class ReceivedAttachmentKind : u8 {
 
 // The link pair is named after the URL: a cdn.discordapp.com still image
 // is an "Image Link", any other image/video file name a "Media Link".
-enum class ReceivedAttachmentLinkKind : u8 {
-    link,
-    image,
-    media
-};
+enum class ReceivedAttachmentLinkKind : u8 { link, image, media };
 ReceivedAttachmentLinkKind received_attachment_link_kind(const Utf8View& url) noexcept;
 
 struct ReceivedAttachmentMenuFacts {
@@ -42,7 +38,7 @@ struct ReceivedAttachmentMenuFacts {
     Utf8View url;    // read while building only; item labels are literals
     bool copy_image; // decoded pixels are resident for this still image
     bool save;       // the download owner accepts this attachment now
-    bool tab = false; // tabs are on and a media page can show this item: images, videos and audio get "Open in new tab"
+    bool tab; // tabs are on and a media page can show this item: images, videos and audio get "Open in new tab"
 };
 inline constexpr u32 kReceivedAttachmentMenuItems = 5;
 // output holds kReceivedAttachmentMenuItems. Returns the item count (zero when the URL is not an https

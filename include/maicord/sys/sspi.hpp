@@ -1,8 +1,5 @@
 #pragma once
 
-// SSPI and Schannel, declared as the SDK declares them; see
-// maicord/sys/sdk.hpp.
-
 #include "maicord/sys/sdk.hpp"
 #include "maicord/sys/crypto.hpp"
 
@@ -68,15 +65,6 @@ typedef PSecHandle PCtxtHandle;
 typedef LARGE_INTEGER SECURITY_INTEGER;
 typedef SECURITY_INTEGER TimeStamp;
 typedef SECURITY_INTEGER* PTimeStamp;
-struct _SecPkgInfoW {
-    unsigned long fCapabilities;
-    unsigned short wVersion;
-    unsigned short wRPCID;
-    unsigned long cbMaxToken;
-    SEC_WCHAR* Name;
-    SEC_WCHAR* Comment;
-};
-typedef _SecPkgInfoW* PSecPkgInfoW;
 struct _SecBuffer {
     unsigned long cbBuffer;
     unsigned long BufferType;
@@ -99,9 +87,7 @@ struct _SecPkgContext_StreamSizes {
     unsigned long cbBlockSize;
 };
 typedef _SecPkgContext_StreamSizes SecPkgContext_StreamSizes;
-enum _SEC_APPLICATION_PROTOCOL_NEGOTIATION_EXT {
-    SecApplicationProtocolNegotiationExt_ALPN = 2
-};
+enum _SEC_APPLICATION_PROTOCOL_NEGOTIATION_EXT { SecApplicationProtocolNegotiationExt_ALPN = 2 };
 typedef _SEC_APPLICATION_PROTOCOL_NEGOTIATION_EXT SEC_APPLICATION_PROTOCOL_NEGOTIATION_EXT;
 struct _SEC_APPLICATION_PROTOCOL_LIST {
     SEC_APPLICATION_PROTOCOL_NEGOTIATION_EXT ProtoNegoExt;
@@ -115,22 +101,6 @@ struct _SEC_APPLICATION_PROTOCOLS {
 };
 typedef _SEC_APPLICATION_PROTOCOLS SEC_APPLICATION_PROTOCOLS;
 // <Schannel.h>
-struct _SecPkgContext_ConnectionInfo {
-    DWORD dwProtocol;
-    ALG_ID aiCipher;
-    DWORD dwCipherStrength;
-    ALG_ID aiHash;
-    DWORD dwHashStrength;
-    ALG_ID aiExch;
-    DWORD dwExchStrength;
-};
-typedef _SecPkgContext_ConnectionInfo SecPkgContext_ConnectionInfo;
-struct _SecPkgContext_SessionInfo {
-    DWORD dwFlags;
-    DWORD cbSessionId;
-    BYTE rgbSessionId[32];
-};
-typedef _SecPkgContext_SessionInfo SecPkgContext_SessionInfo;
 struct _SCH_CREDENTIALS {
     DWORD dwVersion;
     DWORD dwCredFormat;
@@ -163,5 +133,3 @@ extern "C" SECURITY_STATUS WINAPI EncryptMessage(PCtxtHandle phContext, unsigned
     unsigned long MessageSeqNo);
 extern "C" SECURITY_STATUS WINAPI DecryptMessage(PCtxtHandle phContext, PSecBufferDesc pMessage,
     unsigned long MessageSeqNo, unsigned long* pfQOP);
-extern "C" __declspec(dllimport) SECURITY_STATUS WINAPI QuerySecurityPackageInfoW(LPWSTR pszPackageName,
-    PSecPkgInfoW* ppPackageInfo);

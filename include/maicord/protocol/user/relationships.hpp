@@ -48,11 +48,18 @@ struct RelationshipMutation {
     RelationshipRecord record;
     RelationshipUser user;
     bool preserve_nickname;
+#if defined(MAICORD_TOUCH_SHELL)
+    // RELATIONSHIP_ADD's should_notify: Android tells the user of the new relationship (a request, an accept).
+    bool should_notify;
+#endif
 };
 static_assert(sizeof(RelationshipMutation) == 464);
 static_assert(offsetof(RelationshipMutation, record) == 0);
 static_assert(offsetof(RelationshipMutation, user) == 152);
 static_assert(offsetof(RelationshipMutation, preserve_nickname) == 456);
+#if defined(MAICORD_TOUCH_SHELL)
+static_assert(offsetof(RelationshipMutation, should_notify) == 457);
+#endif
 enum class RelationshipsDecodeError : u8 { none, invalid_input, scan, json, record, capacity, duplicate, store };
 struct RelationshipsDecodeResult {
     RelationshipsDecodeError error;
@@ -78,11 +85,10 @@ struct RelationshipsAdmission {
 RelationshipsDecodeResult relationships_replace(RelationshipStore* store, Utf8View input,
     Slice<u32> structural_scratch, Slice<RelationshipRecord> candidate,
     RelationshipsAdmission admission = {}, JsonIndexedDocument* indexed = nullptr) noexcept;
-// Apply only after successful decode. Reports the first user-store error and the
-// count applied; relationship decode never silently drops rows on name capacity.
+// Apply only after successful decode. Reports the first user-store error;
+// relationship decode never silently drops rows on name capacity.
 struct RelationshipUserApplyResult {
     UserStoreError error;
-    u32 applied;
     constexpr bool ok() const noexcept { return error == UserStoreError::none; }
 };
 RelationshipUserApplyResult relationship_users_apply(UserStore* users, ConstSlice<RelationshipUser> snapshots) noexcept;

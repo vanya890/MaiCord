@@ -47,11 +47,7 @@ struct MessagePinsPage {
     bool has_more;
 };
 
-enum class MessagePinsWriteError : u8 {
-    none,
-    invalid_input,
-    output_capacity,
-};
+enum class MessagePinsWriteError : u8 { none, invalid_input, output_capacity };
 
 using MessagePinsWriteResult = ByteResult<MessagePinsWriteError>;
 
@@ -84,12 +80,7 @@ enum class MessagePinsDecodeError : u8 {
 
 struct MessagePinsDecodeResult {
     MessagePinsPage page;
-    u32 error_offset;
     MessagePinsDecodeError error;
-    GatewayEventDecodeError message_error;
-    JsonScanError scan_error;
-    JsonReadError read_error;
-    char schema_field[32];
     constexpr bool ok() const noexcept { return error == MessagePinsDecodeError::none; }
 };
 

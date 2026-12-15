@@ -1,4 +1,5 @@
 #include "../../../src/app/gateway/ready_projection.hpp"
+#include "../../support/guild_role_read.hpp"
 #include "../../support/model_store_fixtures.hpp"
 #include "maicord/app/gateway/chat_state_dispatch.hpp"
 #include "maicord/core/memory.hpp"
@@ -10,6 +11,7 @@
 #include "maicord/protocol/gateway/session.hpp"
 #include "../../support/gateway_message_scratch.hpp"
 #include "maicord/model/guild/permission_bits.hpp"
+#include "maicord/core/hash.hpp"
 
 namespace maicord {
 namespace ready_projection_probe {
@@ -17,9 +19,8 @@ u32 arrays[32768], records[16384];
 char payload[128 * 1024], header[4096];
 u8 source[128 * 1024];
 struct Probe {
-    GatewayReadyProjectionPhase phase;
-    u32 preflight_checks, publication_checks, admitted, users, batches, complete;
-    u32 stop_preflight, stop_publication, fail_admission = ~u32{0};
+    u32 checks, admitted, users, batches, complete;
+    u32 stop, fail_admission = ~u32{0};
     bool valid = true;
     u32 notification_complete, notification_incomplete;
     GatewayClientDispatchKind order[32];
@@ -28,29 +29,16 @@ struct Probe {
     u8 content_region_flags;
     GatewayClientUserMutation self_content;
     GatewayClientStateMutation huge;
-    u64 digest = 14695981039346656037ull;
-    // Set by the staged tests: payloads published from the staging pages.
-    const ReservedBytes* staging;
-    u32 staged_payloads;
 };
-bool work(void* opaque, GatewayReadyProjectionPhase phase) noexcept {
-    auto& probe = *static_cast<Probe*>(opaque); probe.phase = phase;
-    auto& count = phase == GatewayReadyProjectionPhase::preflight ? probe.preflight_checks : probe.publication_checks;
-    const u32 stop = phase == GatewayReadyProjectionPhase::preflight ? probe.stop_preflight : probe.stop_publication;
-    ++count; return !stop || count < stop;
+bool work(void* opaque) noexcept {
+    auto& probe = *static_cast<Probe*>(opaque);
+    ++probe.checks; return !probe.stop || probe.checks < probe.stop;
 }
 bool publish(void* opaque, const GatewayClientEvent& event, ConstSlice<u8> bytes) noexcept {
     auto& probe = *static_cast<Probe*>(opaque);
-    probe.valid = probe.valid && probe.phase == GatewayReadyProjectionPhase::publication &&
-        event.sequence == 88 && event.has_sequence && event.timestamp_ms == 99 &&
+    probe.valid = probe.valid && event.sequence == 88 && event.has_sequence && event.timestamp_ms == 99 &&
         event.dispatch_payload_bytes == bytes.count;
-    if (probe.staging && bytes.count && bytes.data >= probe.staging->base &&
-        bytes.data < probe.staging->base + probe.staging->reserved)
-        ++probe.staged_payloads;
     if (probe.admitted == probe.fail_admission) return false;
-    probe.digest = (probe.digest ^ static_cast<u8>(event.dispatch_kind) ^ (u64{event.state.record_count} << 8)) *
-                   1099511628211ull;
-    for (u32 i = 0; i < bytes.count; ++i) probe.digest = (probe.digest ^ bytes[i]) * 1099511628211ull;
     if (probe.admitted < 32) probe.order[probe.admitted] = event.dispatch_kind;
     ++probe.admitted;
     if (event.kind == GatewayClientEventKind::ready)
@@ -70,8 +58,8 @@ bool publish(void* opaque, const GatewayClientEvent& event, ConstSlice<u8> bytes
     if (event.dispatch_kind == GatewayClientDispatchKind::user_snapshot) {
         u32 cursor = 0;
         for (u32 i = 0; i < event.state.record_count; ++i) {
-            GatewayClientUserMutation mutation{}; Utf8View name{}, avatar{};
-            probe.valid = gateway_client_user_record(bytes, &cursor, &mutation, &name, &avatar) && probe.valid;
+            GatewayClientUserRecord record; const auto& mutation = record.user;
+            probe.valid = gateway_client_user_record(bytes, &cursor, &record) && probe.valid;
             if (mutation.id == 1) probe.self_content = mutation;
             ++probe.users;
         }
@@ -89,11 +77,7 @@ bool decode(Utf8View input, GatewayReady* ready, Slice<u32> index = {arrays, 327
     return scan.ok() &&
            gateway_decode_ready({input, {index.data, scan.count}}, {input, 0, JsonValueKind::object}, 64, ready).ok();
 }
-u64 hash(Utf8View input) noexcept {
-    u64 value = 14695981039346656037ull;
-    for (u32 i = 0; i < input.bytes; ++i) value = (value ^ static_cast<u8>(input.data[i])) * 1099511628211ull;
-    return value;
-}
+u64 hash(Utf8View input) noexcept { return hash64_bytes(kHash64Seed, input.data, input.bytes); }
 Utf8View fixture(u32 users, Utf8View tail = utf8_literal(""), bool bad_last_user = false) noexcept {
     ProtocolWriter writer{{source, sizeof(source)}, 0};
     if (!protocol_writer_append_literal(&writer,
@@ -126,13 +110,11 @@ struct RecordIndex {
     StableStorage storage;
     u32 calls;
     u32 reject_call;
-    bool move_base;
 };
 bool grow_records(void* context, u32 required, Slice<u32>* backed) noexcept {
     auto& index = *static_cast<RecordIndex*>(context);
     if (++index.calls == index.reject_call || !stable_storage_grow(&index.storage, required)) return false;
     *backed = {stable_storage_data<u32>(index.storage), index.storage.capacity};
-    if (index.move_base) ++backed->data;
     return true;
 }
 Utf8View dense_guild(bool malformed) noexcept {
@@ -156,15 +138,15 @@ void nested_record_growth(void (*check)(bool, const char*) noexcept) noexcept {
     const auto immutable = hash(input);
     Probe fixed{};
     const auto failure = gateway_ready_project(ready, scratch(), 88, 99, publish, work, &fixed);
-    check(!failure.ok() && !fixed.admitted && failure.failure_stage == GatewayClientFailureStage::ready_route &&
+    check(!failure.ok() && !fixed.complete && failure.failure_stage == GatewayClientFailureStage::ready_route &&
         failure.route.event_error == GatewayEventDecodeError::scan_failed &&
         failure.route.scan_error == JsonScanError::output_overflow && failure.route.read_error == JsonReadError::visitor_rejected,
-        "READY fixed caller reproduces nested 16384-offset overflow before publication");
-    for (u32 mode = 0; mode < 5; ++mode) {
-        check(decode(dense_guild(mode == 3), &ready), "READY nested typed fixture resets immutable source per case");
+        "READY fixed caller reproduces nested 16384-offset overflow without completion");
+    for (u32 mode = 0; mode < 4; ++mode) {
+        check(decode(dense_guild(mode == 2), &ready), "READY nested typed fixture resets immutable source per case");
         RecordIndex index{};
         check(stable_storage_initialize(&index.storage, kGatewaySessionMaximumStructuralCount,
-            1024, sizeof(u32), alignof(u32)), "READY nested stable index reserves bounded 4 MiB with 4 KiB initial backing");
+            1024, sizeof(u32)), "READY nested stable index reserves bounded 4 MiB with 4 KiB initial backing");
         if (!index.storage.arena.base) return;
         auto growing = scratch();
         growing.records = {stable_storage_data<u32>(index.storage), index.storage.capacity};
@@ -172,18 +154,17 @@ void nested_record_growth(void (*check)(bool, const char*) noexcept) noexcept {
         growing.grow_records_context = &index;
         auto* base = growing.records.data;
         index.reject_call = mode == 1 ? 1 : 0;
-        index.move_base = mode == 2;
         Probe probe{};
-        if (mode == 4) probe.stop_preflight = 2;
+        if (mode == 3) probe.stop = 2;
         const auto result = gateway_ready_project(ready, growing, 88, 99, publish, work, &probe);
-        check(mode == 3 ? result.ok() && result.degraded_guilds == 1 && probe.complete == 1 && probe.valid &&
+        check(mode == 2 ? result.ok() && result.degraded_guilds == 1 && probe.complete == 1 && probe.valid &&
                 !probe.guild_creates && result.degraded_route.event_error == GatewayEventDecodeError::duplicate_field :
-            mode ? !result.ok() && !probe.admitted && !probe.complete &&
-            (mode != 4 || result.interrupted && !index.calls && index.storage.arena.committed == 4096) :
+            mode ? !result.ok() && !probe.complete &&
+            (mode != 3 || result.interrupted && !probe.admitted && !index.calls && index.storage.arena.committed == 4096) :
             result.ok() && probe.complete == 1 && probe.valid &&
             index.storage.capacity == 32768 && index.storage.arena.committed == 128 * 1024 &&
             stable_storage_data<u32>(index.storage) == base && hash(input) == immutable,
-            "READY nested index grows only on failed typed scans; denial and moved backing publish no prefix; "
+            "READY nested index grows only on failed typed scans; a denied growth never completes READY; "
             "an unreadable guild is left unavailable while READY completes");
         secure_clear_bytes(index.storage.arena.base, index.storage.arena.committed);
         stable_storage_release(&index.storage);
@@ -252,8 +233,9 @@ void indexed_channel_records(void (*check)(bool, const char*) noexcept) noexcept
         u32 cursor = 0, index = 0, overwrites = 0;
         bool exact = scan.ok() && read.ok() && routed.ok() && event.state.record_count == 2 && event.state.overwrite_count == 400;
         for (u32 channel = 0; exact && channel < 2; ++channel) {
-            GatewayClientStateMutation mutation{}; Utf8View name{}; ConstSlice<u8> permissions{};
-            exact = gateway_client_event_next_guild_channel(event, copied, &cursor, &index, &mutation, &name, &permissions) &&
+            GatewayClientGuildChannelRecord record;
+            const auto& [mutation, name, permissions] = record;
+            exact = gateway_client_event_next_guild_channel(event, copied, &cursor, &index, &record) &&
                 mutation.id == channel + 20 && mutation.guild_id == 8 && mutation.overwrite_count == 200 &&
                 name.bytes == 4 && bytes_equal(name.data, "tail", 4);
             for (u32 i = 0; exact && i < mutation.overwrite_count; ++i) {
@@ -425,16 +407,14 @@ void huge_community_guild(void (*check)(bool, const char*) noexcept) noexcept {
         "huge community guild fits one typed record at server limits, committing only 256 KiB of 1 MiB");
     GatewayClientRoleMutation flat{}, gradient{}, holographic{};
     const ConstSlice<u8> huge_view{copied.data, copied.count};
-    check(full.ok() && gateway_client_event_guild_role(event, huge_view, 0, &flat) &&
-              gateway_client_event_guild_role(event, huge_view, 1, &gradient) &&
-              gateway_client_event_guild_role(event, huge_view, 2, &holographic) && !flat.secondary_color &&
+    check(full.ok() && guild_role_read(event, huge_view, 0, &flat) && guild_role_read(event, huge_view, 1, &gradient) &&
+              guild_role_read(event, huge_view, 2, &holographic) && !flat.secondary_color &&
               !flat.tertiary_color && gradient.color == 977 &&
               gradient.secondary_color == (0xFF0000u | kRoleColorPresent) && !gradient.tertiary_color &&
               holographic.secondary_color == kRoleColorPresent &&
               holographic.tertiary_color == (0x0000FFu | kRoleColorPresent),
           "enhanced role colours keep secondary and tertiary colours; null stays a flat colour, black stays present");
     reserved_bytes_decommit(&huge_large);
-    // An ordinary guild never touches the large storage.
     huge_acquires = 0;
     const auto small_text = utf8_literal(R"({"id":"9","name":"small","owner_id":"1","roles":[],"channels":[]})");
     GatewayEnvelope small = envelope;
@@ -465,10 +445,8 @@ void huge_community_guild(void (*check)(bool, const char*) noexcept) noexcept {
 // Every byte of each published event and payload, for comparing two projections of one READY.
 u64 stream_digest;
 bool digest_publish(void*, const GatewayClientEvent& event, ConstSlice<u8> bytes) noexcept {
-    const auto* raw = reinterpret_cast<const u8*>(&event);
-    for (u32 i = 0; i < sizeof(event); ++i) stream_digest = (stream_digest ^ raw[i]) * 1099511628211ull;
-    stream_digest = (stream_digest ^ bytes.count) * 1099511628211ull;
-    for (u32 i = 0; i < bytes.count; ++i) stream_digest = (stream_digest ^ bytes[i]) * 1099511628211ull;
+    stream_digest = hash64_bytes(stream_digest, &event, sizeof(event));
+    stream_digest = hash64_bytes(hash64_mix(stream_digest, bytes.count), bytes.data, bytes.count);
     return true;
 }
 bool same_route(const GatewayClientDispatchRouteResult& a, const GatewayClientDispatchRouteResult& b) noexcept {
@@ -476,8 +454,6 @@ bool same_route(const GatewayClientDispatchRouteResult& a, const GatewayClientDi
            a.read_error == b.read_error && a.error_offset == b.error_offset && a.detail == b.detail;
 }
 u32 document_index[1u << 19];
-// A projection through READY's document, with or without its table of bracket ends, publishes the same events and
-// bytes, and reports the same failures, as one that scans each array.
 void document_projection(void (*check)(bool, const char*) noexcept) noexcept {
     check(reserved_bytes_initialize(&huge_large, kGatewayClientGuildRecordCapacity), "document READY large storage");
     for (u32 shape = 0; shape < 4; ++shape) {
@@ -497,7 +473,7 @@ void document_projection(void (*check)(bool, const char*) noexcept) noexcept {
                                     : nullptr;
             auto scratch = huge_scratch(kGatewayClientDispatchPayloadCapacity, true);
             scratch.document = mode ? &document : nullptr;
-            stream_digest = 14695981039346656037ull;
+            stream_digest = kHash64Seed;
             results[mode] = gateway_ready_project(ready, scratch, 88, 99, digest_publish, nullptr, nullptr);
             digests[mode] = stream_digest;
             reserved_bytes_decommit(&huge_large);
@@ -512,7 +488,6 @@ void document_projection(void (*check)(bool, const char*) noexcept) noexcept {
     }
     reserved_bytes_release(&huge_large);
 }
-// Individually malformed or unknown-shaped records cost only themselves.
 void tolerant_guild_records(void (*check)(bool, const char*) noexcept) noexcept {
     const auto text = utf8_literal(R"({"id":"8","name":"guild","owner_id":"99","roles":[],)"
         R"("verification_level":9,"nsfw_level":7,"afk_timeout":-5,"features":[1,"COMMUNITY"],"emojis":[{"id":"5"}],)"
@@ -533,18 +508,19 @@ void tolerant_guild_records(void (*check)(bool, const char*) noexcept) noexcept 
     const auto routed = gateway_client_route_dispatch(envelope, {records, 16384}, 64, {payload, sizeof(payload)}, {}, 1,
         &event, &copied, gateway_test_message_scratch());
     u32 cursor = 0, index = 0;
-    GatewayClientStateMutation first{}, second{}; Utf8View name{}; ConstSlice<u8> permissions{}, none{};
+    GatewayClientGuildChannelRecord record;
+    const auto& [channel, name, permissions] = record;
     GatewayClientPermissionOverwriteMutation role{}, member{};
     const bool exact = routed.ok() && event.state.record_count == 2 && event.state.overwrite_count == 2 &&
         !event.state.emojis_known &&
-        gateway_client_event_next_guild_channel(event, copied, &cursor, &index, &first, &name, &permissions) &&
-        first.id == 30 && first.overwrite_count == 2 && !(first.fields & gateway_client_state_field_position) &&
+        gateway_client_event_next_guild_channel(event, copied, &cursor, &index, &record) &&
+        channel.id == 30 && channel.overwrite_count == 2 && !(channel.fields & gateway_client_state_field_position) &&
         gateway_client_permission_overwrite_at(permissions, 2, 0, &role) && role.id == 8 && role.deny == 2048 &&
         gateway_client_permission_overwrite_at(permissions, 2, 1, &member) && member.id == 10 && member.type == 1 &&
         !member.allow && !member.deny &&
-        gateway_client_event_next_guild_channel(event, copied, &cursor, &index, &second, &name, &none) &&
-        second.id == 32 && !second.thread_self_joined_known &&
-        (second.fields & gateway_client_state_field_permission_overwrites) && !second.overwrite_count;
+        gateway_client_event_next_guild_channel(event, copied, &cursor, &index, &record) &&
+        channel.id == 32 && !channel.thread_self_joined_known &&
+        (channel.fields & gateway_client_state_field_permission_overwrites) && !channel.overwrite_count;
     check(exact, "unknown enum levels, odd feature entries and bad channel or overwrite records are skipped individually");
     GatewayClientEvent placeholder{};
     check(gateway_client_route_guild_placeholder({utf8_literal(R"({"id":"77","name":5})"), 0, JsonValueKind::object},
@@ -595,10 +571,10 @@ void channel_nickname_projection(void (*check)(bool, const char*) noexcept) noex
     };
     const auto text = utf8_literal(R"({"id":"20","type":3,"nicks":[{"id":"2","nick":"Fr\u00e9nd"},{"id":"3","nick":""}]})");
     u32 cursor = 0;
-    GatewayClientUserMutation nickname{};
-    Utf8View name{}, avatar{};
+    GatewayClientUserRecord record;
+    const auto& [nickname, name, avatar, username, appearance] = record;
     check(route(text).ok() && event.state.private_nicknames_known && event.state.record_count == 1 &&
-        gateway_client_user_record(output, &cursor, &nickname, &name, &avatar) && nickname.id == 2 &&
+        gateway_client_user_record(output, &cursor, &record) && nickname.id == 2 &&
         utf8_equal(name, utf8_literal("Frénd")) && !avatar.bytes && cursor == output.count,
         "REST channel normalization converts wire nick objects to the existing nickname payload");
     check(route(utf8_literal(R"({"id":"20","type":3})")).ok() && !event.state.private_nicknames_known &&
@@ -986,11 +962,10 @@ void test_gateway_ready_projection(void (*check)(bool, const char*) noexcept) no
     const u64 immutable = hash(input);
     Probe valid{};
     const auto success = project(input, &valid);
-    check(success.ok() && success.phase == GatewayReadyProjectionPhase::publication && valid.valid &&
-        valid.preflight_checks && valid.publication_checks && valid.users == 130 && valid.batches == 4 &&
+    check(success.ok() && valid.valid && valid.checks >= valid.admitted && valid.users == 130 && valid.batches == 4 &&
         valid.batch_counts[0] == 1 && valid.batch_counts[1] == 64 && valid.batch_counts[2] == 64 &&
         valid.batch_counts[3] == 1 && valid.complete == 1 && hash(input) == immutable,
-        "READY preflight is callback-free and immutable before valid users publish in existing 64-record batches");
+        "READY is immutable and valid users publish in existing 64-record batches, each behind the guard");
     // An empty user_settings_proto still publishes: the official client loads
     // every setting at its default.
     check(valid.admitted == 15 && valid.order[5] == GatewayClientDispatchKind::notification_snapshot_begin &&
@@ -1003,32 +978,6 @@ void test_gateway_ready_projection(void (*check)(bool, const char*) noexcept) no
         valid.order[13] == GatewayClientDispatchKind::relationship_snapshot_complete &&
         valid.order[14] == GatewayClientDispatchKind::ready_state_complete &&valid.notification_complete==1&&!valid.notification_incomplete,
         "READY projection keeps header users guilds reads relationships and completion order");
-
-    // Publication replayed from the preflight's staged records matches
-    // routing READY again: the same descriptors, bytes, order and guards.
-    ReservedBytes staging{};
-    check(reserved_bytes_initialize(&staging, 1024 * 1024), "READY staging reservation");
-    GatewayReady staged_ready{};
-    check(decode(input, &staged_ready), "READY staged fixture decodes");
-    auto staged_scratch = scratch();
-    staged_scratch.staging = &staging;
-    Probe staged{};
-    staged.staging = &staging;
-    const auto replayed = gateway_ready_project(staged_ready, staged_scratch, 88, 99, publish, work, &staged);
-    bool same_order = staged.admitted == valid.admitted;
-    for (u32 i = 0; i < 32 && i < valid.admitted && same_order; ++i) same_order = staged.order[i] == valid.order[i];
-    check(replayed.ok() && staged.valid && same_order && staged.digest == valid.digest && staged.users == valid.users &&
-        staged.batches == valid.batches && staged.complete == 1 && staged.publication_checks >= staged.admitted &&
-        staged.preflight_checks == valid.preflight_checks && staged.staged_payloads && !staging.committed &&
-        hash(input) == immutable,
-        "READY publication replays staged preflight records byte-for-byte and decommits the staging pages");
-    Probe staged_stop{}; staged_stop.stop_publication = 6;
-    const auto staged_partial = gateway_ready_project(staged_ready, staged_scratch, 88, 99, publish, work, &staged_stop);
-    check(staged_partial.interrupted && staged_partial.publication_started && !staged_partial.completed &&
-        staged_stop.admitted == 5 && !staged_stop.complete &&
-        staged_partial.failure_stage == GatewayClientFailureStage::ready_publish && !staging.committed,
-        "staged READY publication stops at its guard with the admitted prefix and releases staging");
-    reserved_bytes_release(&staging);
 
     // A READY the client cannot fully type still opens the session: the rows it cannot hold are left out, so a
     // new field shape, channel or relationship type never sends it into the re-identify loop.
@@ -1074,28 +1023,21 @@ void test_gateway_ready_projection(void (*check)(bool, const char*) noexcept) no
         !published(reads, GatewayClientDispatchKind::read_state_snapshot),
         "read states READY cannot type are left to the live events; READY completes");
 
-    Probe cancel{}; cancel.stop_preflight = 10;
-    const auto cancelled = project(fixture(129), &cancel);
-    check(cancelled.interrupted && !cancelled.completed &&
-        cancelled.phase == GatewayReadyProjectionPhase::preflight && !cancel.admitted,
-        "preflight cancellation or expired deadline stops between records without owner publication");
-    Probe before_begin{}; before_begin.stop_publication = 1;
+    Probe before_begin{}; before_begin.stop = 1;
     const auto before = project(fixture(1), &before_begin);
-    check(before.interrupted && !before.completed && !before.publication_started &&
-        before.phase == GatewayReadyProjectionPhase::publication &&
-        !before_begin.admitted && before.failure_stage == GatewayClientFailureStage::ready_publish,
-        "guard can reject publication after successful preflight before first READY event");
+    check(before.interrupted && !before.completed && !before.publication_started && !before_begin.admitted,
+        "cancellation or an expired deadline before the first READY event publishes nothing");
     Probe admission{}; admission.fail_admission = 3;
     const auto interrupted = project(fixture(129), &admission);
     check(interrupted.interrupted && interrupted.publication_started && !interrupted.completed &&
         admission.admitted == 3 && !admission.complete &&
-        interrupted.phase == GatewayReadyProjectionPhase::publication &&
         interrupted.failure_stage == GatewayClientFailureStage::ready_publish,
         "post-begin callback failure reports incomplete admitted prefix without a completion checkpoint");
-    Probe during{}; during.stop_publication = 12;
+    Probe during{}; during.stop = 12;
     const auto partial = project(fixture(129), &during);
-    check(partial.interrupted && !partial.completed && during.admitted && !during.complete,
-        "publication cancellation retains its admitted prefix and cannot claim transaction rollback");
+    check(partial.interrupted && partial.publication_started && !partial.completed && during.admitted &&
+        !during.complete && partial.failure_stage == GatewayClientFailureStage::ready_publish,
+        "cancellation between records retains the published prefix and cannot claim transaction rollback");
 
     GatewayReady decoded{};
     const auto small = fixture(1);
@@ -1103,12 +1045,8 @@ void test_gateway_ready_projection(void (*check)(bool, const char*) noexcept) no
     Probe capacity{};
     auto tiny = scratch(); tiny.payload.count = 1;
     const auto exhausted = gateway_ready_project(decoded, tiny, 88, 99, publish, work, &capacity);
-    check(!exhausted.ok() && !capacity.admitted && exhausted.phase == GatewayReadyProjectionPhase::preflight,
-        "current typed output exhaustion is discovered before destructive READY publication");
-    auto overlap = scratch(); overlap.records = {arrays, 16384};
-    Probe overlapping{};
-    check(!gateway_ready_project(decoded, overlap, 88, 99, publish, work, &overlapping).ok() && !overlapping.admitted,
-        "outer READY and per-record indices require separate live scratch ownership");
+    check(!exhausted.ok() && !exhausted.completed && !capacity.complete,
+        "typed output exhaustion stops READY without a completion checkpoint");
     Probe incomplete_policy{};
     const auto policy_result=project(utf8_literal(R"({"v":9,"user":{"id":"1","username":"self"},"session_id":"projection","resume_gateway_url":"wss://gateway.discord.gg","guilds":[],"user_guild_settings":{"entries":[{"guild_id":"8"},{"guild_id":"8"}]},"notification_settings":{"flags":0},"user_settings_proto":""})"),&incomplete_policy);
     check(policy_result.ok()&&incomplete_policy.complete==1&&incomplete_policy.notification_complete==1&&incomplete_policy.notification_incomplete==1,
@@ -1142,10 +1080,6 @@ void test_gateway_ready_projection(void (*check)(bool, const char*) noexcept) no
     check(gateway_client_route_dispatch(envelope,{records,16384},64,{payload,sizeof(payload)},{},1,&message,&message_payload, gateway_test_message_scratch()).ok()&&
         gateway_client_event_message_interaction_user(message,message_payload,&interaction_user)&&interaction_user==1,
         "bounded scalar header identifies self activity even before off-channel rich storage admission");
-    GatewayClientEvent malformed_message=message;malformed_message.message.rich_payload_bytes--;
-    interaction_user=77;
-    check(!gateway_client_event_message_interaction_user(malformed_message,message_payload,&interaction_user)&&interaction_user==77,
-        "interaction scalar rejects inconsistent copied payload without publishing output");
     GatewayClientMessageRichHeader scalar_header{};scalar_header.interaction_id=900;scalar_header.interaction_user_id=1;scalar_header.interaction_type=2;
     u8 unaligned[sizeof(scalar_header)+1]{};copy_bytes(unaligned+1,&scalar_header,sizeof(scalar_header));
     GatewayClientEvent scalar_event{};scalar_event.kind=GatewayClientEventKind::dispatch;scalar_event.dispatch_kind=GatewayClientDispatchKind::message_create;

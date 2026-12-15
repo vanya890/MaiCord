@@ -1,9 +1,6 @@
 #include "state.hpp"
 #include "maicord/render/d3d11/renderer.hpp"
-#include "maicord/core/memory.hpp"
 #include "../settings/theme_publication.hpp"
-
-#include "maicord/core/virtual_memory.hpp"
 
 namespace maicord::app_detail {
 
@@ -54,36 +51,27 @@ constinit D3D11Renderer Application::renderer{};
 constinit ThemePublication theme_publication{};
 
 const Theme& application_theme() noexcept {
+    if (!theme_publication.ready) // the first read, at startup; later changes publish where they are made
+        application_theme_follow_preferences();
+    return theme_publication.theme();
+}
+
+void application_theme_follow_preferences() noexcept {
     auto& publication = theme_publication;
-    // The custom owner publishes a copied snapshot through the transaction
-    // below. Its effective document may be overwritten by a rejected preview;
-    // no frame ever borrows or re-hashes that document here.
     if (!publication.custom &&
         (!publication.ready || publication.previous_kind != g_app.preferences.theme ||
          !background_theme_equal(publication.previous_gradient, g_app.preferences.gradient))) {
-        Theme& theme = publication.set_theme(client_theme_projection(g_app.preferences));
+        Theme& theme = publication.set_theme(client_theme_projection(g_app.preferences), g_app.preferences);
         theme_desaturate(&theme, 100u - g_app.preferences.desaturation);
-        theme.styles = publication.styles;
-        theme.style_revision = publication.styles ? publication.styles->revision : 0;
-        remember_preferences(publication, g_app.preferences);
-        publication.ready = true;
     }
-    return publication.theme();
-}
-
-// Call after renderer and scene owners retire their borrowed Theme/styles.
-void application_theme_release() noexcept {
-    if (theme_publication.styles)
-        pages_release(theme_publication.styles);
-    reset_value(&theme_publication);
 }
 
 bool application_request_frame() noexcept {
     g_app.frame_pending = true;
+    g_app.renderer.keep_idle_permit = false;
     // The normal loop observes this flag and waits for a DXGI display slot.
     // Windows owns dispatch during modal sizing, so retain a paint wakeup there.
-    if (g_app.renderer.live_resize && g_app.window)
-        window_invalidate(g_app.window);
+    if (g_app.renderer.live_resize && g_app.window) window_invalidate(g_app.window);
     return true;
 }
 
@@ -97,4 +85,4 @@ void application_repaint() noexcept {
     application_request_frame();
 }
 
-} // namespace maicord::app_detail
+}

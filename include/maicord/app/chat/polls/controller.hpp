@@ -15,6 +15,10 @@ struct PollControllerActor {
     u64 account_scope, profile_id, self_user_id;
     usize instance;
 };
+inline bool poll_controller_actor_equal(const PollControllerActor& a, const PollControllerActor& b) noexcept {
+    return a.account_scope == b.account_scope && a.profile_id == b.profile_id && a.self_user_id == b.self_user_id &&
+           a.instance == b.instance;
+}
 struct PollControllerSource {
     PollControllerActor actor;
     u64 channel_id, message_id, channel_epoch;
@@ -40,7 +44,7 @@ enum class PollControllerWorkKind : u8 { none, vote, voters, refresh };
 enum class PollControllerVotePhase : u8 { idle, queued, sending, awaiting_authority, uncertain, failed };
 enum class PollControllerError : u8 {
     none, invalid_input, stale, busy, forbidden, expired, finalized, selection,
-    transport, http, decode, uncertain, exhausted,
+    transport, http, decode, uncertain,
 };
 struct PollControllerCommand {
     PollControllerSnapshot snapshot;
@@ -104,4 +108,4 @@ PollControllerResult poll_controller_complete(PollController*, PollControllerTic
     const RestClientResponse&, u64 now_ms, u64 unix_now_ms,
     bool body_valid = true, ConstSlice<ReactionUser> voters = {}) noexcept;
 u64 poll_controller_next_wake(const PollController&) noexcept;
-} // namespace maicord
+}

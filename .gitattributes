@@ -3,21 +3,20 @@
 
 # Windows shell scripts keep CRLF in the working tree on every platform.
 *.ps1 text eol=crlf
-*.psm1 text eol=crlf
-*.psd1 text eol=crlf
 *.cmd text eol=crlf
-*.bat text eol=crlf
 
 # Resource scripts and Visual Studio files are consumed by Windows tools.
 *.rc text eol=crlf
 *.rc.in text eol=crlf
 *.manifest text eol=crlf
 
-# YAML, Python and Markdown stay LF so GitHub tooling sees canonical files.
+# YAML, Python, Markdown and JSON stay LF: GitHub tooling sees canonical files, and an embedded JSON resource
+# (builtin_commands.json) compiles to the same client from a Windows CI checkout as from any other.
 *.yml text eol=lf
 *.yaml text eol=lf
 *.py text eol=lf
 *.md text eol=lf
+*.json text eol=lf
 
 # Linux scripts and package recipes run on Linux (a CRLF shebang or Makefile fails there): LF on every platform.
 *.sh text eol=lf
@@ -38,24 +37,10 @@ assets/desktop/applications/*.desktop text eol=lf
 *.ttf binary
 *.otf binary
 *.png binary
-*.jpg binary
-*.gif binary
 *.webp binary
 *.ico binary
 *.mcp binary
-*.mp3 binary
 *.mp4 binary
 *.webm binary
-*.ogg binary
-*.opus binary
-*.wav binary
 *.bin binary
-*.zip binary
 *.sig binary
-
-# Zone files of the time zone tests (no extension).
-tests/fixtures/zoneinfo/** binary
-
-# Hunspell dictionary fixtures.
-tests/fixtures/hunspell/*.aff text eol=lf
-tests/fixtures/hunspell/*.dic text eol=lf

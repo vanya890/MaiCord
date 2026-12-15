@@ -61,7 +61,7 @@ struct SfntShapeLimits {
     u32 stage_work=1000000;
 };
 struct SfntShapeRunResult {
-    u64 lookup_operations,substitution_edits,position_matches;
+    u64 lookup_operations;
     u32 glyph_count,source_units,target_count;
 };
 // Optional script policy after GSUB and before metrics/GPOS. Glyph count is fixed.
@@ -72,16 +72,13 @@ struct SfntShapeGlyphPolicy {
     SfntStatus (*prepare)(void*,Slice<SfntComponentGlyph>,Slice<u8>,u64) noexcept=nullptr;
     // Optional script-specific source boundary repair after GSUB. The source
     // metadata and component forest remain live; no glyph-count change is allowed.
-    SfntStatus (*clusters)(void*,SfntClusterMap*,const SfntComponentForest&,Slice<SfntComponentGlyph>,u64) noexcept=nullptr;
+    SfntStatus (*clusters)(void*,SfntClusterMap*,const SfntComponentForest&,u64) noexcept=nullptr;
 };
 static_assert(sizeof(SfntShapeGlyphPolicy)==24);
 // Optional pre-GSUB composition over initialized component/source history.
-// State is borrowed for this call. Edits must preserve buffer/forest/map
-// invariants and honor the supplied setup-work bound. On failure no output is valid.
-struct SfntShapeInputPolicy {
-    void* context;
-    SfntStatus (*prepare)(void*,SfntGlyphBuffer*,SfntClusterMap*,SfntComponentForest*,const SfntGsubExecutionScratch&,u64) noexcept;
-};
+// Edits must preserve buffer/forest invariants and honor the supplied setup-work
+// bound. On failure no output is valid.
+using SfntShapeInputPolicy=SfntStatus (*)(SfntGlyphBuffer*,SfntComponentForest*,u64) noexcept;
 
 // Script processing between substitution stages (for example Indic final
 // reordering before presentation forms). Called before each stage 0..count-1,
@@ -93,7 +90,7 @@ struct SfntShapeInputPolicy {
 // run. Failure leaves result lengths unset.
 struct SfntShapeStagePolicy {
     void* context;
-    SfntStatus (*prepare)(void*,u16,SfntGlyphBuffer*,SfntClusterMap*,SfntComponentForest*,const SfntGsubExecutionScratch&,u64,u64*) noexcept;
+    SfntStatus (*prepare)(void*,u16,SfntGlyphBuffer*,SfntComponentForest*,u64,u64*) noexcept;
     u16 count; // 1..256; stage IDs use a one-byte representation.
     // True when the callback only reorders valid records or changes component
     // metadata and eligibility bits, never glyph IDs, classes or source indices:
@@ -129,11 +126,7 @@ static_assert(sizeof(SfntShapeStagePolicy)==40);
 // may borrow the substitution replacement scratch (consumed by the initial glyph
 // copy before any lookup reuses it) or the position buffer prefix (consumed
 // before positioning).
-// defer_output returns raw design-unit positions and flags, skipping source map
-// export and placement writes; a script frontend must do its final reordering,
-// source map export and finalization before using the placed run. Ordinary
-// callers use the default complete finalization.
 SfntStatus sfnt_shape_run(const SfntShapePlan& plan,ConstSlice<SfntClusterGlyph> input,
     u32 source_units,ConstSlice<u32> cluster_boundaries,bool rtl,float em_size,
-    const SfntShapeStorage& storage,SfntShapeRunResult* result,SfntShapeLimits limits={},ConstSlice<SfntLookupStep> steps={},ConstSlice<u32> input_order={},SfntShapeGlyphPolicy glyph_policy={},const SfntShapeInputPolicy* input_policy=nullptr,const SfntShapeStagePolicy* stage_policy=nullptr,bool defer_output=false) noexcept;
+    const SfntShapeStorage& storage,SfntShapeRunResult* result,SfntShapeLimits limits={},ConstSlice<SfntLookupStep> steps={},ConstSlice<u32> input_order={},SfntShapeGlyphPolicy glyph_policy={},SfntShapeInputPolicy input_policy=nullptr,const SfntShapeStagePolicy* stage_policy=nullptr) noexcept;
 }

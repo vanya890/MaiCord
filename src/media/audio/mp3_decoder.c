@@ -304,13 +304,12 @@ static const float kSynthesisMiddle[8] = {
     .0015869141f, .023910522f, .14842224f, .9768524f, -.15220642f, -.0006866455f, .0022277832f,
     -7.6293945e-5f};
 // clang-format on
-
 typedef struct Reader {
     const uint8_t* data;
     uint32_t at;
 } Reader;
-// peek, splat, lanes and negate are forced inline: minsize callers otherwise
-// keep them calls.
+// peek, field, splat, lanes and negate are forced inline: minsize callers
+// otherwise keep them calls.
 static __forceinline uint64_t peek(const uint8_t* data, uint32_t at) {
     uint64_t v;
     memcpy(&v, data + (at >> 3), 8);
@@ -321,85 +320,76 @@ static inline uint32_t take(Reader* r, uint32_t bits) {
     r->at += bits;
     return v;
 }
-static __forceinline V splat(float v) {
-    return _mm256_set1_ps(v);
+// The first `bits` (1 to 32) of the window *v, which moves on past them.
+static __forceinline uint32_t field(uint64_t* v, uint32_t bits) {
+    const uint32_t value = (uint32_t)(*v >> (64 - bits));
+    *v <<= bits;
+    return value;
 }
-static __forceinline V lanes(uint32_t n) {
-    return _mm256_loadu_ps(kLeading + 8 - n);
-}
-static __forceinline V negate(V v) {
-    return _mm256_xor_ps(v, splat(-0.0f));
-}
+static __forceinline V splat(float v) { return _mm256_set1_ps(v); }
+static __forceinline V lanes(uint32_t n) { return _mm256_loadu_ps(kLeading + 8 - n); }
+static __forceinline V negate(V v) { return _mm256_xor_ps(v, splat(-0.0f)); }
 
 // Once per frame, and the band layout and scalefactors once per granule
 // channel: compiled for size.
 #pragma clang attribute push(__attribute__((minsize)), apply_to = function)
 int mp3_frame_parse(const uint8_t* h, uint32_t available, Mp3Frame* out) {
-    if (available < 4)
-        return 4;
-    if (h[0] != 0xff || (h[1] & 0xe6) != 0xe2 || ((h[1] >> 3) & 3) == 1 || (h[2] >> 4) == 15 ||
-        ((h[2] >> 2) & 3) == 3 || (h[3] & 3) == 2)
+    if (available < 4) return 4;
+    const uint32_t version = (h[1] >> 3) & 3, crc = h[1] & 1 ? 0 : 2, bitrate = h[2] >> 4, rate = (h[2] >> 2) & 3,
+                   padding = (h[2] >> 1) & 1, mode = h[3] >> 6, extension = (h[3] >> 4) & 3;
+    if (h[0] != 0xff || (h[1] & 0xe6) != 0xe2 || version == 1 || bitrate == 15 || rate == 3 || (h[3] & 3) == 2)
         return 2;
-    if (!(h[2] >> 4))
+    if (!bitrate)
         return 3; // Free format: the header gives no frame size.
-    Mp3Frame f;
-    memset(&f, 0, sizeof(f));
-    f.version = (h[1] >> 3) & 3;
-    const uint32_t lsf = f.version != 3, mono = h[3] >> 6 == 3, crc = h[1] & 1 ? 0 : 2;
-    const uint32_t side = lsf ? (mono ? 9 : 17) : (mono ? 17 : 32);
-    f.rate_index = (uint8_t)(((h[2] >> 2) & 3) + (lsf ? (f.version ? 3 : 6) : 0));
-    f.sample_rate = kRates[(h[2] >> 2) & 3] >> (lsf + !f.version);
-    f.channels = (uint8_t)(2 - mono);
-    f.samples = (uint16_t)(1152 >> lsf);
-    f.mid_side = h[3] >> 6 == 1 && (h[3] & 0x20);
-    f.intensity = h[3] >> 6 == 1 && (h[3] & 0x10);
-    f.bytes = (lsf ? 576000u : 1152000u) * kBitrates[lsf][h[2] >> 4] / f.sample_rate + ((h[2] >> 1) & 1);
-    if (f.bytes > available)
-        return 4;
-    f.main_bytes = f.bytes - 4 - crc - side;
-    // The side information (its CRC is not checked), from a copy padded for peek.
+    const uint32_t lsf = version != 3, mono = mode == 3, side = lsf ? (mono ? 9 : 17) : (mono ? 17 : 32);
+    Mp3Frame* f = out; // On failure its content is unspecified.
+    memset(f, 0, sizeof(*f));
+    f->version = (uint8_t)version;
+    f->rate_index = (uint8_t)(rate + (lsf ? (version ? 3 : 6) : 0));
+    f->sample_rate = kRates[rate] >> (lsf + !version);
+    f->channels = (uint8_t)(2 - mono);
+    f->samples = (uint16_t)(1152 >> lsf);
+    f->joint = (uint8_t)(mode == 1 ? extension : 0);
+    f->bytes = (lsf ? 576000u : 1152000u) * kBitrates[lsf][bitrate] / f->sample_rate + padding;
+    if (f->bytes > available) return 4;
+    f->main_bytes = f->bytes - 4 - crc - side;
+    // The side information (its CRC is not checked), from a copy padded for peek: main_data_begin, private bits and
+    // MPEG-1's scfsi (4 bits per channel) in the first window, then two windows per granule channel.
     uint8_t bits[40] = {0};
     memcpy(bits, h + 4 + crc, side);
-    Reader r = {bits, 0};
-    f.main_data_begin = take(&r, lsf ? 8 : 9);
-    r.at += lsf ? f.channels : mono ? 5 : 3;
-    const uint32_t scfsi = lsf ? 0 : take(&r, 4 * f.channels), count = (uint32_t)f.channels << !lsf;
-    uint32_t parts = 0;
+    uint32_t at = lsf ? 8u + f->channels : mono ? 18 : 20, parts = 0;
+    uint64_t v = peek(bits, 0);
+    const uint32_t scfsi = lsf ? 0 : (uint32_t)(v >> (64 - at)), count = (uint32_t)f->channels << !lsf;
+    f->main_data_begin = field(&v, lsf ? 8 : 9);
     for (uint32_t i = 0; i < count; ++i) {
-        Mp3Granule* g = &f.granules[i];
-        g->part2_3_bits = (uint16_t)take(&r, 12);
-        g->big_values = (uint16_t)take(&r, 9);
-        g->global_gain = (uint8_t)take(&r, 8);
-        g->scalefac_compress = (uint16_t)take(&r, lsf ? 9 : 4);
-        parts += g->part2_3_bits;
-        if (g->big_values > 288)
-            return 2;
-        if (take(&r, 1)) {
-            g->block_type = (uint8_t)take(&r, 2);
-            g->mixed = (uint8_t)take(&r, 1);
-            if (!g->block_type)
-                return 2;
-            for (uint32_t t = 0; t < 2; ++t)
-                g->table[t] = (uint8_t)take(&r, 5);
-            for (uint32_t w = 0; w < 3; ++w)
-                g->subblock_gain[w] = (uint8_t)take(&r, 3);
-        } else {
-            for (uint32_t t = 0; t < 3; ++t)
-                g->table[t] = (uint8_t)take(&r, 5);
-            g->region0 = (uint8_t)take(&r, 4);
-            g->region1 = (uint8_t)take(&r, 3);
+        Mp3Granule* g = &f->granules[i];
+        v = peek(bits, at);
+        parts += g->part2_3_bits = (uint16_t)field(&v, 12);
+        g->big_values = (uint16_t)field(&v, 9);
+        g->global_gain = (uint8_t)field(&v, 8);
+        g->scalefac_compress = (uint16_t)field(&v, lsf ? 9 : 4);
+        const uint32_t switched = field(&v, 1);
+        v = peek(bits, at += lsf ? 39 : 34); // 22 bits by the kind of block, then the flags.
+        at += lsf ? 24 : 25;
+        if (switched) {
+            g->block_type = (uint8_t)field(&v, 2);
+            g->mixed = (uint8_t)field(&v, 1);
         }
-        g->preflag = (uint8_t)(lsf ? 0 : take(&r, 1));
-        g->scalefac_scale = (uint8_t)take(&r, 1);
-        g->count1_table = (uint8_t)take(&r, 1);
+        for (uint32_t t = 0; t < 3u - switched; ++t) g->table[t] = (uint8_t)field(&v, 5);
+        for (uint32_t w = 0; w < 3 * switched; ++w) g->subblock_gain[w] = (uint8_t)field(&v, 3);
+        if (!switched) {
+            g->region0 = (uint8_t)field(&v, 4);
+            g->region1 = (uint8_t)field(&v, 3);
+        }
+        g->preflag = (uint8_t)(lsf ? 0 : field(&v, 1));
+        g->scalefac_scale = (uint8_t)field(&v, 1);
+        g->count1_table = (uint8_t)field(&v, 1);
+        if (g->big_values > 288 || (switched && !g->block_type)) return 2;
         // Second granules' long blocks may share scalefactor groups with the first.
-        if (i >= f.channels && g->block_type != 2)
-            g->scfsi = (uint8_t)((scfsi >> 4 * (2 * f.channels - 1 - i)) & 15);
+        if (i >= f->channels && g->block_type != 2)
+            g->scfsi = (uint8_t)((scfsi >> 4 * (2 * f->channels - 1 - i)) & 15);
     }
-    if (parts > (f.main_bytes + f.main_data_begin) * 8)
-        return 2;
-    *out = f;
-    return 0;
+    return parts > (f->main_bytes + f->main_data_begin) * 8 ? 2 : 0;
 }
 
 // One granule channel's scalefactor bands in bitstream order (the long bands,
@@ -423,8 +413,7 @@ static inline Walk walk(const Bands* b, uint32_t e) {
 }
 static inline void advance(Walk* w, uint32_t stride) {
     w->at += stride;
-    if (!--w->left)
-        w->left = w->span, w->at -= w->span * stride - 1;
+    if (!--w->left) w->left = w->span, w->at -= w->span * stride - 1;
 }
 
 static inline float quarter_power(int32_t q) { // 2^(q / 4)
@@ -455,8 +444,7 @@ static void layout(const Mp3Frame* f, const Mp3Granule* g, uint32_t stride, Band
             b->at[n] = (uint16_t)((6 * w + start % 6) * stride + start / 6);
         }
     b->count = (uint8_t)n;
-    for (uint32_t e = 0, end = 0; e < n; ++e)
-        b->end[e] = (uint16_t)(end += b->width[e]);
+    for (uint32_t e = 0, end = 0; e < n; ++e) b->end[e] = (uint16_t)(end += b->width[e]);
     if (shorts) {
         b->region1 = (uint16_t)(3 * (short_widths[0] + short_widths[1] + short_widths[2]));
         b->region2 = 576;
@@ -488,15 +476,12 @@ static void scalefactors(Reader* r, const Mp3Frame* f, const Mp3Granule* g, uint
                                              {6, 6, 1}, {4, 4, 1}, {3, 1, 1}};
         uint32_t table = intensity_right ? 3 : 0;
         c >>= intensity_right;
-        while (table % 3 < 2 && c >= kStart[table + 1])
-            ++table;
+        while (table % 3 < 2 && c >= kStart[table + 1]) ++table;
         c -= kStart[table];
-        for (uint32_t p = 3; p; --p)
-            slen[p] = c % kRadix[table][p - 1], c /= kRadix[table][p - 1];
+        for (uint32_t p = 3; p; --p) slen[p] = c % kRadix[table][p - 1], c /= kRadix[table][p - 1];
         slen[0] = c;
         preflag = table == 2;
-        for (uint32_t p = 0; p < 4; ++p)
-            counts[p] = kLsfCounts[table][shorts ? (b->longs ? 2 : 1) : 0][p];
+        for (uint32_t p = 0; p < 4; ++p) counts[p] = kLsfCounts[table][shorts ? (b->longs ? 2 : 1) : 0][p];
     }
     uint32_t k = 0;
     for (uint32_t p = 0; p < 4; ++p) {
@@ -513,17 +498,17 @@ static void scalefactors(Reader* r, const Mp3Frame* f, const Mp3Granule* g, uint
     const int32_t gain = g->global_gain - 210, shift = g->scalefac_scale ? 4 : 2;
     for (uint32_t e = 0; e < n; ++e) {
         int32_t q = gain;
-        if (e < b->longs)
-            q -= shift * (sf[e] + (preflag ? kPretab[e] : 0));
-        else
-            q -= 8 * g->subblock_gain[(e - b->longs) % 3] + shift * sf[e];
+        if (e < b->longs) q -= shift * (sf[e] + (preflag ? kPretab[e] : 0));
+        else q -= 8 * g->subblock_gain[(e - b->longs) % 3] + shift * sf[e];
         b->scale[e] = quarter_power(q);
     }
 }
 #pragma clang attribute pop
 
-// v^(4/3) beyond the table: v^2 y^2 for y Newton's inverse cube root. Rare
-// (escaped values from 16 on), so compiled for size.
+// v^(4/3) beyond the table: v^2 y^2 for y Newton's inverse cube root. The
+// first guess is within 3.5%, so three steps leave the result within 6e-8 of
+// exact, a float's rounding. Rare (escaped values from 16 on), so compiled
+// for size.
 __attribute__((minsize)) static float pow43(uint32_t v) {
     const double d = v;
     uint64_t bits;
@@ -531,8 +516,7 @@ __attribute__((minsize)) static float pow43(uint32_t v) {
     bits = 0x553ef0ff289dd796ull - bits / 3;
     double y;
     memcpy(&y, &bits, 8);
-    for (uint32_t i = 0; i < 4; ++i)
-        y *= (4 - d * y * y * y) * (1.0 / 3);
+    for (uint32_t i = 0; i < 3; ++i) y *= (4 - d * y * y * y) * (1.0 / 3);
     return (float)(d * d * y * y);
 }
 
@@ -571,12 +555,10 @@ __attribute__((minsize)) static uint32_t escape(uint64_t c, uint32_t used, uint3
                                                 uint32_t linbits, float* p) {
     const uint32_t nx = vx != 0, ny = vy != 0;
     uint64_t t = c << (used - nx - ny); // Linbits precede each sign.
-    if (vx == 15)
-        vx += (uint32_t)(t >> (64 - linbits)), t <<= linbits, used += linbits;
+    if (vx == 15) vx += (uint32_t)(t >> (64 - linbits)), t <<= linbits, used += linbits;
     const uint32_t sx = (uint32_t)(t >> 63) & nx;
     t <<= nx;
-    if (vy == 15)
-        vy += (uint32_t)(t >> (64 - linbits)), t <<= linbits, used += linbits;
+    if (vy == 15) vy += (uint32_t)(t >> (64 - linbits)), t <<= linbits, used += linbits;
     p[0] = with_sign(vx < 16 ? kPow43[vx] : pow43(vx), sx);
     p[1] = with_sign(vy < 16 ? kPow43[vy] : pow43(vy), (uint32_t)(t >> 63) & ny);
     return used;
@@ -584,35 +566,44 @@ __attribute__((minsize)) static uint32_t escape(uint64_t c, uint32_t used, uint3
 
 // Big value pairs from table (root bits) into p up to stop, from bit *at of
 // data; returns where they ended, before stop when the granule's bits (to
-// end) ran out. c keeps the bits from pos on, reloaded when fewer than a
-// pair's most remain.
+// end) ran out. c is the window: the bits from pos on, 56 or more after a
+// fill, which ORs in the 8 bytes at next below the bits the window has (F.
+// Giesen, "Reading bits in far too many ways", 2018) and serves a pair with
+// linbits (47 bits at most) or two without (21 each). A leaf's shift count
+// is a byte load of its own (the entry's high byte), so from one pair to the
+// next there are the index shift, that load and the shift.
 static float* big_values(const uint8_t* data, uint32_t* at, uint32_t end, const int16_t* table,
                          uint32_t root, uint32_t linbits, float* p, const float* stop) {
-    uint64_t c = 0;
-    uint32_t pos = *at, refill = 0;
-    const uint32_t need = linbits ? 47 : 21; // A pair's most bits: codeword, signs and linbits.
-    for (; p < stop && pos <= end; p += 2) {
-        if (pos >= refill) {
-            c = peek(data, pos);
-            refill = pos + 65 - (pos & 7) - need;
+    uint32_t pos = *at;
+    uint64_t c = peek(data, pos);
+    const uint8_t* next = data + (pos >> 3) + 7; // The window counts as 56 bits less pos & 7.
+    for (uint32_t pair = 0; p < stop && pos <= end; p += 2, ++pair) {
+        if (linbits || !(pair & 1)) {
+            const uint32_t count = (uint32_t)(next - data) * 8 - pos;
+            uint64_t v;
+            memcpy(&v, next, 8);
+            c |= __builtin_bswap64(v) >> count;
+            next += (63 - count) >> 3;
         }
-        int32_t e = table[c >> (64 - root)];
-        uint32_t used = 0, bits = root;
-        while (e < 0) {
-            used += bits;
-            bits = (uint32_t)-e & 15;
-            e = table[((uint32_t)-e >> 4) + (uint32_t)(c << used >> (64 - bits))];
+        const uint8_t* entry = (const uint8_t*)(table + (c >> (64 - root)));
+        uint64_t t = c;
+        for (uint32_t bits = root; entry[1] & 0x80;) { // A subtable (a negative entry): on past this level's index.
+            const uint32_t sub = (uint32_t)-*(const int16_t*)entry;
+            t <<= bits;
+            pos += bits;
+            bits = sub & 15;
+            entry = (const uint8_t*)(table + (sub >> 4) + (t >> (64 - bits)));
         }
-        used += (uint32_t)e >> 8; // The codeword and its sign bits.
-        const uint32_t vx = ((uint32_t)e >> 4) & 15, vy = (uint32_t)e & 15;
+        const uint32_t vx = entry[0] >> 4, vy = entry[0] & 15;
+        uint32_t used = entry[1]; // The rest of the codeword and its sign bits.
         if (linbits && (vx == 15 || vy == 15)) {
-            used = escape(c, used, vx, vy, linbits, p);
+            used = escape(t, used, vx, vy, linbits, p);
         } else { // The signs end the codeword: y's last, x's before it.
-            const uint32_t signs = (uint32_t)(c >> (64 - used)), nx = vx != 0, ny = vy != 0;
+            const uint32_t signs = (uint32_t)(t >> (-used & 63)), nx = vx != 0, ny = vy != 0;
             p[0] = with_sign(kPow43[vx], signs >> ny & nx);
             p[1] = with_sign(kPow43[vy], signs & ny);
         }
-        c <<= used;
+        c = t << used;
         pos += used;
     }
     *at = pos;
@@ -653,8 +644,7 @@ static void place(float* line, uint32_t first, const Bands* b, uint32_t* band, f
     uint32_t e = *band;
     for (uint32_t k = 0; k < 144; k += 8) {
         const uint32_t at = first + k;
-        while (b->end[e] <= at)
-            ++e;
+        while (b->end[e] <= at) ++e;
         V scale = splat(b->scale[e]);
         for (uint32_t f = e; b->end[f] < at + 8; ++f) // Later lanes in later bands.
             scale = _mm256_blendv_ps(splat(b->scale[f + 1]), scale, lanes(b->end[f] - at));
@@ -665,11 +655,9 @@ static void place(float* line, uint32_t first, const Bands* b, uint32_t* band, f
 #pragma clang loop unroll(disable)
     for (uint32_t n = 0; n < 18; n += n == 8 ? 2 : 8) { // Slots 0-7, 8-15 and 10-17.
         V r[8];
-        for (uint32_t s = 0; s < 8; ++s)
-            r[s] = _mm256_loadu_ps(line + 18 * s + n);
+        for (uint32_t s = 0; s < 8; ++s) r[s] = _mm256_loadu_ps(line + 18 * s + n);
         transpose(r);
-        for (uint32_t t = 0; t < 8; ++t)
-            _mm256_storeu_ps(x + (n + t) * stride, r[t]);
+        for (uint32_t t = 0; t < 8; ++t) _mm256_storeu_ps(x + (n + t) * stride, r[t]);
     }
 }
 
@@ -678,8 +666,7 @@ static void place(float* line, uint32_t first, const Bands* b, uint32_t* band, f
 static void scatter(const float* line, uint32_t count, const Bands* b, Spot* spot, uint32_t stride) {
     Spot s = *spot;
     for (uint32_t k = 0; k < count; k += 2) { // Bands and subband runs hold whole pairs.
-        if (!s.pairs)
-            enter(&s, b, s.e + 1, stride);
+        if (!s.pairs) enter(&s, b, s.e + 1, stride);
         --s.pairs;
         s.p[0] = line[k] * s.scale;
         s.p[stride] = line[k + 1] * s.scale;
@@ -704,9 +691,9 @@ static void clear(float* x, uint32_t stride, uint32_t width) {
 // Decodes the big values and count1 quadruples between at and end into the
 // granule channel at x, dequantized, 144 lines at a time; lines past them
 // are zeros. Reads stop one pair or quadruple past end, inside the main
-// data's padding.
-static void lines(const uint8_t* data, uint32_t at, uint32_t end, const Mp3Granule* g, const Bands* b,
-                  float* x, uint32_t stride) {
+// data's padding. Returns their reach: the lines past it are zeros.
+static uint32_t lines(const uint8_t* data, uint32_t at, uint32_t end, const Mp3Granule* g, const Bands* b,
+                      float* x, uint32_t stride) {
     float line[148]; // 144 lines and an overrunning quadruple's last two.
     const uint32_t longs = b->longs == 22, big = g->big_values * 2u;
     uint32_t base = 0, band = 0;
@@ -723,8 +710,7 @@ static void lines(const uint8_t* data, uint32_t at, uint32_t end, const Mp3Granu
         const uint32_t select = region == 3 ? 0 : kTableSelect[g->table[region]];
         while (base + (uint32_t)(p - line) < limit) {
             float* stop = line + ((limit < base + 144 ? limit : base + 144) - base);
-            if (region == 3)
-                p = quads(data, &at, end, g->count1_table, p, stop - 1);
+            if (region == 3) p = quads(data, &at, end, g->count1_table, p, stop - 1);
             else if (!(select & 15)) // Table 0: zeros without bits.
                 memset(p, 0, (size_t)(stop - p) * sizeof(float)), p = stop;
             else
@@ -733,10 +719,8 @@ static void lines(const uint8_t* data, uint32_t at, uint32_t end, const Mp3Granu
             if (p < stop) // The granule's bits ran out.
                 goto done;
             if (p >= line + 144) {
-                if (longs)
-                    place(line, base, b, &band, x, stride);
-                else
-                    scatter(line, 144, b, &spot, stride);
+                if (longs) place(line, base, b, &band, x, stride);
+                else scatter(line, 144, b, &spot, stride);
                 base += 144;
                 p -= 144;
                 memcpy(line, line + 144, 8); // An overrunning quadruple's last lines.
@@ -745,27 +729,40 @@ static void lines(const uint8_t* data, uint32_t at, uint32_t end, const Mp3Granu
     }
 done:;
     const uint32_t count = (uint32_t)(p - line);
+    uint32_t reach = base + count;
     if (!longs) {
         scatter(line, count, b, &spot, stride);
-        return;
+        // A short band's lines go through its subbands once per window: as far as its three windows' lines.
+        if (reach) reach = b->end[spot.e < b->longs ? spot.e : spot.e + 2 - (spot.e - b->longs) % 3];
+    } else if (base < 576) {
+        memset(p, 0, (144 - count) * sizeof(float));
+        place(line, base, b, &band, x, stride);
+        clear(x + base / 18 + 8, stride, 24 - base / 18);
     }
-    if (base == 576)
-        return;
-    memset(p, 0, (144 - count) * sizeof(float));
-    place(line, base, b, &band, x, stride);
-    clear(x + base / 18 + 8, stride, 24 - base / 18);
+    return reach < 576 ? reach : 576; // An overrunning quadruple's last lines are not kept.
 }
 
-// Joint stereo of a granule (left channel at l, right at l + 32, stride 64).
+// What joint stereo and the hybrid need of a granule's lines: the right
+// channel's intensity positions and their limits (see scalefactors), and each
+// channel's reach (see lines).
+typedef struct Side {
+    uint8_t positions[40], limits[40];
+    uint16_t reach[2];
+} Side;
+
+// Joint stereo of granule gr (left channel at l, right at l + 32, stride 64).
 // Intensity coding starts above the right channel's last nonzero band (per
-// window in short bands); the band structure is the left channel's (g),
-// positions are the right channel's scalefactors.
-static void stereo(float* l, const Mp3Frame* f, const Mp3Granule* g, const uint8_t* positions,
-                   const uint8_t* limits, uint32_t scale_bit) {
+// window in short bands); the band structure is the left channel's. Each
+// channel gets the other's lines: the further of their reaches.
+static void stereo(float* l, const Mp3Frame* f, uint32_t gr, Side* side) {
+    const Mp3Granule* g = &f->granules[gr * 2];
+    const uint8_t *positions = side->positions, *limits = side->limits;
+    const uint32_t scale_bit = g[1].scalefac_compress & 1;
     float* r = l + 32;
+    if (f->joint) side->reach[0] = side->reach[1] = side->reach[side->reach[1] > side->reach[0]];
     const V half = splat(0.70710678f);
-    if (!f->intensity) { // Mid/side everywhere: lines past both channels' last are zeros either way.
-        for (uint32_t n = 0; f->mid_side && n < 18 * 64; n += 64)
+    if (!(f->joint & 1)) { // Mid/side everywhere: lines past both channels' last are zeros either way.
+        for (uint32_t n = 0; (f->joint & 2) && n < 18 * 64; n += 64)
             for (uint32_t i = n; i < n + 32; i += 8) {
                 const V m = _mm256_loadu_ps(l + i), s = _mm256_loadu_ps(r + i);
                 _mm256_storeu_ps(l + i, _mm256_mul_ps(_mm256_add_ps(m, s), half));
@@ -780,14 +777,10 @@ static void stereo(float* l, const Mp3Frame* f, const Mp3Granule* g, const uint8
     for (uint32_t e = 0; e < b->count; ++e) {
         uint32_t nonzero = 0;
         Walk w = walk(b, e);
-        for (uint32_t k = 0; k < b->width[e]; ++k, advance(&w, 64))
-            nonzero |= r[w.at] != 0;
-        if (!nonzero)
-            continue;
-        if (e < b->longs)
-            long_start = e + 1;
-        else
-            short_start[(e - b->longs) % 3] = b->first_short + (e - b->longs) / 3 + 1;
+        for (uint32_t k = 0; k < b->width[e]; ++k, advance(&w, 64)) nonzero |= r[w.at] != 0;
+        if (!nonzero) continue;
+        if (e < b->longs) long_start = e + 1;
+        else short_start[(e - b->longs) % 3] = b->first_short + (e - b->longs) / 3 + 1;
     }
     if (b->count > b->longs && short_start[0] + short_start[1] + short_start[2] > 3u * b->first_short)
         long_start = b->longs; // The short part decides; no intensity in the long part.
@@ -804,7 +797,7 @@ static void stereo(float* l, const Mp3Frame* f, const Mp3Granule* g, const uint8
         }
         Walk w = walk(b, e);
         if (sfb < from || position >= limit) {
-            for (uint32_t k = 0; f->mid_side && k < b->width[e]; ++k, advance(&w, 64)) {
+            for (uint32_t k = 0; (f->joint & 2) && k < b->width[e]; ++k, advance(&w, 64)) {
                 const float m = l[w.at], s = r[w.at];
                 l[w.at] = (m + s) * 0.70710678f;
                 r[w.at] = (m - s) * 0.70710678f;
@@ -965,16 +958,14 @@ typedef struct Kind {
 static void imdct_long(float* x, uint32_t stride, float* tail, const float* window, const float* weights,
                        int active) {
     V z[18];
-    if (active)
-        dct4_18(x, stride, z);
+    if (active) dct4_18(x, stride, z);
 #pragma clang loop unroll(disable)
     for (uint32_t n = 0; n < 18; ++n) {
         const V y =
             active ? _mm256_mul_ps(splat(window[n]), z[n < 9 ? 9 + n : 26 - n]) : _mm256_setzero_ps();
         const V term = _mm256_loadu_ps(tail + (n < 9 ? n : 17 - n) * 32);
         V out = _mm256_add_ps(y, _mm256_mul_ps(splat(weights[n]), term));
-        if (n & 1)
-            out = _mm256_xor_ps(out, _mm256_loadu_ps(kOddLanes));
+        if (n & 1) out = _mm256_xor_ps(out, _mm256_loadu_ps(kOddLanes));
         _mm256_storeu_ps(x + n * stride, out);
     }
 #pragma clang loop unroll(disable)
@@ -987,8 +978,7 @@ __attribute__((minsize)) static void imdct(float* x, uint32_t stride, float* tai
     const V zero = _mm256_setzero_ps(), split = lanes(now.split), low = lanes(before.split);
     const int longs = active && (!now.shorts || now.split), shorts = active && now.shorts;
     V z[18], d0[6], d1[6], d2[6];
-    if (longs)
-        dct4_18(x, stride, z);
+    if (longs) dct4_18(x, stride, z);
     if (shorts) {
         dct4_6(x, stride, d0);
         dct4_6(x + 6 * stride, stride, d1);
@@ -1001,8 +991,7 @@ __attribute__((minsize)) static void imdct(float* x, uint32_t stride, float* tai
                               z[n < 9 ? 9 + n : 26 - n]);
         if (shorts) {
             V s = zero;
-            if (n >= 6)
-                s = _mm256_mul_ps(imdct12(d0, n - 6), splat(kShortWindow[n - 6]));
+            if (n >= 6) s = _mm256_mul_ps(imdct12(d0, n - 6), splat(kShortWindow[n - 6]));
             if (n >= 12)
                 s = _mm256_add_ps(s, _mm256_mul_ps(imdct12(d1, n - 12), splat(kShortWindow[n - 12])));
             y = now.split ? _mm256_blendv_ps(s, y, split) : s;
@@ -1018,8 +1007,7 @@ __attribute__((minsize)) static void imdct(float* x, uint32_t stride, float* tai
                 _mm256_blendv_ps(_mm256_loadu_ps(tail + (n < 3 ? 3 + n : 8 - n) * 32), zero, low);
             y = _mm256_add_ps(y, _mm256_mul_ps(weight3, third));
         }
-        if (n & 1)
-            y = _mm256_xor_ps(y, _mm256_loadu_ps(kOddLanes));
+        if (n & 1) y = _mm256_xor_ps(y, _mm256_loadu_ps(kOddLanes));
         _mm256_storeu_ps(x + n * stride, y);
     }
     for (uint32_t m = 0; m < 9; ++m) { // After the old tail's last use.
@@ -1032,29 +1020,22 @@ __attribute__((minsize)) static void imdct(float* x, uint32_t stride, float* tai
     }
 }
 
-// Whether any of 8 subbands' 18 lines at stride is nonzero.
-static int nonzero(const float* x, uint32_t stride) {
-    __v8su bits = {0};
-#pragma clang loop unroll(disable)
-    for (uint32_t n = 0; n < 18; ++n)
-        bits |= (__v8su)_mm256_loadu_ps(x + n * stride);
-    uint32_t any = 0;
-    for (uint32_t i = 0; i < 8; ++i)
-        any |= bits[i] << 1; // Without the sign: -0 is zero.
-    return any != 0;
-}
-
 // Alias reduction and IMDCT of one granule channel (see Bands) in place: its
-// 18 slots of 32 subband samples. Once per granule channel: compiled for size.
+// 18 slots of 32 subband samples, whose lines past the first `reach` are
+// zeros. Once per granule channel: compiled for size.
 __attribute__((minsize)) static void hybrid(float* x, uint32_t stride, const Mp3Granule* g,
-                                            uint32_t rate_index, float* overlap, uint8_t* previous) {
+                                            uint32_t rate_index, uint32_t reach, float* overlap,
+                                            uint8_t* previous) {
     const uint32_t shorts = g->block_type == 2, longs = rate_index == 8 ? 4 : 2;
-    if (!shorts || g->mixed)
-        antialias(x, stride, shorts ? longs - 1 : 31);
-    // A group is transformed when it or a higher one holds a nonzero line.
-    uint32_t top = 4;
-    while (top && !nonzero(x + 8 * (top - 1), stride))
-        --top;
+    // A group of 8 subbands is transformed when it or a higher one can hold a nonzero line: one of the
+    // first `reach`, or of the subband after them that alias reduction can fill.
+    uint32_t top = 0;
+    if (reach) {
+        const uint32_t aliased = !shorts || g->mixed;
+        top = (reach + 18 * aliased + 143) / 144;
+        top = top < 4 ? top : 4;
+        if (aliased) antialias(x, stride, shorts ? longs - 1 : 8 * top - 1);
+    }
     const uint32_t before_type = *previous & 3, before_mixed = *previous >> 2;
     for (uint32_t group = 0; group < 4; ++group) {
         const Kind now = {group || !g->mixed ? 0 : longs, shorts, kLongWindow[g->block_type == 3]};
@@ -1062,8 +1043,7 @@ __attribute__((minsize)) static void hybrid(float* x, uint32_t stride, const Mp3
                              kTail[before_type == 2 ? 2 : before_type == 1]};
         if (!now.split && !now.shorts && !before.split && !before.shorts)
             imdct_long(x + 8 * group, stride, overlap + 8 * group, now.window, before.window, group < top);
-        else
-            imdct(x + 8 * group, stride, overlap + 8 * group, now, before, group < top);
+        else imdct(x + 8 * group, stride, overlap + 8 * group, now, before, group < top);
     }
     *previous = (uint8_t)(g->block_type | g->mixed << 2);
 }
@@ -1226,10 +1206,9 @@ MAICORD_HASWELL_FMA static void synthesize(float* pcm, uint32_t slots, uint32_t 
 #pragma clang attribute push(__attribute__((minsize)), apply_to = function)
 // Reads every granule's scalefactors and Huffman-coded lines into pcm,
 // dequantized and in place (see mp3_frame_decode), and moves the reservoir on;
-// positions and limits receive each granule's right channel intensity
-// positions. Returns whether the reservoir held the frame's main data.
-static uint32_t unpack(Mp3DecoderState* s, const uint8_t* data, const Mp3Frame* f, float* pcm,
-                       uint8_t (*positions)[40], uint8_t (*limits)[40]) {
+// side receives each granule's. Returns whether the reservoir held the
+// frame's main data.
+static uint32_t unpack(Mp3DecoderState* s, const uint8_t* data, const Mp3Frame* f, float* pcm, Side* side) {
     // Main data: the reservoir's last main_data_begin bytes, this frame's, and
     // zeros for the Huffman decoder's bounded overrun.
     uint8_t main[511 + 1441 + 64];
@@ -1244,17 +1223,18 @@ static uint32_t unpack(Mp3DecoderState* s, const uint8_t* data, const Mp3Frame* 
         uint8_t sf[2][40] = {{0}}, limit[2][40] = {{0}};
         Bands bands;
         Reader r = {main, 0};
-        for (uint32_t gr = 0; gr < granules; ++gr) {
+        for (uint32_t gr = 0; gr < granules; ++gr, ++side) {
             for (uint32_t ch = 0; ch < channels; ++ch) {
                 const Mp3Granule* g = &f->granules[gr * channels + ch];
                 const uint32_t end = r.at + g->part2_3_bits;
                 layout(f, g, stride, &bands);
-                scalefactors(&r, f, g, f->intensity && ch, sf[ch], limit[ch], &bands);
-                lines(main, r.at, end, g, &bands, pcm + gr * 18 * stride + 32 * ch, stride);
+                scalefactors(&r, f, g, f->joint & ch, sf[ch], limit[ch], &bands);
+                side->reach[ch] =
+                    (uint16_t)lines(main, r.at, end, g, &bands, pcm + gr * 18 * stride + 32 * ch, stride);
                 r.at = end;
             }
-            memcpy(positions[gr], sf[1], 40);
-            memcpy(limits[gr], limit[1], 40);
+            memcpy(side->positions, sf[1], 40);
+            memcpy(side->limits, limit[1], 40);
         }
         consumed = (r.at + 7) / 8;
     }
@@ -1271,17 +1251,14 @@ uint32_t mp3_frame_decode(Mp3DecoderState* s, const uint8_t* data, const Mp3Fram
     // channel c at pcm[(18 * gr + n) * 32 * channels + 32 * c + sb], which
     // becomes slot 18 * gr + n's sample, then its PCM sample sb, then the
     // channels interleave.
-    uint8_t positions[2][40], limits[2][40];
-    if (!unpack(s, data, f, pcm, positions, limits))
-        return 0;
+    Side side[2];
+    if (!unpack(s, data, f, pcm, side)) return 0;
     const uint32_t channels = f->channels, granules = f->version == 3 ? 2 : 1, stride = 32 * channels;
     for (uint32_t gr = 0; gr < granules; ++gr) {
         float* x = pcm + gr * 18 * stride;
-        if (channels == 2)
-            stereo(x, f, &f->granules[gr * 2], positions[gr], limits[gr],
-                   f->granules[gr * 2 + 1].scalefac_compress & 1);
+        if (channels == 2) stereo(x, f, gr, &side[gr]);
         for (uint32_t ch = 0; ch < channels; ++ch)
-            hybrid(x + 32 * ch, stride, &f->granules[gr * channels + ch], f->rate_index,
+            hybrid(x + 32 * ch, stride, &f->granules[gr * channels + ch], f->rate_index, side[gr].reach[ch],
                    &s->overlap[ch][0][0], &s->previous_block[ch]);
     }
     for (uint32_t ch = 0; ch < channels; ++ch)

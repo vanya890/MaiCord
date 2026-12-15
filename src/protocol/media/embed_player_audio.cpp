@@ -18,7 +18,7 @@ u32 apple_music_track_target(const Utf8View& id_view, const Utf8View& country_vi
 EmbedPlayerError apple_music_track_preview(Utf8View json, Utf8View id, Utf8View country,
     Slice<u32> scratch, EmbedStream* output, bool video) noexcept {
     using E = EmbedPlayerError;
-    if (!json.data || !json.bytes || json.bytes > kAppleMusicMetadataMaximumBytes) return E::invalid_input;
+    if (!json.bytes || json.bytes > kAppleMusicMetadataMaximumBytes) return E::invalid_input;
     JsonIndexedDocument doc;
     if (const auto indexed = index_json(json, scratch, &doc); indexed != E::none) return indexed;
     FieldSet<"resultCount", "results"> root;
@@ -117,8 +117,7 @@ u32 spotify_audio_target(Utf8View id, Slice<u8> output, bool episode) noexcept {
 }
 EmbedPlayerError spotify_audio_preview(Utf8View html, Utf8View id, Slice<u32> scratch, EmbedStream* output, bool episode) noexcept {
     using E = EmbedPlayerError;
-    if (!html.data || !html.bytes || html.bytes > kSpotifyEmbedMaximumBytes)
-        return E::invalid_input;
+    if (!html.bytes || html.bytes > kSpotifyEmbedMaximumBytes) return E::invalid_input;
     constexpr auto begin = utf8_literal("<script id=\"__NEXT_DATA__\" type=\"application/json\">");
     constexpr auto end = utf8_literal("</script>");
     Utf8View json{};
@@ -161,7 +160,7 @@ EmbedPlayerError spotify_audio_preview(Utf8View html, Utf8View id, Slice<u32> sc
 }
 bool soundcloud_location(Utf8View url, bool playlist, EmbedStreamLocation* out) noexcept {
     constexpr auto origin = utf8_literal("https://playback.media-streaming.soundcloud.cloud");
-    if (!url.data || url.bytes > kEmbedStreamUrlBytes || !utf8_starts_with(url, origin) ||
+    if (url.bytes > kEmbedStreamUrlBytes || !utf8_starts_with(url, origin) ||
         url.bytes <= origin.bytes || url.data[origin.bytes] != '/') return false;
     u32 end = origin.bytes;
     while (end < url.bytes && url.data[end] != '?') ++end;
@@ -288,8 +287,7 @@ void soundcloud_detail(const JsonIndexedDocument& doc, const Field& user, const 
     u32 ms = 0;
     if (user.seen && json_value_as_string(child<"username">(doc, user.value), &name))
         decode_title(name, &by);
-    if (!number(duration, &ms))
-        ms = 0;
+    if (!number(duration, &ms)) ms = 0;
     append_track_detail(title, {by.text, by.bytes}, ms / 1000);
 }
 }
@@ -498,7 +496,7 @@ EmbedPlayerError youtube_track_title(Utf8View json, Utf8View video, Slice<u32> s
 }
 EmbedPlayerError soundcloud_manifest(Utf8View json, Slice<u32> scratch, EmbedStream* out) noexcept {
     using E = EmbedPlayerError;
-    if (!json.data || !json.bytes || json.bytes > 8192) return E::invalid_input;
+    if (!json.bytes || json.bytes > 8192) return E::invalid_input;
     JsonIndexedDocument doc;
     if (const auto indexed = index_json(json, scratch, &doc); indexed != E::none) return indexed;
     FieldSet<"url"> f; JsonString value{}; EmbedStream staged{};
@@ -508,7 +506,7 @@ EmbedPlayerError soundcloud_manifest(Utf8View json, Slice<u32> scratch, EmbedStr
 }
 EmbedPlayerError soundcloud_widget_page(Utf8View html, EmbedStream* out, bool collection) noexcept {
     using E = EmbedPlayerError;
-    if (!html.data || !html.bytes || html.bytes > 65536) return E::invalid_input;
+    if (!html.bytes || html.bytes > 65536) return E::invalid_input;
     constexpr auto marker = utf8_literal("<link rel=\"canonical\" href=\"");
     Utf8View canonical{};
     for (u32 i = 0; i + marker.bytes < html.bytes; ++i) {
@@ -561,7 +559,7 @@ u32 soundcloud_permalink(const Utf8View& path, bool collection, char (&out)[544]
 } // namespace
 EmbedPlayerError soundcloud_track_request(Utf8View html, Utf8View path, Slice<u32> scratch, EmbedStream* out, u64 expected_id) noexcept {
     using E = EmbedPlayerError;
-    if (!html.data || !html.bytes || html.bytes > 512 * 1024 || !path.data || path.bytes > 512) return E::invalid_input;
+    if (!html.bytes || html.bytes > 512 * 1024 || !path.data || path.bytes > 512) return E::invalid_input;
     char permalink[544]; const u32 permalink_bytes = soundcloud_permalink(path, false, permalink);
     if (!permalink_bytes) return E::invalid_input;
     SoundcloudHydration h{};
@@ -612,13 +610,12 @@ EmbedPlayerError soundcloud_track_request(Utf8View html, Utf8View path, Slice<u3
     valid = valid && protocol_write(&request, "?client_id=", percent_text({key, key_decoded.bytes}),
         "&track_authorization=", percent_text({grant, grant_decoded.bytes}));
     if (valid) { staged.url_bytes = request.used; staged.bitrate = r.bitrate * 1000; *out = staged; }
-    secure_clear_bytes(key, sizeof(key)); secure_clear_bytes(grant, sizeof(grant)); secure_clear_bytes(&staged, sizeof(staged));
     return valid ? E::none : E::malformed;
 }
 EmbedPlayerError soundcloud_collection(Utf8View html, Utf8View path, u64 expected_id,
     u32 selected, Slice<u32> scratch, Slice<u64> tracks, SoundcloudCollection* out, MediaTrackTitleSink sink) noexcept {
     using E = EmbedPlayerError;
-    if (!html.data || !html.bytes || html.bytes > 512 * 1024 || !path.data || path.bytes > 512) return E::invalid_input;
+    if (!html.bytes || html.bytes > 512 * 1024 || !path.data || path.bytes > 512) return E::invalid_input;
     char permalink[544]; const u32 permalink_bytes = soundcloud_permalink(path, true, permalink);
     if (!permalink_bytes) return E::invalid_input;
     SoundcloudHydration h{};

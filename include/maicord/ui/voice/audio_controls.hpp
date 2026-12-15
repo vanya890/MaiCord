@@ -1,38 +1,15 @@
 #pragma once
 
 #include "maicord/ui/text/presentation.hpp"
-#include "maicord/ui/layout/surface_geometry.hpp"
 #include "maicord/ui/theme/styles.hpp"
 #include "maicord/ui/text/style.hpp"
 #include "maicord/ui/core/cursor.hpp"
 
 namespace maicord {
 
-enum class UiAudioControl : u8 {
-    none,
-    play_pause,
-    seek,
-    time,
-    mute,
-    volume,
-    download,
-    status,
-    title
-};
-enum class UiAudioControlKind : u8 {
-    button,
-    range,
-    label
-};
-enum class UiAudioKey : u8 {
-    activate,
-    previous,
-    next,
-    decrease,
-    increase,
-    home,
-    end
-};
+enum class UiAudioControl : u8 { none, play_pause, seek, time, mute, volume, download, status, title };
+enum class UiAudioControlKind : u8 { button, range, label };
+enum class UiAudioKey : u8 { activate, previous, next, decrease, increase, home, end };
 
 struct UiAudioPlaybackState {
     // Authority changes invalidate actions; elapsed ticks alone need not change revision.
@@ -107,8 +84,7 @@ struct UiAudioAction {
 // One selected borrowed projection; no clocks, allocations or retained child widgets.
 // Static cards and the selected player share these exact responsive dimensions.
 float ui_audio_card_height(const UiAudioControlsStyle&, float width, bool voice = false) noexcept;
-bool ui_audio_card_geometry(const UiRect&, const UiAudioControlsStyle&, UiAudioCardGeometry*, bool voice = false,
-                            bool volume_expanded = false) noexcept;
+bool ui_audio_card_geometry(const UiRect&, const UiAudioControlsStyle&, UiAudioCardGeometry*, bool voice = false) noexcept;
 // A media page's player stage: the card at its widest within the stage, and when the stage has room the artwork
 // square, the title and the source line above it, the whole block centred. Empty when the card cannot fit.
 struct UiAudioPageLayout {
@@ -119,8 +95,7 @@ inline UiRect ui_audio_page_card(const UiRect& stage, const UiAudioControlsStyle
     return ui_audio_page_layout(stage, style).card;
 }
 bool ui_audio_controls_project(const UiAudioPlaybackState&, const UiRect&, const UiAudioControlsStyle&,
-                               const Theme&, UiAudioControlsProjection*,
-                               bool volume_expanded = false) noexcept;
+                               const Theme&, UiAudioControlsProjection*) noexcept;
 const UiAudioControlDescriptor* ui_audio_controls_find(const UiAudioControlsProjection&,
                                                        UiAudioControl) noexcept;
 Utf8View ui_audio_controls_label(const UiAudioControlsProjection&, UiAudioControl) noexcept;
@@ -129,9 +104,6 @@ UiAudioControl ui_audio_controls_hit(const UiAudioControlsProjection&, UiPoint) 
 UiRect ui_audio_controls_range_track(const UiAudioControlsProjection&, UiAudioControl) noexcept;
 bool ui_audio_controls_pointer_action(const UiAudioControlsProjection&, UiPoint, UiAudioAction*) noexcept;
 bool ui_audio_controls_action(const UiAudioControlsProjection&, UiAudioControl, u32 value, UiAudioAction*) noexcept;
-// Captured range drags clamp outside the range without admitting another control.
-bool ui_audio_controls_range_action(const UiAudioControlsProjection&, UiAudioControl, UiPoint,
-                                    UiAudioAction*) noexcept;
 bool ui_audio_controls_key(const UiAudioControlsProjection&, UiAudioKey, UiAudioControl* focus,
                            UiAudioAction*) noexcept;
 bool ui_audio_action_current(const UiAudioPlaybackState&, const UiAudioAction&) noexcept;
@@ -144,21 +116,15 @@ enum class UiAudioSourceSurface : u8 {
     // A media page (media tab): the card on the page's stage (ui_audio_page_layout).
     page
 };
-enum class UiAudioPointerEvent : u8 {
-    down,
-    move,
-    up,
-    leave,
-    cancel
-};
+enum class UiAudioPointerEvent : u8 { down, move, up, leave, cancel };
 struct UiAudioScene {
-    UiAudioControlsProjection projection{};
-    UiAudioControlsStyle style{};
-    UiRect clip{};
-    UiWidgetReference owner{};
-    UiAudioControl focus{}, hover{}, capture{};
-    UiAudioSourceSurface surface{};
-    bool keyboard_focus{}, active{};
+    UiAudioControlsProjection projection;
+    UiAudioControlsStyle style;
+    UiRect clip;
+    UiWidgetReference owner;
+    UiAudioControl focus, hover, capture;
+    UiAudioSourceSurface surface;
+    bool keyboard_focus, active;
 };
 struct UiAudioSceneResult {
     UiAudioAction action;
@@ -176,10 +142,8 @@ void ui_audio_scene_blur(UiAudioScene*) noexcept;
 UiAudioSceneResult ui_audio_scene_pointer(UiAudioScene*, UiAudioPointerEvent, UiPoint) noexcept;
 UiAudioSceneResult ui_audio_scene_key(UiAudioScene*, UiAudioKey) noexcept;
 inline UiCursor ui_audio_scene_cursor(const UiAudioScene& scene, UiPoint point) noexcept {
-    if (!scene.active)
-        return UiCursor::arrow;
-    if (scene.capture != UiAudioControl::none)
-        return UiCursor::hand;
+    if (!scene.active) return UiCursor::arrow;
+    if (scene.capture != UiAudioControl::none) return UiCursor::hand;
     const auto* descriptor = ui_audio_controls_find(scene.projection, ui_audio_scene_hit(scene, point));
     return ui_action_cursor(descriptor && descriptor->kind != UiAudioControlKind::label);
 }

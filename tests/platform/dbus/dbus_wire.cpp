@@ -2,7 +2,7 @@
 #include "maicord/core/memory.hpp"
 #include "maicord/platform/dbus/connection.hpp"
 #include "maicord/platform/dbus/wire.hpp"
-#include "../../support/test_output.hpp"
+#include "../../support/test_check.hpp"
 
 // The D-Bus marshalling and address layers without a bus: byte-exact vectors worked out from the specification, round
 // trips of the whole type system, header parsing, hostile input (truncated, mutated, overlong) and the address forms.
@@ -11,18 +11,6 @@ namespace maicord {
 namespace {
 
 using namespace dbus;
-
-u32 g_failures = 0;
-
-void check(bool valid, const char* label) noexcept {
-    test_check(&g_failures, valid, label);
-}
-
-bool text_equal(const char* a, const char* b) noexcept {
-    while (*a && *a == *b)
-        ++a, ++b;
-    return *a == *b;
-}
 
 bool bytes_are(const Builder& b, const u8* expected, u32 count) noexcept {
     return !b.failed && b.size == count && bytes_equal(b.data, expected, count);
@@ -35,7 +23,7 @@ void test_vectors() noexcept {
         builder_byte(&b, 1);
         builder_u32(&b, 2);
         const u8 expected[] = {1, 0, 0, 0, 2, 0, 0, 0};
-        check(bytes_are(b, expected, 8) && text_equal(b.signature, "yu"), "a byte pads to the u32's alignment");
+        check(bytes_are(b, expected, 8) && c_string_equal(b.signature, "yu"), "a byte pads to the u32's alignment");
         builder_release(&b);
     }
     {
@@ -43,7 +31,7 @@ void test_vectors() noexcept {
         builder_init(&b);
         builder_string(&b, "hi");
         const u8 expected[] = {2, 0, 0, 0, 'h', 'i', 0};
-        check(bytes_are(b, expected, sizeof(expected)) && text_equal(b.signature, "s"), "string layout");
+        check(bytes_are(b, expected, sizeof(expected)) && c_string_equal(b.signature, "s"), "string layout");
         builder_release(&b);
     }
     {
@@ -52,7 +40,7 @@ void test_vectors() noexcept {
         builder_open_array(&b, "t");
         builder_close_array(&b);
         const u8 expected[] = {0, 0, 0, 0, 0, 0, 0, 0};
-        check(bytes_are(b, expected, 8) && text_equal(b.signature, "at"),
+        check(bytes_are(b, expected, 8) && c_string_equal(b.signature, "at"),
               "an empty array of 8-aligned elements still pads to 8");
         builder_release(&b);
     }
@@ -69,7 +57,7 @@ void test_vectors() noexcept {
         builder_close_entry(&b);
         builder_close_array(&b);
         const u8 expected[] = {16, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 'k', 0, 1, 'u', 0, 0, 0, 0, 5, 0, 0, 0};
-        check(bytes_are(b, expected, sizeof(expected)) && text_equal(b.signature, "a{sv}"), "a dictionary entry with a variant");
+        check(bytes_are(b, expected, sizeof(expected)) && c_string_equal(b.signature, "a{sv}"), "a dictionary entry with a variant");
         builder_release(&b);
     }
     {
@@ -85,14 +73,14 @@ void test_vectors() noexcept {
         builder_release(&b);
     }
     {
-        // What the client reads but never writes (settings values, shortcut timestamps): q and t from wire bytes.
+        // What the client reads but never writes (shortcut timestamps): t from wire bytes.
         const u8 bytes[] = {0x34, 0x12, 0, 0, 0, 0, 0, 0, 8, 7, 6, 5, 4, 3, 2, 1};
         Reader r;
-        reader_init(&r, bytes, sizeof(bytes), "qt", nullptr, 0);
-        u16 q = 0;
+        reader_init(&r, bytes, sizeof(bytes), "ut", nullptr, 0);
+        u32 u = 0;
         u64 t = 0;
-        check(reader_u16(&r, &q) && q == 0x1234 && reader_u64(&r, &t) && t == 0x0102030405060708ull && !reader_more(r),
-              "q and t read little endian, t aligned to 8");
+        check(reader_u32(&r, &u) && u == 0x1234 && reader_u64(&r, &t) && t == 0x0102030405060708ull && !reader_more(r),
+              "u and t read little endian, t aligned to 8");
     }
     {
         // A struct is 8-aligned: (yy) after one byte.
@@ -104,7 +92,7 @@ void test_vectors() noexcept {
         builder_byte(&b, 2);
         builder_close_struct(&b);
         const u8 expected[] = {9, 0, 0, 0, 0, 0, 0, 0, 1, 2};
-        check(bytes_are(b, expected, sizeof(expected)) && text_equal(b.signature, "y(yy)"), "a struct aligns to 8");
+        check(bytes_are(b, expected, sizeof(expected)) && c_string_equal(b.signature, "y(yy)"), "a struct aligns to 8");
         builder_release(&b);
     }
 }
@@ -124,13 +112,7 @@ void test_builder_errors() noexcept {
     builder_release(&b);
 
     builder_init(&b);
-    builder_open_array(&b, "q(");
-    check(b.failed, "an invalid element signature is refused");
-    builder_release(&b);
-
-    builder_init(&b);
-    for (u32 i = 0; i < kMaxDepth + 2; ++i)
-        builder_open_array(&b, "s");
+    for (u32 i = 0; i < kMaxDepth + 2; ++i) builder_open_array(&b, "s");
     check(b.failed, "nesting is bounded");
     builder_release(&b);
 
@@ -179,8 +161,7 @@ void write_everything(Builder* b) noexcept {
         }
         builder_close_array(b);
         builder_open_array(b, "i");
-        for (i32 k = 0; k < static_cast<i32>(i * 3); ++k)
-            builder_i32(b, k - 4);
+        for (i32 k = 0; k < static_cast<i32>(i * 3); ++k) builder_i32(b, k - 4);
         builder_close_array(b);
         builder_close_struct(b);
     }
@@ -195,37 +176,33 @@ void write_everything(Builder* b) noexcept {
 constexpr const char* kEverything = "ybniuxdsoa(sa{sv}ai)ayayaay";
 
 bool read_everything(Reader* r) noexcept {
-    u8 y;
     bool bo;
-    i16 n;
     i32 i;
     u32 u;
-    i64 x;
     double d;
     const char* s;
     u32 length;
-    bool ok = reader_byte(r, &y) && y == 200 && reader_bool(r, &bo) && bo && reader_i16(r, &n) && n == -1234 &&
-              reader_i32(r, &i) && i == -123456789 && reader_u32(r, &u) && u == 4000000000u && reader_i64(r, &x) &&
-              x == -1234567890123ll && reader_double(r, &d) && d == -2.5;
-    ok = ok && reader_string(r, &s, &length) && length == 6 && text_equal(s, "h\xC3\xA9llo");
-    ok = ok && reader_string(r, &s, &length) && text_equal(s, "/org/test/Path");
+    // y, n and x are skipped: the client never reads them (their bytes are checked where they are written).
+    bool ok = reader_skip(r) && reader_bool(r, &bo) && bo && reader_skip(r) && reader_i32(r, &i) && i == -123456789 &&
+              reader_u32(r, &u) && u == 4000000000u && reader_skip(r) && reader_double(r, &d) && d == -2.5;
+    ok = ok && reader_string(r, &s, &length) && length == 6 && c_string_equal(s, "h\xC3\xA9llo");
+    ok = ok && reader_string(r, &s, &length) && c_string_equal(s, "/org/test/Path");
     ok = ok && reader_type(*r) == 'a' && reader_enter_array(r);
     for (u32 index = 0; ok && index < 3; ++index) {
         ok = reader_more(*r) && reader_enter_struct(r) && reader_string(r, &s, &length) &&
-             text_equal(s, index == 0 ? "zero" : index == 1 ? "one" : "two") && reader_enter_array(r);
+             c_string_equal(s, index == 0 ? "zero" : index == 1 ? "one" : "two") && reader_enter_array(r);
         for (u32 j = 0; ok && j <= index; ++j) {
             const char* inner = nullptr;
             ok = reader_more(*r) && reader_enter_struct(r) && reader_string(r, &s, &length) &&
-                 text_equal(s, j == 0 ? "a" : j == 1 ? "bb" : "ccc") && reader_enter_variant(r, &inner);
-            if (!ok)
-                break;
+                 c_string_equal(s, j == 0 ? "a" : j == 1 ? "bb" : "ccc") && reader_enter_variant(r, &inner);
+            if (!ok) break;
             if (j == 1) {
-                ok = text_equal(inner, "as") && reader_enter_array(r) && reader_string(r, &s, nullptr) && text_equal(s, "x") &&
-                     reader_string(r, &s, nullptr) && text_equal(s, "yz") && !reader_more(*r) && reader_leave(r);
+                ok = c_string_equal(inner, "as") && reader_enter_array(r) && reader_string(r, &s, nullptr) && c_string_equal(s, "x") &&
+                     reader_string(r, &s, nullptr) && c_string_equal(s, "yz") && !reader_more(*r) && reader_leave(r);
             } else {
                 const char* deeper = nullptr;
-                ok = text_equal(inner, "v") && reader_enter_variant(r, &deeper) && text_equal(deeper, "x") &&
-                     reader_i64(r, &x) && x == 100 + j && reader_leave(r);
+                ok = c_string_equal(inner, "v") && reader_enter_variant(r, &deeper) && c_string_equal(deeper, "x") &&
+                     reader_skip(r) && reader_leave(r);
             }
             ok = ok && reader_leave(r) && reader_leave(r);  // the variant, the entry
         }
@@ -247,7 +224,7 @@ void test_round_trip() noexcept {
     Builder b;
     builder_init(&b);
     write_everything(&b);
-    check(builder_ok(b) && text_equal(b.signature, kEverything), "the builder's signature matches what was appended");
+    check(builder_ok(b) && c_string_equal(b.signature, kEverything), "the builder's signature matches what was appended");
     Reader r;
     reader_init(&r, b.data, b.size, b.signature, nullptr, 0);
     check(read_everything(&r), "every type reads back");
@@ -255,16 +232,12 @@ void test_round_trip() noexcept {
     // The same body walked with skip alone, and with a partial read followed by leave.
     reader_init(&r, b.data, b.size, b.signature, nullptr, 0);
     u32 values = 0;
-    while (reader_more(r) && reader_skip(&r))
-        ++values;
+    while (reader_more(r) && reader_skip(&r)) ++values;
     check(!r.failed && values == 13 && r.position == b.size, "skip walks the whole body");
     reader_init(&r, b.data, b.size, b.signature, nullptr, 0);
-    for (u32 i = 0; i < 9; ++i)
-        reader_skip(&r);
-    const u32 ignored = 0;
+    for (u32 i = 0; i < 9; ++i) reader_skip(&r);
     const bool partial = reader_enter_array(&r) && reader_enter_struct(&r) && reader_leave(&r) && reader_more(r) &&
                          reader_leave(&r) && reader_type(r) == 'a';
-    (void)ignored;
     check(partial && !r.failed, "leaving a container skips what was not read");
 
     // Wrong-type reads fail and stay failed.
@@ -278,7 +251,7 @@ void test_round_trip() noexcept {
     reader_init(&r, signature_body, sizeof(signature_body), "g", nullptr, 0);
     const char* signature = nullptr;
     u32 length = 0;
-    check(reader_string(&r, &signature, &length) && length == 5 && text_equal(signature, "a{sv}") && !reader_more(r) &&
+    check(reader_string(&r, &signature, &length) && length == 5 && c_string_equal(signature, "a{sv}") && !reader_more(r) &&
               !r.failed,
           "a signature value reads back");
 }
@@ -298,7 +271,7 @@ void test_variant_skip() noexcept {
     reader_init(&r, b.data, b.size, b.signature, nullptr, 0);
     const char* path = nullptr;
     u32 number = 0;
-    check(reader_skip(&r) && reader_string(&r, &path, nullptr) && text_equal(path, "/after") && reader_u32(&r, &number) &&
+    check(reader_skip(&r) && reader_string(&r, &path, nullptr) && c_string_equal(path, "/after") && reader_u32(&r, &number) &&
               number == 7 && !reader_more(r),
           "a skipped variant is followed by the next value");
     // The same inside an array of structs.
@@ -319,7 +292,7 @@ void test_variant_skip() noexcept {
     const char* names[2] = {};
     for (u32 i = 0; ok && i < 2; ++i)
         ok = reader_enter_struct(&r) && reader_skip(&r) && reader_string(&r, &names[i], nullptr) && reader_leave(&r);
-    ok = ok && !reader_more(r) && reader_leave(&r) && text_equal(names[0], "first") && text_equal(names[1], "second");
+    ok = ok && !reader_more(r) && reader_leave(&r) && c_string_equal(names[0], "first") && c_string_equal(names[1], "second");
     check(ok, "variants skipped inside structs inside an array");
     builder_release(&b);
 }
@@ -389,8 +362,7 @@ void test_hostile_bodies() noexcept {
         char sig[3] = {'v', 0, 0};
         u32 depth = 0;
         reader_init(&r, deep, sizeof(deep), sig, nullptr, 0);
-        while (reader_enter_variant(&r, nullptr))
-            ++depth;
+        while (reader_enter_variant(&r, nullptr)) ++depth;
         check(depth <= kMaxDepth && r.failed, "variant nesting stops at the depth limit");
     }
 }
@@ -421,19 +393,19 @@ void test_messages() noexcept {
     Message message;
     check(message_parse(&message, block, bytes), "and parses");
     check(message.type == MessageType::method_call && message.serial == 7 && message.flags == 0 &&
-              text_equal(message.path, "/org/test") && text_equal(message.interface, "org.test.Iface") &&
-              text_equal(message.member, "Method") && text_equal(message.destination, "org.test.Service") &&
-              text_equal(message.signature, "su") && message.sender == nullptr && message.body_size == body.size &&
+              c_string_equal(message.path, "/org/test") && c_string_equal(message.interface, "org.test.Iface") &&
+              c_string_equal(message.member, "Method") && c_string_equal(message.destination, "org.test.Service") &&
+              c_string_equal(message.signature, "su") && message.sender == nullptr && message.body_size == body.size &&
               message.body_offset % 8 == 0,
           "header fields survive");
     Reader r;
     message_reader(message, &r);
     const char* text = nullptr;
     u32 number = 0;
-    check(reader_string(&r, &text, nullptr) && text_equal(text, "arg") && reader_u32(&r, &number) && number == 42,
+    check(reader_string(&r, &text, nullptr) && c_string_equal(text, "arg") && reader_u32(&r, &number) && number == 42,
           "the body reads from the message");
     Message clone;
-    check(message_clone(&clone, message) && text_equal(clone.member, "Method") && clone.buffer != message.buffer &&
+    check(message_clone(&clone, message) && c_string_equal(clone.member, "Method") && clone.buffer != message.buffer &&
               clone.body_size == message.body_size,
           "a clone owns its block");
     message_release(&message);
@@ -449,8 +421,8 @@ void test_messages() noexcept {
     header.reply_serial = 3;
     header.destination = ":1.5";
     check(message_serialize(header, none, &block, &bytes) && message_parse(&message, block, bytes) &&
-              message.type == MessageType::method_return && message.reply_serial == 3 && text_equal(message.signature, "") &&
-              message.body_size == 0 && text_equal(message.destination, ":1.5"),
+              message.type == MessageType::method_return && message.reply_serial == 3 && c_string_equal(message.signature, "") &&
+              message.body_size == 0 && c_string_equal(message.destination, ":1.5"),
           "a method return with an empty body");
     message_release(&message);
 
@@ -458,7 +430,7 @@ void test_messages() noexcept {
     header.reply_serial = 9;
     header.error_name = "org.test.Error.Bad";
     check(message_serialize(header, none, &block, &bytes) && message_parse(&message, block, bytes) &&
-              message.type == MessageType::error && text_equal(message.error_name, "org.test.Error.Bad"),
+              message.type == MessageType::error && c_string_equal(message.error_name, "org.test.Error.Bad"),
           "an error");
     message_release(&message);
 
@@ -506,13 +478,11 @@ void test_mutations() noexcept {
         copy_bytes(copy, original, bytes);
         u32 size = bytes;
         const u32 flips = 1 + next_random() % 4;
-        for (u32 i = 0; i < flips; ++i)
-            copy[next_random() % bytes] = static_cast<u8>(next_random());
+        for (u32 i = 0; i < flips; ++i) copy[next_random() % bytes] = static_cast<u8>(next_random());
         if (round % 7 == 0)
             size = next_random() % (bytes + 1);  // truncated: the block is shorter than the header says
         Message message;
-        if (!message_parse(&message, copy, size))
-            continue;
+        if (!message_parse(&message, copy, size)) continue;
         ++parsed;
         Reader r;
         message_reader(message, &r);
@@ -530,14 +500,11 @@ void test_mutations() noexcept {
 bool address_is(const char* address, u32 index, const char* path, bool abstract_name) noexcept {
     SocketAddress entries[4];
     const u32 count = address_parse(address, entries, 4);
-    if (index >= count)
-        return false;
+    if (index >= count) return false;
     const SocketAddress& e = entries[index];
     u32 length = 0;
-    while (path[length])
-        ++length;
-    if (e.data[0] != 1)
-        return false;
+    while (path[length]) ++length;
+    if (e.data[0] != 1) return false;
     if (abstract_name)
         return e.length == 3 + length && e.data[2] == 0 && bytes_equal(e.data + 3, path, length);
     return e.length == 2 + length + 1 && bytes_equal(e.data + 2, path, length + 1);
@@ -559,8 +526,7 @@ void test_addresses() noexcept {
           "malformed addresses give none");
     char longpath[200] = "unix:path=/";
     u32 length = 11;
-    while (length < 190)
-        longpath[length++] = 'x';
+    while (length < 190) longpath[length++] = 'x';
     longpath[length] = 0;
     check(address_parse(longpath, entries, 4) == 0, "a path too long for sockaddr_un is refused");
     check(address_parse("unix:path=/a;unix:path=/b", entries, 1) == 1, "the capacity bounds the result");

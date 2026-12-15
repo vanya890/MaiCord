@@ -114,9 +114,9 @@ u32 worker(void* opaque) noexcept {
     socket_close(&server->listener);
     socket_watch_close(&server->listener_watch);
     socket_watch_close(&server->client_watch);
-    socket_cleanup(); return 0;
+    return 0;
 }
-} // namespace
+}
 
 LoopbackStart loopback_start(LoopbackServer* server, const LoopbackProfile* profile, bool wake_event, u32* native_error) noexcept {
     server->profile = profile;
@@ -157,4 +157,4 @@ SecureBufferResult loopback_output_result(bool ok, bool capacity, u32 bytes) noe
     return {bytes, ERROR_INVALID_PARAMETER, capacity ? SecureBufferError::output_too_small : SecureBufferError::invalid_input};
 }
 
-} // namespace maicord
+}

@@ -139,7 +139,7 @@ Utf8View member_nickname(const MessageTextPresentation& presentation, const Chat
                          u64 channel_id, u64 user_id) noexcept;
 Utf8View resolve_entity(void* opaque, MessageMarkdownEntityKind kind, u64 id) noexcept;
 bool resolve_channel(void* opaque, u64 guild_id, u64 channel_id, MessageMarkdownChannelTarget* target) noexcept;
-TimestampFormatResult format_timestamp(void* opaque, u64 unix_seconds, char style,
+TimestampFormatResult format_timestamp(void* opaque, i64 unix_seconds, char style,
                                               Slice<char> output) noexcept;
 MessageMarkdownResult cached_markdown_parse(MessageTextPresentation* presentation, BuildContext* context,
                                             MarkdownCacheMode mode, const Utf8View& source, const Slice<char>& text_output,
@@ -158,7 +158,6 @@ bool append_command_role(MessageTextPresentation* presentation, const Utf8View& 
                          const UiRect& rectangle, const UiRect& clip, const Color& color,
                          const MessageRecord* record, u16 measurement_index, const CommandLook& look,
                          const Color& inline_role_color) noexcept;
-// Copies `text` into the retained text bank.
 bool retain_text(MessageTextPresentation* presentation, const Utf8View& text, Utf8View* output) noexcept;
 // Appends one command carrying `span` (none when its byte_count is 0) and `semantic` (none when null), both
 // retained in the banks.
@@ -175,7 +174,7 @@ bool commit_last_command(MessageTextPresentation* presentation, UiTextFlowLayout
 // which every row enters.
 __declspec(noinline) RetainedReplySummary
 retain_reply_summary(MessageTextPresentation* presentation, BuildContext* context, Utf8View author,
-                     Utf8View content, bool available, u8 content_flags, u8 message_type,
+                     Utf8View content, u8 content_flags, u8 message_type,
                      Utf8View poll_question, u8 quote_flags, u64 sent_unix_seconds) noexcept;
 RetainedReplySummary retain_reply_placeholder(MessageTextPresentation* presentation, Utf8View text) noexcept;
 RetainedReplySummary retain_reply_plain(MessageTextPresentation* presentation, const MessageSystemText& system) noexcept;
@@ -193,7 +192,7 @@ bool initialize_flow(MessageTextPresentation* presentation, const UiLayoutNode& 
                      float text_width, const UiRect& clip, UiTextFlowLayout* flow) noexcept;
 bool finish_flow(MessageTextPresentation* presentation, const UiTextFlowLayout& flow,
                  float* height) noexcept;
-float rich_item_total(const MessageSceneRichItemLayout& layout, u32 begin, u32 count) noexcept;
+float rich_item_total(const MessageRichItemLayout& layout, u32 begin, u32 count) noexcept;
 bool compact_content(MessageTextPresentation* presentation, BuildContext* context, Utf8View name,
                      Utf8View source, Utf8View* text, ConstSlice<TextStyleSpan>* styles,
                      ConstSlice<MessageMarkdownSemantic>* semantics,
@@ -260,6 +259,13 @@ bool append_invite_cards(MessageTextPresentation* presentation, const MessageSce
                          const MessageSceneRowWidget& row, const MessageRecord& record, const ChatStateStore& state,
                          const Theme& theme, const UiRect& row_clip, u16 measurement_index,
                          u64 now_unix_seconds) noexcept;
+// Rare and stack-heavy (a stat's value): kept out of append_row's frame, which every row enters.
+__declspec(noinline) bool append_checkpoint_card(MessageTextPresentation* presentation, const MessageScene& scene,
+                                                 const MessageSceneRowWidget& row, const MessageRichStore& store,
+                                                 const MessageRichRecord& rich, u32 index, const Theme& theme,
+                                                 const UiRect& clip, const MessageRecord& record,
+                                                 u16 measurement_index, MessageRichItemLayout* items,
+                                                 float text_width) noexcept;
 bool append_plugin_collapsed(MessageTextPresentation* presentation, const UiPluginRenderDecoration& decoration,
                              Utf8View* text, ConstSlice<TextStyleSpan>* styles,
                              ConstSlice<MessageMarkdownSemantic>* semantics) noexcept;
@@ -286,8 +292,6 @@ bool append_row(MessageTextPresentation* presentation, const MessageScene& scene
                 const UserStore* users, const NavigationView& navigation, const Theme& theme,
                 u64 now_unix_seconds, bool forwarded,
                 MessageTextPresentationStage skip = MessageTextPresentationStage::none) noexcept;
-constexpr float quote_text_inset() noexcept {
-    return kQuoteSpine + kQuoteStartPadding;
-}
+constexpr float quote_text_inset() noexcept { return kQuoteSpine + kQuoteStartPadding; }
 
 } // namespace maicord::text_presentation_detail

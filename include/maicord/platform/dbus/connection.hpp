@@ -46,8 +46,6 @@ u32 connection_wait_ms(const Connection* connection, u64 now_ms) noexcept;
 // that arrive later keep the socket readable for the next wait.
 void connection_process(Connection* connection, u64 now_ms, bool readable = true) noexcept;
 
-// Method calls -------------------------------------------------------------------------------------------------------
-
 struct CallTarget {
     const char* destination;  // a bus name; null for a peer connection without a bus
     const char* path;
@@ -64,13 +62,12 @@ using ReplyHandler = void (*)(void* context, Status status, const Message* reply
 bool connection_call(Connection* connection, const CallTarget& target, const Builder* body, u32 timeout_ms,
                      ReplyHandler handler, void* context, u8 flags = 0) noexcept;
 // Sends a call and waits for the reply, dispatching other traffic meanwhile. On Status::ok or Status::error_reply
-// `*reply` holds the message (the caller releases it with message_release). `flags` are connection_call's.
+// `*reply` holds the message, otherwise it is empty; the caller releases it with message_release either way. `flags`
+// are connection_call's.
 Status connection_call_sync(Connection* connection, const CallTarget& target, const Builder* body, u32 timeout_ms,
                             Message* reply, u8 flags = 0) noexcept;
 // What a failed call reports: the error name of an error reply, else `fallback` (the handler's `reply` may be null).
 const char* reply_error_name(Status status, const Message* reply, const char* fallback) noexcept;
-
-// Signals and exported methods ---------------------------------------------------------------------------------------
 
 struct SignalMatch {
     const char* sender;     // a bus name for the bus's filter; not compared locally; may be null
@@ -97,7 +94,7 @@ using MethodHandler = bool (*)(void* context, Connection* connection, const Mess
 void connection_set_method_handler(Connection* connection, MethodHandler handler, void* context) noexcept;
 // Exports an object: calls whose path is exactly `path` go to `handler` (at most 16 objects); a handler that returns
 // false falls through to the connection's default handler, then to UnknownMethod.
-bool connection_export_object(Connection* connection, const char* path, MethodHandler handler, void* context) noexcept;
+bool connection_export_object(Connection* connection, const char* path, MethodHandler handler) noexcept;
 void connection_unexport_object(Connection* connection, const char* path) noexcept;
 
 bool connection_reply(Connection* connection, const Message& call, const Builder* body) noexcept;
@@ -112,14 +109,10 @@ inline bool connection_request_name(Connection* connection, const char* name, u3
     return connection_name_reply(connection, name, true, timeout_ms) == 1;
 }
 
-// Blocking socket helpers, for the sockets of this directory that are not bus connections too -------------------------
-
 // Waits for `fd` (poll `events`) until `deadline` (monotonic ms); false on timeout or error.
 bool poll_until(int fd, i16 events, u64 deadline) noexcept;
 // Sends all `count` bytes by `deadline`, waiting while the socket is full; false on error or timeout.
 bool send_all_blocking(int fd, const u8* bytes, u32 count, u64 deadline) noexcept;
-
-// Addresses ----------------------------------------------------------------------------------------------------------
 
 struct SocketAddress {
     u8 data[112];  // a sockaddr_un

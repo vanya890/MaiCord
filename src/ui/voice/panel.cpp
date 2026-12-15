@@ -7,27 +7,23 @@
 
 namespace maicord {
 namespace {
-UiRect square(float right, float middle, float size) noexcept {
-    return {right - size, middle - size * .5f, right, middle + size * .5f};
-}
+UiRect square(float right, float middle) noexcept { return {right - 32, middle - 16, right, middle + 16}; }
 bool button(PaintStream* stream, const UiRect& r, UiIcon icon, const Color& ink, bool hovered, bool pressed, bool active,
             const Theme& theme, const Color* active_tint = nullptr) noexcept {
     if (active) {
         Color tint = active_tint ? *active_tint : theme.notification;
         tint.alpha = hovered ? .22f : .14f;
-        if (!paint_stream_push_rounded(stream, r, tint, theme.scale.radius_sm))
-            return false;
+        if (!paint_stream_push_rounded(stream, r, tint, theme.scale.radius_sm)) return false;
     } else if (hovered || pressed) {
         const Color fill = ui_background_hover_color(theme, theme.surface_high, pressed ? .32f : .20f);
-        if (!paint_stream_push_rounded(stream, r, fill, theme.scale.radius_sm))
-            return false;
+        if (!paint_stream_push_rounded(stream, r, fill, theme.scale.radius_sm)) return false;
     }
     return ui_icon_paint(stream, icon, ui_rect_shrink(r, 7), ink);
 }
 // The screen-share slot, whether or not the button shows.
 UiRect share_slot(const UiRect& panel) noexcept {
     const UiRect leave = ui_voice_panel_disconnect(panel);
-    return square(leave.left - 4, (panel.top + panel.bottom) * .5f, 32);
+    return square(leave.left - 4, (panel.top + panel.bottom) * .5f);
 }
 } // namespace
 
@@ -36,7 +32,7 @@ UiRect ui_voice_panel_rectangle(const UiRect& footer) noexcept {
             footer.top - kUiVoicePanelGap};
 }
 UiRect ui_voice_panel_disconnect(const UiRect& panel) noexcept {
-    return square(panel.right - 8, (panel.top + panel.bottom) * .5f, 32);
+    return square(panel.right - 8, (panel.top + panel.bottom) * .5f);
 }
 UiRect ui_voice_panel_screen_share(const UiRect& panel, const UiVoicePanelView& view) noexcept {
     return view.state == UiVoicePanelState::connected ? share_slot(panel) : UiRect{};
@@ -50,8 +46,8 @@ UiRect ui_voice_panel_channel_text(const UiRect& panel) noexcept {
 UiRect ui_voice_account_button(const UiRect& footer, UiVoiceControl control) noexcept {
     const float middle = (footer.top + footer.bottom) * .5f;
     // Settings sits at right - 4; each button is 32 DIP with a 4 DIP gap.
-    return control == UiVoiceControl::deafen ? square(footer.right - 40, middle, 32)
-           : control == UiVoiceControl::mute ? square(footer.right - 76, middle, 32)
+    return control == UiVoiceControl::deafen ? square(footer.right - 40, middle)
+           : control == UiVoiceControl::mute ? square(footer.right - 76, middle)
                                              : UiRect{};
 }
 UiVoiceControl ui_voice_hit(const UiRect& footer, const UiVoicePanelView& view, float x, float y) noexcept {
@@ -59,14 +55,11 @@ UiVoiceControl ui_voice_hit(const UiRect& footer, const UiVoicePanelView& view, 
         return UiVoiceControl::mute;
     if (ui_rect_contains(ui_voice_account_button(footer, UiVoiceControl::deafen), x, y))
         return UiVoiceControl::deafen;
-    if (view.state == UiVoicePanelState::hidden)
-        return UiVoiceControl::none;
+    if (view.state == UiVoicePanelState::hidden) return UiVoiceControl::none;
     const UiRect panel = ui_voice_panel_rectangle(footer);
-    if (ui_rect_contains(ui_voice_panel_disconnect(panel), x, y))
-        return UiVoiceControl::disconnect;
+    if (ui_rect_contains(ui_voice_panel_disconnect(panel), x, y)) return UiVoiceControl::disconnect;
     if (ui_rect_contains(ui_voice_panel_screen_share(panel, view), x, y))
         return UiVoiceControl::screen_share;
-    // "Voice connected" and the channel line both show the call view.
     if (ui_rect_contains(ui_voice_panel_channel_text(panel), x, y) ||
         ui_rect_contains(ui_voice_panel_status_text(panel), x, y))
         return UiVoiceControl::channel;
@@ -82,16 +75,14 @@ Color ui_voice_panel_status_color(const UiVoicePanelView& view, const Theme& the
 }
 bool ui_account_speaking_ring_paint(PaintStream* stream, const UiVoicePanelView* view, const UiRect& avatar,
                                     const Theme& theme) noexcept {
-    if (!view || !view->speaking || view->state != UiVoicePanelState::connected)
-        return true;
+    if (!view || !view->speaking || view->state != UiVoicePanelState::connected) return true;
     return paint_stream_push_rounded(stream, avatar.left - 2, avatar.top - 2, avatar.right + 2, avatar.bottom + 2,
                                      ui_icon_role_color(theme, UiIconRole::success),
                                      ui_rect_width(avatar) * .5f + 2);
 }
 bool ui_voice_panel_paint(PaintStream* stream, const UiVoicePanelView& view, const UiRect& footer,
                           const Theme& theme) noexcept {
-    if (view.state == UiVoicePanelState::hidden)
-        return true;
+    if (view.state == UiVoicePanelState::hidden) return true;
     const UiRect panel = ui_voice_panel_rectangle(footer);
     const UiIcon signal = view.state != UiVoicePanelState::connected ? UiIcon::signal_zero
                           : view.signal == UiVoiceSignal::poor       ? UiIcon::signal_low
@@ -104,8 +95,7 @@ bool ui_voice_panel_paint(PaintStream* stream, const UiVoicePanelView& view, con
     Color share_ink = view.share_live    ? ui_icon_role_color(theme, UiIconRole::success)
                       : view.share_enabled ? theme.text_primary
                                            : theme.text_secondary;
-    if (!view.share_enabled)
-        share_ink.alpha *= .45f;
+    if (!view.share_enabled) share_ink.alpha *= .45f;
     return ui_background_paint_surface(stream, panel, theme, theme.surface_high, theme.interactive,
                                        ui_theme_metrics(theme.styles).edit_radius, 1, 1,
                                        UiBackgroundSurfaceMode::gradient, UiBackgroundTier::highest,

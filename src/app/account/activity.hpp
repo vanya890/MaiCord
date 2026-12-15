@@ -31,16 +31,10 @@ struct ApplicationPluginActivity {
 };
 bool application_activity_set_plugin(u64 owner_id, const ApplicationPluginActivity*) noexcept;
 
-// show_current_game PATCH on PRIMARY (MessageHistoryRequestOwner::activity_sharing).
-bool application_activity_sharing_pending(u64 now_ms) noexcept;
-bool application_activity_sharing_submit(u64 request_id, u64 now_ms) noexcept;
-bool application_activity_sharing_response(const RestClientResponse&, Utf8View) noexcept;
-
-// Settings > Activity privacy.
 bool application_activity_settings_project(SettingBinding, UiSettingsControl*) noexcept;
 // True when the binding belongs here; *result reports success.
 bool application_activity_settings_activate(SettingBinding, bool checked, u32 choice, bool* result) noexcept;
 u32 application_activity_settings_list(Slice<UiSettingsControl>, Slice<UiSettingsControlPresentation>) noexcept;
 bool application_activity_settings_row(u64 control_id) noexcept;
 bool application_activity_settings_activate_row(u64 control_id) noexcept;
-} // namespace maicord::app_detail
+}

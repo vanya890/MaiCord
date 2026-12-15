@@ -1,154 +1,31 @@
 #include "maicord/app/chat/composer/message_composer_controller.hpp"
 #include "maicord/core/memory.hpp"
 #include "maicord/model/chat/message_composer.hpp"
-#include "../../../support/send_tracker_probe.hpp"
 
 namespace maicord {
 namespace {
-void test_reply_draft_authority(void (*check)(bool, const char*) noexcept) noexcept {
+struct ComposerFixture {
     MessageRecord records[8]{}; u32 order[8]{}, heights[8]{}; u64 fenwick[8]{};
     u8 text[512]{}, draft_text[128]{}, request_text[kMessageComposerMaximumBytes]{};
     char composer_text[128]{}, source_text[128]{}; MessageDraftRecord draft_records[4]{};
     MessageStore store{}; UiVariableList list{}; MessageTimeline timeline{};
     MessageComposer composer{}, source{}; MessageDraftStore drafts{}; MessageComposerController controller{};
-    const bool initialized = message_store_initialize(&store, {records, 8}, {order, 8}, {text, sizeof(text)}) &&
-        ui_variable_list_initialize(&list, {heights, 8}, {fenwick, 8}, 0, 100) &&
-        message_timeline_initialize(&timeline, &store, &list, 100, 100, true) &&
-        message_composer_initialize(&composer, {composer_text, sizeof(composer_text)}) &&
-        message_composer_initialize(&source, {source_text, sizeof(source_text)}) &&
-        message_draft_store_initialize(&drafts, {draft_records, 4}, {draft_text, sizeof(draft_text)}) &&
-        message_composer_controller_initialize(&controller, &composer, &drafts, &timeline, {request_text, sizeof(request_text)}) &&
-        message_composer_controller_select_channel(&controller, 7).ok();
-    check(initialized, "reply draft authority fixture initializes");
-    if (!initialized) return;
-    MessageComposerReplySnapshot captured{}, restored{}; MessageDraftSnapshot draft{};
-    check(message_composer_controller_set_reply(&controller, 70, false).ok() &&
-        message_composer_controller_reply_snapshot(controller, &captured) &&
-        message_composer_controller_select_channel(&controller, 8).ok() && !controller.reply_message_id &&
-        message_draft_store_snapshot(drafts, 7, &draft) && !draft.text.bytes && draft.reply_message_id == 70 &&
-        !draft.mention_reply_author && message_composer_controller_select_channel(&controller, 7).ok() &&
-        message_composer_controller_reply_snapshot(controller, &restored) && restored.message_id == 70 &&
-        !restored.mention_reply_author && restored.revision != captured.revision,
-        "empty reply and disabled mention survive channel navigation with retired producer scope");
-    message_composer_insert_utf8(&composer, utf8_literal("keep"));
-    message_composer_move(&composer, MessageComposerMove::previous, true);
-    check(message_composer_controller_select_channel(&controller, 8).ok() &&
-        message_composer_controller_set_reply(&controller, 80).ok() &&
-        message_composer_controller_clear_reply(&controller, 7, 70).ok() && controller.reply_message_id == 80 &&
-        message_composer_controller_select_channel(&controller, 7).ok() && !controller.reply_message_id &&
-        composer.bytes == 4 && composer.anchor == 4 && composer.caret == 3 &&
-        message_draft_store_snapshot(drafts, 7, &draft) && !draft.reply_message_id,
-        "authoritative deletion clears inactive channel reply while preserving selection text and another reply");
-    check(message_composer_controller_set_reply(&controller, 71, false).ok() &&
-        message_composer_controller_reply_snapshot(controller, &captured) &&
-        message_composer_controller_set_reply(&controller, 0).ok() &&
-        message_composer_controller_set_reply(&controller, 71, false).ok(), "same reply reselect creates fresh authority");
-    message_composer_restore(&source, 7, utf8_literal("separate"), 8, 8);
-    const auto stale = message_composer_controller_queue_send(&controller, true, 11, 1725012296789ull, 10,
-        71, {}, {}, &source, {}, false, &captured);
-    const auto bypass = message_composer_controller_queue_send(&controller, true, 11, 1725012296789ull, 10);
-    check(!stale.ok() && !bypass.ok() && !controller.request_count && source.bytes == 8 && composer.bytes == 4 &&
-        controller.reply_message_id == 71 && !controller.mention_reply_author,
-        "stale separate producer and ordinary active send cannot bypass authoritative reply choice");
-    message_composer_controller_reply_snapshot(controller, &captured);
-    const auto denied = message_composer_controller_queue_send(&controller, false, 11, 1725012296789ull, 10,
-        71, {}, {}, nullptr, {}, false, &captured);
-    const u32 capacity = controller.request_text_capacity;
-    controller.request_text_capacity = 1;
-    const auto full = message_composer_controller_queue_send(&controller, true, 11, 1725012296789ull, 10,
-        71, {}, {}, nullptr, {}, false, &captured);
-    controller.request_text_capacity = capacity;
-    check(!denied.ok() && full.error == MessageComposerControllerError::text_capacity && composer.bytes == 4 &&
-        controller.reply_message_id == 71 && controller.reply_revision == captured.revision,
-        "send permission and request capacity failures retain text target ping and producer authority");
-    const auto separate = message_composer_controller_queue_send(&controller, true, 11, 1725012296789ull, 11,
-        71, {}, {}, &source, {}, false, &captured);
-    MessageComposerSubmit submit{};
-    check(separate.ok() && !source.bytes && composer.bytes == 4 && !controller.reply_message_id &&
-        message_draft_store_snapshot(drafts, 7, &draft) && draft.text.bytes == 4 && !draft.reply_message_id &&
-        message_composer_controller_prepare_submit(&controller, 12, &submit).ok() && submit.reply_message_id == 71 &&
-        !submit.mention_reply_author && submit.content.bytes == 8,
-        "separate producer consumes matching reply but preserves active text and immutable disabled-ping request");
-    check(message_composer_controller_set_reply(&controller, 72).ok() &&
-        message_composer_controller_mark_submitted(&controller, separate.nonce).ok() &&
-        message_composer_controller_observe_http(&controller, 400, MessageSendHttpDisposition::terminal_failure, 13).ok() &&
-        controller.reply_message_id == 72 && controller.mention_reply_author && composer.bytes == 4 &&
-        message_composer_controller_retry(&controller, separate.nonce, 14).ok() &&
-        message_composer_controller_prepare_submit(&controller, 15, &submit).ok() && submit.reply_message_id == 71 &&
-        !submit.mention_reply_author,
-        "late request failure and retry preserve newer composer choice and original queued reply policy");
-    const auto removed = message_composer_controller_clear_reply(&controller, 7, 71);
-    check(removed.ok() && removed.changed && controller.reply_message_id == 72 && composer.bytes == 4 &&
-        message_composer_controller_mark_submitted(&controller, separate.nonce).error == MessageComposerControllerError::reply_unavailable &&
-        message_composer_controller_prepare_submit(&controller, 16, &submit).error == MessageComposerControllerError::reply_unavailable &&
-        !submit.reply_message_id && !submit.mention_reply_author &&
-        message_composer_controller_retry(&controller, separate.nonce, 17).error == MessageComposerControllerError::reply_unavailable &&
-        message_composer_controller_discard_failed(&controller, separate.nonce).ok(),
-        "deleted source blocks admitted unsent reply and manual retry without changing newer reply or converting payload");
-    message_composer_controller_reply_snapshot(controller, &captured);
-    const auto active = message_composer_controller_queue_send(&controller, true, 11, 1725012296790ull, 18,
-        72, {}, {}, nullptr, {}, true, &captured);
-    check(active.ok() && !composer.bytes && !controller.reply_message_id && controller.mention_reply_author &&
-        message_draft_store_find(drafts, 7).error == MessageDraftStoreError::not_found &&
-        message_composer_controller_set_reply(&controller, 73, false).ok() &&
-        message_composer_controller_prepare_submit(&controller, 19, &submit).ok() && submit.reply_message_id == 72 &&
-        submit.mention_reply_author && controller.reply_message_id == 73 && !controller.mention_reply_author,
-        "successful active queue clears only its draft while newer empty reply cannot alter queued ping policy");
-    check(message_composer_controller_mark_submitted(&controller, active.nonce).ok() &&
-        message_composer_controller_clear_reply(&controller, 7, 72).ok() && controller.inflight_nonce == active.nonce &&
-        message_composer_controller_observe_http(&controller, 429, MessageSendHttpDisposition::retry_wait, 20, 25).ok() &&
-        message_composer_controller_prepare_submit(&controller, 25, &submit).error == MessageComposerControllerError::reply_unavailable &&
-        message_composer_controller_retry(&controller, active.nonce, 26).error == MessageComposerControllerError::reply_unavailable &&
-        controller.reply_message_id == 73 && message_composer_controller_discard_failed(&controller, active.nonce).ok(),
-        "deletion during inflight transport preserves receipt ownership but blocks subsequent automatic and manual retry");
-    message_composer_restore(&source, 8, utf8_literal("ordinary"), 8, 8);
-    const auto ordinary = message_composer_controller_queue_send(&controller, true, 11, 1725012296791ull, 27,
-        0, {}, {}, &source);
-    check(ordinary.ok() && controller.reply_message_id == 73 && !controller.mention_reply_author &&
-        message_composer_controller_prepare_submit(&controller, 28, &submit).ok() && submit.channel_id == 8 &&
-        !submit.reply_message_id && !submit.mention_reply_author &&
-        message_composer_controller_cancel_unsent(&controller, ordinary.nonce).ok(),
-        "ordinary independent producer cannot borrow or consume active channel reply and always disables reply-author policy");
-    message_composer_insert_utf8(&composer, utf8_literal("again"));
-    message_composer_controller_reply_snapshot(controller, &captured);
-    const auto admitted = message_composer_controller_queue_send(&controller, true, 11, 1725012296792ull, 29,
-        73, {}, {}, nullptr, {}, false, &captured);
-    check(admitted.ok() && message_composer_controller_prepare_submit(&controller, 30, &submit).ok() &&
-        message_composer_controller_mark_submitted(&controller, admitted.nonce).ok() &&
-        message_composer_controller_set_reply(&controller, 74).ok() &&
-        message_composer_controller_clear_reply(&controller, 7, 73).ok() &&
-        message_composer_controller_observe_http(&controller, 200, MessageSendHttpDisposition::success, 31).ok() &&
-        message_send_tracker_observe_gateway(&controller.sends, &timeline, admitted.nonce, 7, 11, 900, 32).ok(),
-        "source deletion does not prevent successful response from already admitted transport");
-    MessageSendCompletion completion{};
-    check(message_composer_controller_take_completion(&controller, &completion) && completion.nonce == admitted.nonce &&
-        completion.kind == MessageSendCompletionKind::accepted && !controller.request_count && controller.reply_message_id == 74,
-        "accepted deleted-source request completion preserves newer reply choice");
-    check(message_composer_controller_select_channel(&controller, 9).ok() &&
-        message_composer_controller_reply_snapshot(controller, &captured), "empty third channel acquires ordinary authority");
-    const u32 draft_capacity = drafts.capacity;
-    drafts.capacity = 2;
-    check(message_composer_controller_set_reply(&controller, 90, false).error == MessageComposerControllerError::draft &&
-        !controller.reply_message_id && controller.mention_reply_author && controller.reply_revision == captured.revision &&
-        !composer.bytes, "reply acquisition capacity failure cannot partially change active target policy or revision");
-    drafts.capacity = draft_capacity;
-}
-// Plugin sends: explicit reply and silence, active draft and its reply untouched.
+    bool initialize() noexcept {
+        return message_store_initialize(&store, {records, 8}, {order, 8}, {text, sizeof(text)}) &&
+               ui_variable_list_initialize(&list, {heights, 8}, {fenwick, 8}, 0, 100) &&
+               message_timeline_initialize(&timeline, &store, &list, 100, 100, true) &&
+               message_composer_initialize(&composer, {composer_text, sizeof(composer_text)}) &&
+               message_composer_initialize(&source, {source_text, sizeof(source_text)}) &&
+               message_draft_store_initialize(&drafts, {draft_records, 4}, {draft_text, sizeof(draft_text)}) &&
+               message_composer_controller_initialize(&controller, &composer, &drafts, &timeline,
+                                                      {request_text, sizeof(request_text)});
+    }
+};
 void test_detached_text_send(void (*check)(bool, const char*) noexcept) noexcept {
-    MessageRecord records[8]{}; u32 order[8]{}, heights[8]{}; u64 fenwick[8]{};
-    u8 text[512]{}, draft_text[128]{}, request_text[kMessageComposerMaximumBytes]{};
-    char composer_text[128]{}, source_text[128]{}; MessageDraftRecord draft_records[4]{};
-    MessageStore store{}; UiVariableList list{}; MessageTimeline timeline{};
-    MessageComposer composer{}, source{}; MessageDraftStore drafts{}; MessageComposerController controller{};
-    const bool initialized = message_store_initialize(&store, {records, 8}, {order, 8}, {text, sizeof(text)}) &&
-        ui_variable_list_initialize(&list, {heights, 8}, {fenwick, 8}, 0, 100) &&
-        message_timeline_initialize(&timeline, &store, &list, 100, 100, true) &&
-        message_composer_initialize(&composer, {composer_text, sizeof(composer_text)}) &&
-        message_composer_initialize(&source, {source_text, sizeof(source_text)}) &&
-        message_draft_store_initialize(&drafts, {draft_records, 4}, {draft_text, sizeof(draft_text)}) &&
-        message_composer_controller_initialize(&controller, &composer, &drafts, &timeline, {request_text, sizeof(request_text)}) &&
-        message_composer_controller_select_channel(&controller, 7).ok() &&
-        message_composer_controller_set_reply(&controller, 70, false).ok();
+    ComposerFixture f{};
+    auto& controller = f.controller; auto& composer = f.composer; auto& source = f.source;
+    const bool initialized = f.initialize() && message_composer_controller_select_channel(&controller, 7).ok() &&
+                             message_composer_controller_set_reply(&controller, 70, false).ok();
     check(initialized, "detached send fixture initializes");
     if (!initialized) return;
     message_composer_insert_utf8(&composer, utf8_literal("draft"));
@@ -175,20 +52,11 @@ void test_detached_text_send(void (*check)(bool, const char*) noexcept) noexcept
 }
 } // namespace
 void test_message_composer_stickers(void (*check)(bool, const char*) noexcept) noexcept {
-    test_reply_draft_authority(check);
     test_detached_text_send(check);
-    MessageRecord records[8]{}; u32 order[8]{}, heights[8]{}; u64 fenwick[8]{};
-    u8 text[512]{}, draft_text[128]{}, request_text[kMessageComposerMaximumBytes]{};
-    char composer_text[128]{};
-    MessageDraftRecord draft_records[4]{};
-    MessageStore store{}; UiVariableList list{}; MessageTimeline timeline{};
-    MessageComposer composer{}; MessageDraftStore drafts{}; MessageComposerController controller{};
-    const bool initialized = message_store_initialize(&store, {records, 8}, {order, 8}, {text, sizeof(text)}) &&
-        ui_variable_list_initialize(&list, {heights, 8}, {fenwick, 8}, 0, 100) &&
-        message_timeline_initialize(&timeline, &store, &list, 100, 100, true) &&
-        message_composer_initialize(&composer, {composer_text, sizeof(composer_text)}) &&
-        message_draft_store_initialize(&drafts, {draft_records, 4}, {draft_text, sizeof(draft_text)}) &&
-        message_composer_controller_initialize(&controller, &composer, &drafts, &timeline, {request_text, sizeof(request_text)});
+    ComposerFixture f{};
+    auto& controller = f.controller; auto& composer = f.composer; auto& drafts = f.drafts; auto& store = f.store;
+    auto& timeline = f.timeline; auto& request_text = f.request_text;
+    const bool initialized = f.initialize();
     check(initialized, "sticker composer fixture initializes");
     if (!initialized) return;
     // Bound the fixture's admitted bank after normal initialization to force
@@ -197,10 +65,11 @@ void test_message_composer_stickers(void (*check)(bool, const char*) noexcept) n
     message_composer_reset(&composer, 7, false);
     u64 first_id = 101, second_ids[]{202, 303, 404};
     const auto first = message_composer_controller_queue_send(&controller, true, 11, 1725012296789ull, 100,
-        0, {}, {}, nullptr, {&first_id, 1});
+        nullptr, {}, {}, nullptr, {&first_id, 1});
     check(message_composer_controller_set_reply(&controller, 88, false).ok(), "sticker reply acquires actual controller authority");
+    auto reply = message_composer_controller_reply_snapshot(controller);
     const auto second = message_composer_controller_queue_send(&controller, true, 11, 1725012296790ull, 101,
-        88, {}, {}, nullptr, {second_ids, 3}, false);
+        &reply, {}, {}, nullptr, {second_ids, 3});
     first_id = 999; second_ids[0] = 999;
     MessageComposerSubmit submit{};
     const auto local = message_store_find(store, first.nonce);
@@ -219,9 +88,10 @@ void test_message_composer_stickers(void (*check)(bool, const char*) noexcept) n
     message_composer_insert_utf8(&composer, utf8_literal("abc"));
     check(message_composer_controller_set_reply(&controller, 99).ok(), "text and sticker reply acquires actual controller authority");
     const u64 third_id = 505;
+    reply = message_composer_controller_reply_snapshot(controller);
     const auto third = message_composer_controller_queue_send(&controller, true, 11, 1725012296791ull, 104,
-        99, {}, {}, nullptr, {&third_id, 1});
-    check(third.ok() && controller.compactions == 1 && controller.request_text_used == 4 &&
+        &reply, {}, {}, nullptr, {&third_id, 1});
+    check(third.ok() && controller.request_text_used == 4 &&
         !controller.request_text_wasted && message_composer_controller_prepare_submit(&controller, 105, &submit).ok() &&
         submit.nonce == second.nonce && !submit.content.bytes && submit.sticker_count == 3 &&
         submit.sticker_ids[0] == 202 && submit.sticker_ids[1] == 303 && submit.sticker_ids[2] == 404 &&
@@ -241,9 +111,9 @@ void test_message_composer_stickers(void (*check)(bool, const char*) noexcept) n
     const u64 duplicate[]{606, 606};
     const auto requests = controller.request_count;
     check(!message_composer_controller_queue_send(&controller, true, 11, 1725012296792ull, 501,
-        0, {}, {}, nullptr, {duplicate, 2}).ok() &&
+        nullptr, {}, {}, nullptr, {duplicate, 2}).ok() &&
         !message_composer_controller_queue_send(&controller, false, 11, 1725012296792ull, 501,
-        0, {}, {}, nullptr, {&third_id, 1}).ok() && controller.request_count == requests,
+        nullptr, {}, {}, nullptr, {&third_id, 1}).ok() && controller.request_count == requests,
         "invalid sticker selection and missing channel send permission leave queue unchanged");
     check(message_composer_controller_mark_submitted(&controller, second.nonce).ok() &&
         message_composer_controller_observe_http(&controller, 400, MessageSendHttpDisposition::terminal_failure, 502).ok() &&
@@ -259,7 +129,6 @@ void test_message_composer_stickers(void (*check)(bool, const char*) noexcept) n
         submit.sticker_count == 1 && submit.sticker_ids[0] == 505 &&
         submit.reply_message_id == 99 && submit.mention_reply_author,
         "text and sticker submit retains actual text after earlier sticker request is discarded");
-    // Separate fixture state from the preceding ordinary sends.
     check(message_timeline_reset(&timeline) && message_composer_controller_initialize(&controller,
         &composer, &drafts, &timeline, {request_text, sizeof(request_text)}), "forward outbox fixture resets");
     message_composer_reset(&composer, 7, false);
@@ -294,7 +163,7 @@ void test_message_composer_stickers(void (*check)(bool, const char*) noexcept) n
         submit.nonce == forward.nonce && submit.forward_reference.channel_id == 7 && submit.forward_reference.guild_id == 6,
         "forward automatic and manual retry preserve nonce and source while inflight cancellation is refused");
     check(message_composer_controller_cancel_unsent(&controller, forward.nonce).ok() &&
-        controller.request_count == 1 && send_tracker_active(controller.sends) == 1 &&
+        controller.request_count == 1 &&
         message_composer_controller_prepare_submit(&controller, 703, &submit).ok() &&
         submit.nonce == second_forward.nonce && submit.channel_id == 9 && !submit.content.bytes &&
         submit.forward_reference.message_id == 80 &&
@@ -305,7 +174,7 @@ void test_message_composer_stickers(void (*check)(bool, const char*) noexcept) n
     check(message_composer_controller_restore_local(&controller, 9, &forward_restored) && forward_restored && store.count == 1,
         "destination outbox can restore empty forward preview without fabricating a server snapshot");
     check(message_composer_controller_cancel_unsent(&controller, second_forward.nonce).ok() &&
-        !store.count && !controller.request_count && !send_tracker_active(controller.sends),
+        !store.count && !controller.request_count,
         "cancelling last unsent forward removes restored preview");
 }
 } // namespace maicord

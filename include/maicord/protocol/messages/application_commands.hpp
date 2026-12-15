@@ -2,6 +2,7 @@
 #include "maicord/core/arena.hpp"
 #include "maicord/core/frecency.hpp"
 #include "maicord/core/json_reader.hpp"
+#include "maicord/core/memory.hpp"
 #include "maicord/protocol/encoding/writer.hpp"
 
 namespace maicord {
@@ -81,6 +82,11 @@ bool command_interaction_failure(Utf8View body, Slice<u32> scratch, Slice<char> 
 // stays value text. It is never sent: values exclude it.
 inline constexpr char kCommandOptionEnd[] = "\xE2\x81\xA3";
 inline constexpr u32 kCommandOptionEndBytes = 3;
+// Whether the option end marker stands at `at` of `input`.
+inline bool command_option_end_at(const Utf8View& input, u32 at) noexcept {
+    return at + kCommandOptionEndBytes <= input.bytes &&
+           bytes_equal(input.data + at, kCommandOptionEnd, kCommandOptionEndBytes);
+}
 // The composer option: outside every option, a
 // known option name not used yet, followed by ':' at the start of the
 // arguments, after a blank or right after an option's end. A terminated value
@@ -133,11 +139,9 @@ struct CommandFrecencyEntry : FrecencyItem {
     u8 key_bytes;
     char key[kCommandFrecencyKeyBytes];
 };
-// A settings-proto/2 GET or PATCH response: the entries (last duplicate key
-// wins; longer keys are left out) and the data version. scratch holds the
-// extracted groups (64 KiB suffices for 500 entries).
-bool command_frecency_decode_response(Utf8View body, Slice<u8> scratch, Slice<CommandFrecencyEntry> entries,
-                                      u32* count, u32* data_version) noexcept;
+// The application_command_frecency group (7) of settings-proto/2: the entries
+// (last duplicate key wins; longer keys are left out).
+bool command_frecency_decode(ConstSlice<u8> group, Slice<CommandFrecencyEntry> entries, u32* count) noexcept;
 // The frecency at now: each recent use weighs 100/70/50/30/10/1 by
 // age in whole days (up to 3/15/30/45/80/older) times 1%; frecency is
 // ceil(total_uses * score / recent uses). Entries without a score are dropped;
@@ -147,12 +151,9 @@ u32 command_frecency_compute(Slice<CommandFrecencyEntry> entries, u32 count, u64
 // frecent entry when the table is full.
 void command_frecency_track(Slice<CommandFrecencyEntry> entries, u32* count, const Utf8View& key,
                             u64 now_unix_ms) noexcept;
-// PATCH body {"settings":"<base64>","required_data_version":N} carrying only
-// application_command_frecency. Zero on capacity failure.
-u32 command_frecency_write_patch(ConstSlice<CommandFrecencyEntry> entries, u32 data_version, Slice<u8> scratch,
-                                 Slice<u8> json) noexcept;
-// Accepts only such a body (root field 7 alone).
-bool command_frecency_patch_valid(Utf8View json) noexcept;
+// The application_command_frecency group (framed) of the entries. Written when it fits output; returns its bytes
+// either way.
+u32 command_frecency_write(ConstSlice<CommandFrecencyEntry> entries, Slice<u8> output) noexcept;
 // Uses not yet saved, kept on disk so a restart
 // replays them over the next fetched copy. A record: "MCCF", version 1, the
 // count, each use (unix ms u64 LE, key length, key), and a 32-bit hash.

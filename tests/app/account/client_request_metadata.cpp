@@ -3,21 +3,8 @@
 #include "maicord/protocol/http/rest.hpp"
 #include "maicord/protocol/http/client_user_agent.hpp"
 
-// The preferred-language input of client_accept_language: Windows' REG_MULTI_SZ, Linux's NUL-ended UTF-8 tags.
-#if defined(_WIN32)
-#define TEST_LANGUAGES(text) L##text
-#define TEST_NO_LANGUAGES nullptr
-using TestLanguages = const wchar_t*;
-#else
-#define TEST_LANGUAGES(text) utf8_literal(text)
-#define TEST_NO_LANGUAGES Utf8View{}
-using TestLanguages = maicord::Utf8View;
-#endif
-
 namespace maicord {
 namespace {
-// Request-time super properties: the header the shared metadata copies out
-// equals base64(JSON) of the expected object, and no other request copies.
 void test_client_session_metadata(const UserClientConfigurationStorage& configuration,
                                   void (*check)(bool, const char*) noexcept) noexcept {
     const GatewayUserProperties& base = configuration.configuration.properties;
@@ -28,7 +15,6 @@ void test_client_session_metadata(const UserClientConfigurationStorage& configur
     u32 locale_bytes = 0;
     u32 revision = 0;
     ClientSessionMetadata metadata{};
-    // The writer's one order: the heartbeat session (when there is one) before the app state.
     const auto matches = [&](u32 bytes, Utf8View heartbeat, Utf8View app_state) noexcept {
         GatewayUserProperties properties = base;
         properties.client_heartbeat_session_id = heartbeat;
@@ -147,21 +133,24 @@ void test_client_languages(void (*check)(bool, const char*) noexcept) noexcept {
               discord("sv", "sv-SE") && discord("pt-PT", "pt-BR") && discord("nb", "en-US") &&
               discord("sl", "en-US") && discord("zh-Hant-TW", "zh-TW"),
           "Discord's initial interface locale follows its own resolution of the host locale");
-    const auto accept = [&](TestLanguages preferred, const char* expected) noexcept {
+    const auto accept = [&](Utf8View preferred, const char* expected) noexcept {
         const u32 bytes = client_accept_language(utf8_literal("en-US"), preferred, {text, sizeof(text)});
         return utf8_equal({text, bytes}, {expected, c_string_length(expected)});
     };
     check(
-        accept(TEST_NO_LANGUAGES, "en-US") && accept(TEST_LANGUAGES("en-US\0"), "en-US") &&
-            accept(TEST_LANGUAGES("en-US\0sl\0"), "en-US,sl;q=0.9") &&
-            accept(TEST_LANGUAGES("sl\0en-US\0de-DE\0"), "en-US,sl;q=0.9,de-DE;q=0.8") &&
-            accept(TEST_LANGUAGES("a\0b\0c\0d\0e\0f\0g\0h\0i\0j\0k\0"),
+        accept({}, "en-US") && accept(utf8_literal("en-US\0"), "en-US") &&
+            accept(utf8_literal("en-US\0sl\0"), "en-US,sl;q=0.9") &&
+            accept(utf8_literal("sl\0en-US\0de-DE\0"), "en-US,sl;q=0.9,de-DE;q=0.8") &&
+            accept(utf8_literal("a\0b\0c\0d\0e\0f\0g\0h\0i\0j\0k\0"),
                    "en-US,a;q=0.9,b;q=0.8,c;q=0.7,d;q=0.6,e;q=0.5,f;q=0.4,g;q=0.3,h;q=0.2,i;q=0.1,j;q=0.1,"
                    "k;q=0.1") &&
-            accept(TEST_LANGUAGES("bad tag\0sl\0"), "en-US,sl;q=0.9"),
-        "Accept-Language lists the host locale first, then the other languages weighted down to 0.1");
+            accept(utf8_literal("bad tag\0sl\0"), "en-US,sl;q=0.9") &&
+            accept(utf8_literal("sl\0\0de\0"), "en-US,sl;q=0.9") &&
+            accept(utf8_literal("abcdefghijklmnopqrstuvwxyz-abcdef\0sl\0"), "en-US,sl;q=0.9"),
+        "Accept-Language lists the host locale first, then the other languages weighted down to 0.1, up to an empty "
+        "entry; a tag longer than a locale is left out");
     char tiny[12];
-    check(client_accept_language(utf8_literal("en-US"), TEST_LANGUAGES("sl\0"), {tiny, sizeof(tiny)}) == 5,
+    check(client_accept_language(utf8_literal("en-US"), utf8_literal("sl\0"), {tiny, sizeof(tiny)}) == 5,
           "a language that does not fit is left out whole");
 }
 } // namespace
@@ -169,11 +158,9 @@ void test_client_languages(void (*check)(bool, const char*) noexcept) noexcept {
 void test_client_request_metadata(void (*check)(bool, const char*) noexcept) noexcept {
     const auto contains = [](Utf8View value, Utf8View part) noexcept {
         for (u32 n = 0; n + part.bytes <= value.bytes; ++n)
-            if (utf8_equal({value.data + n, part.bytes}, part))
-                return true;
+            if (utf8_equal({value.data + n, part.bytes}, part)) return true;
         return false;
     };
-    // OS metadata only: no account/credential storage and no network workers.
     UserClientConfigurationStorage configuration{};
     check(user_client_configuration_initialize(&configuration).ok() &&
               configuration.configuration.properties.client_build_number == kClientBuildNumber &&
@@ -239,8 +226,7 @@ void test_client_request_metadata(void (*check)(bool, const char*) noexcept) noe
         write_rest_user_super_properties(configuration.configuration.properties, {scratch, sizeof(scratch)},
                                          {initial_properties, sizeof(initial_properties)});
     char launch_id[kGatewayUserLaunchIdBytes]{};
-    for (u32 n = 0; n < sizeof(launch_id); ++n)
-        launch_id[n] = configuration.client_launch_id[n];
+    for (u32 n = 0; n < sizeof(launch_id); ++n) launch_id[n] = configuration.client_launch_id[n];
     bool retained_identity = initial.ok() &&
         !contains({reinterpret_cast<const char*>(initial_properties), initial.bytes}, utf8_literal("\"device\":"));
     GatewayUserClientConfiguration replacement_configuration = configuration.configuration;
@@ -276,13 +262,35 @@ void test_client_request_metadata(void (*check)(bool, const char*) noexcept) noe
                                         "X-Discord-Locale: de\r\nX-Discord-Timezone: Europe/Berlin\r\n"
                                         "X-Debug-Options: bugReporterEnabled\r\n")),
         "authenticated request carries the languages, interface locale and IANA timezone in client order");
+    // The installation ID follows the fingerprint, before the languages, as the desktop client sets it.
+    headers.fingerprint = utf8_literal("1436551184213917696.Jz4qD1N8fRk0aSoW3ZpVr0v7hOM");
+    headers.installation_id = utf8_literal("1436551184213917697.QmV0dGVyVGhhbkFGaW5nZXJwcmludA");
+    written = write_rest_request_head(request, {output, sizeof(output)});
+    view = {reinterpret_cast<const char*>(output), written.bytes};
+    check(written.ok() &&
+              contains(view, utf8_literal("X-Super-Properties: e30=\r\n"
+                                          "X-Fingerprint: 1436551184213917696.Jz4qD1N8fRk0aSoW3ZpVr0v7hOM\r\n"
+                                          "X-Installation-ID: 1436551184213917697.QmV0dGVyVGhhbkFGaW5nZXJwcmludA\r\n"
+                                          "Accept-Language: de,en-US;q=0.9\r\n")),
+          "a request carries the installation ID after the fingerprint");
+    headers.fingerprint = {};
+    written = write_rest_request_head(request, {output, sizeof(output)});
+    view = {reinterpret_cast<const char*>(output), written.bytes};
+    check(written.ok() &&
+              contains(view, utf8_literal("X-Super-Properties: e30=\r\n"
+                                          "X-Installation-ID: 1436551184213917697.QmV0dGVyVGhhbkFGaW5nZXJwcmludA\r\n"
+                                          "Accept-Language: de,en-US;q=0.9\r\n")),
+          "a signed-in request keeps the installation ID without a fingerprint");
+    headers.installation_id = utf8_literal("id\r\nInjected: value");
+    check(write_rest_request_head(request, {output, sizeof(output)}).error == RestRequestError::invalid_input,
+          "an installation ID with a line break is refused");
+    headers.installation_id = {};
+    written = write_rest_request_head(request, {output, sizeof(output)});
     const auto exact = write_rest_request_head(request, {output, written.bytes});
-    for (auto& byte : output)
-        byte = 0xa5;
+    for (auto& byte : output) byte = 0xa5;
     const auto short_output = write_rest_request_head(request, {output, written.bytes - 1});
     bool untouched = true;
-    for (const auto byte : output)
-        untouched &= byte == 0xa5;
+    for (const auto byte : output) untouched &= byte == 0xa5;
     check(exact.ok() && exact.bytes == written.bytes &&
               short_output.error == RestRequestError::output_capacity && untouched,
           "extra headers are included in exact-capacity calculation before writing");

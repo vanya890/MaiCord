@@ -128,7 +128,7 @@ u32 startup_shell_encode(const StartupShell& shell, Slice<u8> output) noexcept;
 bool startup_shell_decode(ConstSlice<u8> input, StartupShell* shell) noexcept;
 
 // Per-account key: a random AES-256-GCM key kept DPAPI-wrapped (user-bound)
-// in every file, unwrapped once per process into locked memory. Zero
+// in every file, unwrapped once per process into secure memory. Zero
 // initialize; one thread at a time; release explicitly.
 struct StartupShellKey {
     AesGcmKey aead;
@@ -169,7 +169,9 @@ StartupShellOpenError startup_shell_open(ConstSlice<u8> image, u64 profile_id, u
 StartupShellOpenError startup_shell_load_file(const wchar_t* path, u64 profile_id, u64 now_unix_ms,
                                               StartupShellKey* key, StartupShell* shell) noexcept;
 // Encodes, seals and atomically replaces the file (a nonempty path) for the
-// shell's profile (nonzero); creates the key on first use.
+// shell's profile (nonzero); creates the key on first use. The write does not
+// wait on the device: the shell can be made again, and a file a power loss cut
+// opens as an error, so the start is a normal one.
 bool startup_shell_save_file(const wchar_t* path, StartupShellKey* key, const StartupShell& shell) noexcept;
 
 // The stores READY populates; state, users and members are always set.
@@ -179,9 +181,11 @@ struct StartupShellStores {
     GuildMemberStore* members;
     // The rail's layout; guilds are recorded in its display order.
     const GuildFolderSettings* folders = nullptr;
+    // Home's pinned conversations, captured first so a full table keeps them.
+    ConstSlice<u64> pinned_conversations{};
 };
 // Records the live stores: the guilds in rail order, the selected server's visible
-// channels or (on Home) the newest conversations, the account and the
+// channels or (on Home) the pinned and then the newest conversations, the account and the
 // authors of the newest resident messages of the selected channel. The
 // caller sets profile_id, saved_unix_ms, the folders and expanded_folders.
 void startup_shell_capture(const StartupShellStores& stores, const MessageStore* messages,
@@ -193,4 +197,4 @@ void startup_shell_capture(const StartupShellStores& stores, const MessageStore*
 // was placed.
 bool startup_shell_apply(const StartupShell& shell, const StartupShellStores& stores) noexcept;
 
-} // namespace maicord
+}

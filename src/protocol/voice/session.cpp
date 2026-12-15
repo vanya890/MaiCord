@@ -13,17 +13,14 @@ VoiceSessionEvent fail(VoiceSession* session, VoiceSessionError error) noexcept 
 }
 } // namespace
 
-bool voice_session_initialize(VoiceSession* session, Slice<u8> input, Slice<u8> fragments,
+void voice_session_initialize(VoiceSession* session, Slice<u8> input, Slice<u8> fragments,
                               Slice<u32> scratch, ConstSlice<u8> client_key, u32 maximum_frame_bytes,
                               u32 maximum_message_bytes, u64 now_ms, bool resume) noexcept {
-    if (!voice_heartbeat_start(&session->heartbeat, now_ms, resume))
-        return false;
+    voice_heartbeat_start(&session->heartbeat, now_ms, resume);
     u8 key[kWebSocketClientKeyBytes];
     copy_bytes(key, client_key.data, sizeof(key));
-    if (session->input.data)
-        secure_clear_bytes(session->input.data, session->input.capacity);
-    if (session->fragments.data)
-        secure_clear_bytes(session->fragments.data, session->fragments.count);
+    if (session->input.data) secure_clear_bytes(session->input.data, session->input.capacity);
+    if (session->fragments.data) secure_clear_bytes(session->fragments.data, session->fragments.count);
     byte_queue_initialize(&session->input, input);
     session->fragments = fragments;
     session->scratch = scratch;
@@ -33,27 +30,22 @@ bool voice_session_initialize(VoiceSession* session, Slice<u8> input, Slice<u8> 
     session->maximum_message_bytes = maximum_message_bytes;
     copy_bytes(session->client_key, key, sizeof(key));
     session->opened = session->failed = session->closed = false;
-    return true;
 }
 bool voice_session_push(VoiceSession* session, ConstSlice<u8> decrypted) noexcept {
     return !session->failed && !session->closed && byte_queue_append(&session->input, decrypted);
 }
 
 VoiceSessionEvent voice_session_next(VoiceSession* session, u64 now_ms) noexcept {
-    if (!session->input.data || session->failed)
-        return fail(session, VoiceSessionError::invalid_input);
-    if (session->closed)
-        return {};
+    if (!session->input.data || session->failed) return fail(session, VoiceSessionError::invalid_input);
+    if (session->closed) return {};
     if (session->heartbeat.phase == VoiceHeartbeatPhase::failed)
         return fail(session, VoiceSessionError::heartbeat);
     if (!session->opened) {
         const auto opening = websocket_validate_opening_response(
             byte_queue_readable(session->input), {session->client_key, kWebSocketClientKeyBytes},
             minimum(session->input.capacity, 16'384u), 64);
-        if (opening.state == WebSocketHandshakeState::need_more)
-            return {};
-        if (!opening.ok())
-            return fail(session, VoiceSessionError::handshake);
+        if (opening.state == WebSocketHandshakeState::need_more) return {};
+        if (!opening.ok()) return fail(session, VoiceSessionError::handshake);
         if (!byte_queue_consume(&session->input, opening.header_bytes))
             return fail(session, VoiceSessionError::invalid_input);
         session->opened = true;
@@ -64,8 +56,7 @@ VoiceSessionEvent voice_session_next(VoiceSession* session, u64 now_ms) noexcept
     const auto packet = websocket_read_message(&session->input, &session->tracker, session->fragments,
                                                &session->fragment_bytes, session->maximum_frame_bytes,
                                                session->maximum_message_bytes);
-    if (packet.state == WebSocketReadState::need_input)
-        return {};
+    if (packet.state == WebSocketReadState::need_input) return {};
     if (packet.state == WebSocketReadState::error) {
         auto result = fail(session, VoiceSessionError::websocket);
         result.websocket_error = packet.error;
@@ -74,10 +65,8 @@ VoiceSessionEvent voice_session_next(VoiceSession* session, u64 now_ms) noexcept
     VoiceSessionEvent result{};
     if (packet.state == WebSocketReadState::control) {
         result.control = packet.payload;
-        if (packet.opcode == WebSocketOpcode::ping)
-            result.kind = VoiceSessionEventKind::ping;
-        else if (packet.opcode == WebSocketOpcode::pong)
-            result.kind = VoiceSessionEventKind::pong;
+        if (packet.opcode == WebSocketOpcode::ping) result.kind = VoiceSessionEventKind::ping;
+        else if (packet.opcode == WebSocketOpcode::pong) result.kind = VoiceSessionEventKind::pong;
         else {
             result.kind = VoiceSessionEventKind::closed;
             result.close_code = packet.payload.count >= 2
@@ -100,8 +89,7 @@ VoiceSessionEvent voice_session_next(VoiceSession* session, u64 now_ms) noexcept
         const auto decoded = voice_gateway_decode_json(
             {reinterpret_cast<const char*>(packet.payload.data), packet.payload.count}, session->scratch,
             64, &result.envelope);
-        if (decoded.ok())
-            break;
+        if (decoded.ok()) break;
         if (decoded.scan_error != JsonScanError::output_overflow || !session->grow_scratch ||
             session->scratch.count >= packet.payload.count)
             return fail(session, VoiceSessionError::json);
@@ -149,10 +137,8 @@ VoiceSessionEvent voice_session_next(VoiceSession* session, u64 now_ms) noexcept
 
 void voice_session_clear(VoiceSession* session) noexcept {
     voice_heartbeat_stop(&session->heartbeat);
-    if (session->input.data)
-        secure_clear_bytes(session->input.data, session->input.capacity);
-    if (session->fragments.data)
-        secure_clear_bytes(session->fragments.data, session->fragments.count);
+    if (session->input.data) secure_clear_bytes(session->input.data, session->input.capacity);
+    if (session->fragments.data) secure_clear_bytes(session->fragments.data, session->fragments.count);
     byte_queue_clear(&session->input, false);
     reset_value(&session->tracker);
     session->fragment_bytes = 0;

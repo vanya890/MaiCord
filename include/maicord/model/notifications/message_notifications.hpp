@@ -2,16 +2,17 @@
 #include "maicord/core/slice.hpp"
 
 namespace maicord {
+struct StableStorage;
 enum class MessageNotificationLevel : u8 { all, mentions, none, inherit };
 enum MessageNotificationField : u16 {
     notification_level = 1, notification_muted = 2, notification_mute_end = 4,
     notification_suppress_everyone = 8, notification_suppress_roles = 16,
     notification_mobile_push = 32, notification_flags = 64,
-    // Guild rows only: "Hide muted channels" (hide_muted_channels).
-    notification_hide_muted = 128,
+    // Guild rows only: "Hide muted channels" (hide_muted_channels); on the touch shell also the highlight level
+    // (notify_highlights) and "Mute New Events" (mute_scheduled_events), which its Notification Settings page shows.
+    notification_hide_muted = 128, notification_highlights = 256, notification_mute_events = 512,
 };
 inline constexpr u16 kMessageNotificationChannelFields = 127;
-inline constexpr u16 kMessageNotificationGuildFields = kMessageNotificationChannelFields | notification_hide_muted;
 // end_ms == 0 means indefinite/reset when the end field is present. Missing
 // end field preserves the old value; missing mute_config is not null.
 struct MessageNotificationSetting {
@@ -20,17 +21,20 @@ struct MessageNotificationSetting {
     u16 fields;
     MessageNotificationLevel level;
     bool muted, suppress_everyone, suppress_roles, mobile_push, hide_muted_channels;
+#if defined(MAICORD_TOUCH_SHELL)
+    bool mute_scheduled_events;
+    // Userdoccers' highlight level: 0 DEFAULT (as ENABLED), 1 DISABLED ("Suppress Highlights"), 2 ENABLED.
+    u8 notify_highlights;
+#endif
 };
 struct MessageNotificationGuildSetting { u64 guild_id; MessageNotificationSetting setting; bool incomplete; };
 struct MessageNotificationOverride { u64 guild_id, channel_id; MessageNotificationSetting setting; };
 struct MessageNotificationThreadSetting { u64 guild_id, thread_id; MessageNotificationSetting setting; };
-using MessageNotificationReserve = bool(*)(void*, u32, u32, u32) noexcept;
 struct MessageNotificationStore {
     Slice<MessageNotificationGuildSetting> guilds;
     Slice<MessageNotificationOverride> overrides;
     Slice<MessageNotificationThreadSetting> threads;
-    MessageNotificationReserve reserve;
-    void* reserve_context;
+    StableStorage* banks; // guilds, overrides, threads: backs the slices on demand; null: fully writable
     u64 version;
     u32 guild_count, override_count, thread_count, revision;
     bool complete;
@@ -38,7 +42,7 @@ struct MessageNotificationStore {
 enum class MessageNotificationApplyError : u8 { none, input, duplicate, capacity, stale };
 void message_notifications_initialize(MessageNotificationStore*,
     Slice<MessageNotificationGuildSetting>, Slice<MessageNotificationOverride>,
-    Slice<MessageNotificationThreadSetting>, MessageNotificationReserve = nullptr, void* = nullptr) noexcept;
+    Slice<MessageNotificationThreadSetting>, StableStorage* banks = nullptr) noexcept;
 // Source slices must be immutable and disjoint from active store memory. All
 // admission/reservation completes before publication. Full entries replace
 // their override set; partial READY preserves entries omitted from the packet.
@@ -68,11 +72,19 @@ u64 message_notifications_next_mute_expiry(const MessageNotificationStore&, u64 
 enum class MessageNotificationStatus : u8 { unknown, online, idle, dnd, invisible, offline };
 enum MessageNotificationGlobalField : u8 { notification_quiet = 1, notification_focus_expiry = 2,
     notification_status = 4, notification_status_expiry = 8 };
+#if defined(MAICORD_TOUCH_SHELL)
+// The account's Reaction Notifications (PreloadedUserSettings notifications.reaction_notifications) plus one, for
+// Android's reaction notifications; unknown until the notifications group arrives.
+enum class MessageNotificationReactions : u8 { unknown, all, direct_only, never };
+#endif
 struct MessageNotificationGlobal {
     u64 focus_expires_ms, status_expires_ms;
     u8 fields;
     bool quiet;
     MessageNotificationStatus status;
+#if defined(MAICORD_TOUCH_SHELL)
+    MessageNotificationReactions reactions;
+#endif
 };
 void message_notifications_apply_global(MessageNotificationGlobal*, const MessageNotificationGlobal&, bool partial) noexcept;
 
@@ -92,14 +104,14 @@ enum MessageNotificationGate : u32 {
 struct MessageNotificationPolicyInput {
     const MessageNotificationStore* settings;
     u64 self_id, author_id, guild_id, channel_id, parent_id, category_id, now_ms;
-    ConstSlice<u64> mention_roles, self_roles;
     MessageNotificationGlobal global;
-    u32 message_flags, gates, known_gates, required_gates;
+    u32 message_flags, gates, known_gates;
     u16 message_type;
     u8 channel_type;
     MessageNotificationLevel guild_default;
     bool ready, live, duplicate, identities_known, roles_known, type_known;
     bool guild_default_known, direct_mention, everyone_mention;
+    bool role_mention, self_role_mention; // The message mentions a role; one of them is the user's.
     bool focused, selected, sidebar_selected, current_voice_channel;
     bool self_mentionable_system;
 };
@@ -122,9 +134,7 @@ MessageNotificationScope message_notification_scope_resolve(const MessageNotific
 MessageNotificationGlobal message_notification_effective_global(const MessageNotificationGlobal&,u64 now_ms,
     bool connected) noexcept;
 // Admission is independent of desktop/sound device output booleans. Callers
-// choose their exact required gate mask; this overload uses the input's required_gates.
-MessageNotificationReason message_notification_admit(const MessageNotificationPolicyInput&) noexcept;
-// Override the gate mask without copying the input's roles/global/scope facts.
+// choose their exact required gate mask.
 MessageNotificationReason message_notification_admit(const MessageNotificationPolicyInput&,u32 required_gates) noexcept;
 enum class MessageReadBadge : u8 { none, mention, low_importance };
 // Read-state automations use relationship, mention and mute facts only. Device

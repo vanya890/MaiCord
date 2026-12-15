@@ -6,15 +6,7 @@ namespace maicord {
 
 inline constexpr u16 kInvalidUiWidgetSlot = 0xFFFFu;
 
-enum class UiWidgetKind : u8 {
-    container,
-    text,
-    button,
-    text_field,
-    image,
-    scroll_view,
-    custom,
-};
+enum class UiWidgetKind : u8 { container, text, button, text_field, image, scroll_view, custom };
 
 enum UiWidgetFlag : u16 {
     ui_widget_none = 0,
@@ -35,7 +27,7 @@ struct UiWidgetDesc {
     u32 id;
     UiWidgetKind kind;
     u16 flags;
-    UiLayoutNodeSpec layout;
+    UiLayoutNodeDesc layout;
 };
 
 // All active slots share the manager generation; reset invalidates the whole tree.
@@ -47,38 +39,26 @@ struct UiWidget {
 };
 static_assert(sizeof(UiWidget) == 8);
 
-enum class UiWidgetError : u8 {
-    none,
-    invalid_argument,
-    capacity,
-    duplicate_id,
-    invalid_parent,
-    layout,
-};
+enum class UiWidgetError : u8 { none, invalid_argument, capacity, duplicate_id, invalid_parent, layout };
 
 struct UiWidgetResult {
     UiWidgetError error;
     UiWidgetHandle handle;
 
-    constexpr bool ok() const noexcept {
-        return error == UiWidgetError::none;
-    }
+    constexpr bool ok() const noexcept { return error == UiWidgetError::none; }
 };
 
-using UiWidgetStorageGrowCallback = bool (*)(void* context, u32 required_count, Slice<UiWidget>* widgets,
-                                             Slice<UiLayoutNode>* layout_nodes) noexcept;
-struct UiWidgetManager;
+struct UiWidgetStorageOwner;
 // Narrows a hit-testable widget's pointer region to its interactive part (a
 // settings row answers only on its button or switch). Rejected points fall
 // through to the widgets below. Keyboard focus still covers the whole widget.
-using UiWidgetHitFilter = bool (*)(const void* context, const UiWidgetManager& manager, UiWidgetHandle handle,
-                                   float x, float y) noexcept;
+using UiWidgetHitFilter = bool (*)(const void* context, UiWidgetHandle handle, float x, float y) noexcept;
 
 struct UiWidgetManager {
     Slice<UiWidget> storage;
     UiLayoutEngine layout;
-    UiWidgetStorageGrowCallback grow_storage;
-    void* grow_storage_context;
+    // Page-committed storage that grows the manager's slices in place (null: fixed storage).
+    UiWidgetStorageOwner* growable;
     UiWidgetHitFilter hit_filter;
     const void* hit_filter_context;
     UiWidgetHandle focused;
@@ -115,8 +95,8 @@ struct UiWidgetReference {
 bool ui_widget_manager_initialize(UiWidgetManager* manager, const Slice<UiWidget>& widget_storage,
                                   const Slice<UiLayoutNode>& layout_storage) noexcept;
 void ui_widget_manager_reset(UiWidgetManager* manager) noexcept;
-bool ui_widget_manager_bind_growable_storage(UiWidgetManager* manager, UiWidgetStorageGrowCallback callback,
-                                             void* context) noexcept;
+// Grows the manager's storage through `storage`, whose widgets and layout nodes the manager was initialized with.
+bool ui_widget_manager_bind_growable_storage(UiWidgetManager* manager, UiWidgetStorageOwner* storage) noexcept;
 bool ui_widget_manager_reserve(UiWidgetManager* manager, u32 required_count) noexcept;
 bool ui_widget_manager_set_measure_callback(UiWidgetManager* manager, UiLayoutMeasureCallback callback,
                                             void* context) noexcept;
@@ -125,7 +105,7 @@ UiWidgetResult ui_widget_manager_add(UiWidgetManager* manager, UiWidgetHandle pa
 // For builders that have already checked the complete ID batch for collisions.
 UiWidgetResult ui_widget_manager_add_prevalidated(UiWidgetManager* manager, UiWidgetHandle parent,
                                                   const UiWidgetDesc& description) noexcept;
-// The same for a node whose layout key is its widget ID; the style is copied once, inside.
+// The same with the name as bytes; the style is copied once, inside.
 UiWidgetResult ui_widget_manager_add_keyed(UiWidgetManager* manager, UiWidgetHandle parent, u32 id,
                                            UiWidgetKind kind, u16 flags, const char* name, u32 name_bytes,
                                            const UiLayoutStyle& style) noexcept;
@@ -159,6 +139,10 @@ UiLayoutResult ui_widget_manager_layout_rectangle(UiWidgetManager* manager, cons
                                                   bool arrange_only = false) noexcept;
 const UiWidget* ui_widget_manager_resolve(const UiWidgetManager& manager, UiWidgetHandle handle) noexcept;
 UiWidget* ui_widget_manager_resolve(UiWidgetManager* manager, UiWidgetHandle handle) noexcept;
+// The widget `owner` names, null when it has no manager or the handle is stale.
+inline const UiWidget* ui_widget_reference_resolve(const UiWidgetReference& owner) noexcept {
+    return owner.manager ? ui_widget_manager_resolve(*owner.manager, owner.handle) : nullptr;
+}
 UiWidgetHandle ui_widget_manager_find(const UiWidgetManager& manager, u32 id) noexcept;
 UiWidgetHandle ui_widget_manager_hit_test(const UiWidgetManager& manager, float x, float y) noexcept;
 bool ui_widget_manager_focus(UiWidgetManager* manager, UiWidgetHandle handle) noexcept;

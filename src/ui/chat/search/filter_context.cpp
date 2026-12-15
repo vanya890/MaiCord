@@ -1,5 +1,4 @@
 #include "maicord/ui/chat/search/filter_context.hpp"
-#include "maicord/core/memory.hpp"
 #include "maicord/core/name_list.hpp"
 #include "maicord/protocol/messages/search.hpp"
 
@@ -8,16 +7,11 @@
 
 namespace maicord {
 namespace {
-bool boundary(Utf8View text, u32 at) noexcept {
-    return at <= text.bytes && (!at || at == text.bytes ||
-                               (static_cast<u8>(text.data[at]) & 0xc0u) != 0x80u);
-}
 UiSearchFilterKind filter_kind(Utf8View key) noexcept {
     u32 index = 1;
     for (NameList list{"from\0in\0mentions\0has\0pinned\0authorType\0fileType\0linkFrom\0fileName\0"}; list;
          list.next(), ++index)
-        if (ascii_equal_ignore_case(key, list.name()))
-            return static_cast<UiSearchFilterKind>(index);
+        if (ascii_equal_ignore_case(key, list.name())) return static_cast<UiSearchFilterKind>(index);
     return UiSearchFilterKind::none;
 }
 bool decode(Utf8View query, u32 caret, UiSearchFilterContext& out) noexcept {
@@ -41,9 +35,9 @@ bool decode(Utf8View query, u32 caret, UiSearchFilterContext& out) noexcept {
 }
 } // namespace
 
+// The query is the search edit's composer text: valid UTF-8, with the anchor and caret on scalar boundaries.
 UiSearchFilterContext ui_search_filter_context(Utf8View query, u32 anchor, u32 caret) noexcept {
-    if (query.bytes > kUiSearchFilterQueryBytes || (!query.data && query.bytes) ||
-        !utf8_validate(query).valid || !boundary(query, anchor) || !boundary(query, caret)) return {};
+    if (query.bytes > kUiSearchFilterQueryBytes) return {};
     for (u32 at = 0; at < query.bytes;) {
         const auto scalar = utf8_decode_one(query.data + at, query.bytes - at);
         if (scalar.codepoint < 32 || scalar.codepoint == 127 || scalar.codepoint == 0x2028 ||
@@ -116,8 +110,7 @@ bool ui_search_filter_fixed_choice(UiSearchFilterKind kind, u32 index, UiSearchF
     default: return false;
     }
     const Utf8View label = name_list_at(labels, index);
-    if (!label.bytes)
-        return false;
+    if (!label.bytes) return false;
     static constexpr u8 file_icons[]{0, 0, 0, 0, 1, 1, 2, 3, 3, 4};
     const bool file = !values;
     *row = {file ? index + 1 : 0,
