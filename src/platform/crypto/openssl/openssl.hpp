@@ -2,7 +2,7 @@
 
 #include "maicord/core/base.hpp"
 
-// The system OpenSSL, loaded with dlopen (D6). A Linux image never links libssl or libcrypto: the first call that
+// The system OpenSSL, loaded with dlopen. A Linux image never links libssl or libcrypto: the first call that
 // needs them opens "libcrypto.so.<N>" (and "libssl.so.<N>" for TLS) with N = 4, then 3 (OpenSSL 4.x, then
 // 3.x), resolves every function of the tables below at once and keeps the libraries for the life of the process.
 // The second library starts at the N of the first one.
@@ -13,7 +13,7 @@
 // Every function is declared with the argument types OpenSSL declares, except that its opaque structs (EVP_PKEY,
 // SSL, BIO, ...) are void* and the few `typedef`d integers are spelled out. The values of the macros that are really
 // *_ctrl calls and of every constant used here are checked against the installed headers by
-// tools/check_openssl_abi.py.
+// `tools/check_dlopen_abi.py openssl`.
 //
 // Statuses carried in native_status fields (diagnostics only; no caller branches on a value):
 //   bit 31 set, low 31 bits = an OpenSSL error-queue code (ERR_get_error);
@@ -36,9 +36,7 @@ inline constexpr u32 kParamUtf8String = 4;      // OSSL_PARAM_UTF8_STRING
 inline constexpr u32 kParamOctetString = 5;     // OSSL_PARAM_OCTET_STRING
 inline constexpr usize kParamUnmodified = ~usize{0};
 
-inline constexpr Param param_end() noexcept {
-    return Param{nullptr, 0, nullptr, 0, 0};
-}
+inline constexpr Param param_end() noexcept { return Param{nullptr, 0, nullptr, 0, 0}; }
 inline constexpr Param param_utf8(const char* key, const char* value, usize length) noexcept {
     return Param{key, kParamUtf8String, const_cast<char*>(value), length, kParamUnmodified};
 }
@@ -46,11 +44,9 @@ inline constexpr Param param_octets(const char* key, const void* value, usize le
     return Param{key, kParamOctetString, const_cast<void*>(value), length, kParamUnmodified};
 }
 
-// Why the libraries cannot be used.
 inline constexpr u32 kFailureLibrary = 1;  // no libcrypto/libssl of a supported soname
 inline constexpr u32 kFailureSymbol = 2;   // a function of the tables is missing
 inline constexpr u32 kFailureTrust = 3;    // no certificate authorities (TLS context)
-inline constexpr u32 kFailureOutput = 5;   // the caller's output buffer is smaller than the result
 
 // Constants (openssl/evp.h, ssl.h, bio.h, x509_vfy.h, obj_mac.h, rsa.h).
 inline constexpr int kCtrlAeadGetTag = 0x10;       // EVP_CTRL_AEAD_GET_TAG
@@ -149,7 +145,6 @@ inline constexpr int kSslErrorZeroReturn = 6; // SSL_ERROR_ZERO_RETURN
     F(void*, X509_STORE_get0_objects, (void*))                                                                         \
     F(int, OPENSSL_sk_num, (const void*))
 
-// libssl.
 #define MAICORD_OPENSSL_SSL_FUNCTIONS(F)                                                                               \
     F(const void*, TLS_client_method, (void))                                                                          \
     F(void*, SSL_CTX_new, (const void*))                                                                               \
@@ -206,9 +201,7 @@ inline i32 error_status(const Crypto& library) noexcept {
 }
 
 // The negative status of a library that could not be loaded.
-inline i32 library_status(u32 failure) noexcept {
-    return static_cast<i32>(0x83000000u | failure);
-}
+inline i32 library_status(u32 failure) noexcept { return static_cast<i32>(0x83000000u | failure); }
 
 } // namespace openssl
 } // namespace maicord

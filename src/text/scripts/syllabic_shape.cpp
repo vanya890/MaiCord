@@ -4,8 +4,8 @@
 #include "maicord/text/unicode/unicode.hpp"
 #include "script_work.hpp"
 // The Khmer, Myanmar and Universal Shaping Engine shapers of HarfBuzz (hb-ot-shaper-khmer, -myanmar, -use) over
-// one run: HarfBuzz's text preparation, syllables from the shaper's grammar (tools/syllable_machines.py), dotted
-// circles, the shaper's reordering and masks, GSUB with the per-syllable steps inside each syllable, GPOS.
+// one run: HarfBuzz's text preparation, syllables from the shaper's grammar (*_machine.inc), dotted circles, the
+// shaper's reordering and masks, GSUB with the per-syllable steps inside each syllable, GPOS.
 namespace maicord {
 namespace {
 #include "../unicode/generated/syllabic_categories.inc"
@@ -299,7 +299,7 @@ inline bool substituted(const Policy& p,const SfntComponentGlyph& g) noexcept {
 }
 // Records each live node's glyph; nodes made later are substitution results.
 void snapshot(Policy& p,Slice<SfntComponentGlyph> glyphs) noexcept {
-    p.snapshot_used=minimum(p.snapshot_nodes,static_cast<u32>(p.forest->nodes.count));
+    p.snapshot_used=minimum(p.snapshot_nodes,p.forest->nodes.count);
     for(u32 i=0;i<p.snapshot_used;++i)p.snapshot[i]=0xffff;
     for(u32 i=0;i<glyphs.count;++i)if(glyphs[i].component<p.snapshot_used)p.snapshot[glyphs[i].component]=glyphs[i].glyph.glyph;
 }
@@ -319,7 +319,7 @@ void use_reorder(Glyphs& s,u32 start,u32 end) noexcept {
         else{const auto c=s.use(i);if((c==U::vpre||c==U::vmpre)&&s.g[i].component!=nil&&j<i)s.move(i,j);}
     }
 }
-SfntStatus prepare(void* opaque,u16 stage,SfntGlyphBuffer* buffer,SfntClusterMap*,SfntComponentForest* forest,const SfntGsubExecutionScratch&,u64 available,u64* used) noexcept {
+SfntStatus prepare(void* opaque,u16 stage,SfntGlyphBuffer* buffer,SfntComponentForest* forest,u64 available,u64* used) noexcept {
     auto& p=*static_cast<Policy*>(opaque);script_work::Metered work{available,used};
     const u32 count=sfnt_glyph_count(sfnt_glyph_buffer_view(*buffer));if(!work.spend(static_cast<u64>(count)*2))return SfntStatus::resource_limit;
     auto status=sfnt_glyph_buffer_seek(buffer,count,static_cast<u64>(count)*2);if(status!=SfntStatus::ok)return status;
@@ -334,7 +334,7 @@ SfntStatus prepare(void* opaque,u16 stage,SfntGlyphBuffer* buffer,SfntClusterMap
     // USE: substitution flags clear before rphf (stage 2) and pref (3); rphf and pref results are recorded after
     // them; the syllables reorder after the orthographic unit features (5).
     if(!p.shaper->use||stage<2||stage>5)return SfntStatus::ok;
-    if(!work.spend(minimum(p.snapshot_nodes,static_cast<u32>(forest->nodes.count))+count))return SfntStatus::resource_limit;
+    if(!work.spend(minimum(p.snapshot_nodes,forest->nodes.count)+count))return SfntStatus::resource_limit;
     Glyphs s{*forest,glyphs,work};
     const bool rphf_pass=stage==3&&p.rphf;
     if(rphf_pass||(stage==4&&p.pref)||stage==5)status=syllables(p,glyphs,work,[&](u32 start,u32 end,u32 syllable) noexcept {
@@ -362,7 +362,7 @@ SfntStatus finish(void* opaque,Slice<SfntComponentGlyph> glyphs,Slice<u8> zero,u
     return s.status;
 }
 // A syllable that begins inside a grapheme joins the cluster before it (HarfBuzz merges graphemes).
-SfntStatus merge(void* opaque,SfntClusterMap* clusters,const SfntComponentForest& forest,Slice<SfntComponentGlyph>,u64 available) noexcept {
+SfntStatus merge(void* opaque,SfntClusterMap* clusters,const SfntComponentForest& forest,u64 available) noexcept {
     const auto& p=*static_cast<const Policy*>(opaque);if(p.count>available)return SfntStatus::resource_limit;u64 left=available-p.count;
     for(u32 i=0;i<p.count;++i){if(!(forest.nodes[i].reserved>>8&merge_bit))continue;
         const u32 start=sfnt_cluster_map_start(*clusters,forest.nodes[i].source);if(!start||start==nil)continue;

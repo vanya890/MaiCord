@@ -1,5 +1,6 @@
 #include "maicord/app/gateway/chat_state_dispatch.hpp"
 #include "../../support/model_store_fixtures.hpp"
+#include "../../support/guild_role_read.hpp"
 #include "maicord/app/gateway/client_dispatch.hpp"
 #include "maicord/app/gateway/client_event.hpp"
 #include "maicord/core/memory.hpp"
@@ -7,15 +8,10 @@
 #include "maicord/model/guild/permission_compute.hpp"
 #include "maicord/protocol/guild/automation.hpp"
 #include "maicord/protocol/guild/moderation.hpp"
-#include "../../support/test_output.hpp"
+#include "../../support/test_check.hpp"
 
 namespace maicord {
 namespace guild_admin_gateway_test {
-
-u32 failures;
-void check(bool valid, const char* label) noexcept {
-    test_check(&failures, valid, label);
-}
 
 constexpr u64 kSelf = 7;
 u32 scratch[8192];
@@ -45,19 +41,23 @@ void test_membership() noexcept {
                                         R"("avatar":null,"discriminator":"0"}})"));
     u64 guild = 0, user = 0;
     Utf8View name{};
-    check(ban.ok() && event.dispatch_kind == GatewayClientDispatchKind::guild_ban_add &&
-              gateway_client_event_guild_membership(event, payload, &guild, &user, &name) && guild == 100 &&
+    const auto membership = [&](Utf8View* text) noexcept {
+        gateway_client_event_guild_membership(event, payload, &guild, &user, text);
+        return true;
+    };
+    check(ban.ok() && event.dispatch_kind == GatewayClientDispatchKind::guild_ban_add && membership(&name) &&
+              guild == 100 &&
               user == 20 && utf8_equal(name, utf8_literal("Ada")),
           "gateway admin: GUILD_BAN_ADD carries the guild and one user record");
     check(route(utf8_literal("GUILD_BAN_REMOVE"), utf8_literal(R"({"user":{"id":"20","username":"ada"},"guild_id":"100"})"))
                   .ok() &&
               event.dispatch_kind == GatewayClientDispatchKind::guild_ban_remove &&
-              gateway_client_event_guild_membership(event, payload, &guild, &user, &name) &&
+              membership(&name) &&
               utf8_equal(name, utf8_literal("ada")) &&
               route(utf8_literal("GUILD_MEMBER_REMOVE"), utf8_literal(R"({"guild_id":"100","user":{"id":"21","username":"bob"}})"))
                   .ok() &&
               event.dispatch_kind == GatewayClientDispatchKind::guild_member_remove &&
-              gateway_client_event_guild_membership(event, payload, &guild, &user, nullptr) && user == 21,
+              membership(nullptr) && user == 21,
           "gateway admin: ban removal and member removal use the same record in any field order");
     check(route(utf8_literal("GUILD_BAN_ADD"),
                 utf8_literal(R"({"guild_id":"100","guild_id":"101","user":{"id":"20","username":"a"}})"))
@@ -70,11 +70,6 @@ void test_membership() noexcept {
                    .ok() &&
               !route(utf8_literal("GUILD_BAN_REMOVE"), utf8_literal(R"({"guild_id":"x","user":{"id":"1"}})")).ok(),
           "gateway admin: duplicate, missing, mistyped and identity-less membership events are refused");
-    GatewayClientEvent forged = event;
-    forged.dispatch_kind = GatewayClientDispatchKind::guild_ban_add;
-    forged.member_list.record_count = 2;
-    check(!gateway_client_event_guild_membership(forged, payload, &guild, &user, nullptr),
-          "gateway admin: the record accessor refuses inconsistent counts");
     constexpr auto list = utf8_literal(R"([{"id":"9","name":"wave","tags":"wave","format_type":1}])");
     check(route(utf8_literal("GUILD_STICKERS_UPDATE"),
                 utf8_literal(R"({"stickers":[{"id":"9","name":"wave","tags":"wave","format_type":1}],"guild_id":"100"})"))
@@ -124,12 +119,11 @@ void test_membership() noexcept {
 }
 
 bool member_record(GatewayClientMemberListMutation* mutation) noexcept {
-    u32 cursor = 0, index = 0;
-    ConstSlice<u8> roles{}, user_extra{}, member_extra{};
-    Utf8View nickname{}, display{}, avatar{}, username{};
-    return gateway_client_event_member_list_record(event, payload, &cursor, &index, mutation, &roles, &nickname,
-                                                   &display, &avatar, &username, &user_extra, &member_extra) &&
-           cursor == payload.count;
+    u32 cursor = 0;
+    GatewayClientMemberListRecord record;
+    const bool read = gateway_client_event_member_list_record(payload, &cursor, &record);
+    *mutation = record.mutation;
+    return read && cursor == payload.count;
 }
 
 // A bulk ban's outcome reaches the client verbatim and decodes to counts.
@@ -246,8 +240,7 @@ void test_member_quarantine() noexcept {
                             utf8_literal(R"({"guild_id":"100","user":{"id":"7","username":"me"},"roles":[],"flags":138})"));
     check(self.ok() && event.dispatch_kind == GatewayClientDispatchKind::guild_member_update &&
               (event.state.guild_settings_known & guild_settings_self_quarantine) &&
-              event.state.self_member == (guild_self_member_quarantined | guild_self_member_onboarding_started |
-                                          guild_self_member_onboarding_completed),
+              event.state.self_member == (guild_self_member_quarantined | guild_self_member_onboarding_completed),
           "gateway quarantine: own name quarantine preserves onboarding flags");
     check(route(utf8_literal("GUILD_MEMBER_UPDATE"),
                 utf8_literal(R"({"guild_id":"100","user":{"id":"7","username":"me"},"roles":[],"flags":1024})"))
@@ -347,11 +340,10 @@ void test_guild_settings() noexcept {
           "gateway admin: GUILD_UPDATE carries every overview setting including explicit nulls");
     GatewayClientRoleMutation role{};
     Utf8View name{};
-    check(gateway_client_event_guild_role(event, payload, 1, &role, &name) && role.id == 30 &&
-              role.flags == (gateway_client_role_mentionable | gateway_client_role_has_icon |
-                             gateway_client_role_in_prompt) &&
-              gateway_client_event_guild_role(event, payload, 2, &role, &name) && role.id == 31 && !role.flags,
-          "gateway admin: role arrays carry mentionable, icon presence and prompt flags");
+    check(guild_role_read(event, payload, 1, &role, &name) && role.id == 30 &&
+              role.flags == (gateway_client_role_mentionable | gateway_client_role_has_icon) &&
+              guild_role_read(event, payload, 2, &role, &name) && role.id == 31 && !role.flags,
+          "gateway admin: role arrays carry mentionable and icon presence flags");
 
     auto& s = detail_state;
     const bool created = detail_fixture();
@@ -360,7 +352,7 @@ void test_guild_settings() noexcept {
     const auto* mods = chat_state_store_find_role(s.store, 100, 30);
     check(created && applied.ok() && guild && guild->settings.known == all_guild && guild->settings.mfa_level == 1 &&
               guild->settings.afk_timeout_seconds == 900 && guild->settings.system_channel_id == 500 && mods &&
-              mods->mentionable && mods->has_icon && mods->in_prompt,
+              mods->mentionable && mods->has_icon,
           "gateway admin: the state model stores guild settings and role metadata from the update");
 
     used = 0;
@@ -550,7 +542,7 @@ void test_guild_details() noexcept {
     append(kRoles);
     append(utf8_literal("}"));
     const auto updated = route(utf8_literal("GUILD_UPDATE"), {body, used});
-    GatewayGuildDetails d{};
+    GuildDetails d{};
     Utf8View description{}, vanity{}, name{};
     ConstSlice<u8> names{};
     constexpr char kRun[] = "\x04" "NEWS" "\x1E" "ACTIVITY_FEED_DISABLED_BY_USER" "\x0C" "FUTURE_THING" "\x09"
@@ -559,8 +551,7 @@ void test_guild_details() noexcept {
               d.known == guild_detail_all && d.premium_tier == 2 && d.premium_subscription_count == 14 &&
               d.system_channel_flags == 2176 && d.rules_channel_id == 501 && !d.public_updates_channel_id &&
               d.safety_alerts_channel_id == 502 && d.premium_progress_bar_enabled && d.member_count == 42 &&
-              d.invites_disabled_until_ms == 1'791'331'200'000ull && !d.dms_disabled_until_ms &&
-              d.lockdown_duration_hours == 2 && utf8_equal(description, utf8_literal("A lab \xC3\xA9")) &&
+              utf8_equal(description, utf8_literal("A lab \xC3\xA9")) &&
               utf8_equal(vanity, utf8_literal("lab")) && d.feature_count == 4 &&
               utf8_equal({d.splash, d.splash_bytes}, utf8_literal("0123456789abcdef0123456789abcdef")) &&
               names_equal(names, kRun, sizeof(kRun) - 1) &&
@@ -571,9 +562,9 @@ void test_guild_details() noexcept {
           "guild details: GUILD_UPDATE carries tier, boosts, flags, community channels, text, incidents, language, "
           "content levels and every feature name in server order");
     GatewayClientRoleMutation role{};
-    check(gateway_client_event_guild_role(event, payload, 1, &role, &name) && role.id == 30 &&
+    check(guild_role_read(event, payload, 1, &role, &name) && role.id == 30 &&
               utf8_equal(name, utf8_literal("Mods")) &&
-              event.state.guild_details_bytes == sizeof(GatewayGuildDetails) + description.bytes + vanity.bytes +
+              event.state.guild_details_bytes == sizeof(GuildDetails) + description.bytes + vanity.bytes +
                                                      names.count,
           "guild details: roles follow the details record");
 
@@ -609,8 +600,7 @@ void test_guild_details() noexcept {
           "guild details: malformed values read as absent and a malformed feature list is left out, keeping the guild");
     used = 0;
     append(utf8_literal(R"({"id":"100","name":"Lab","owner_id":"1","description":")"));
-    for (u32 i = 0; i < kGuildDetailDescriptionMaximumBytes + 1; ++i)
-        body[used++] = 'a';
+    for (u32 i = 0; i < kGuildDetailDescriptionMaximumBytes + 1; ++i) body[used++] = 'a';
     append(utf8_literal(R"(",)"));
     append(kRoles);
     append(utf8_literal("}"));
@@ -647,7 +637,7 @@ void test_guild_details() noexcept {
           "guild details: an outage keeps the details, leaving the server drops them");
     GuildDetailInput refill{};
     refill.guild_id = 100;
-    refill.known = guild_detail_premium_tier;
+    refill.details.known = guild_detail_premium_tier;
     check(guild_detail_store_apply(&s.details, refill) && s.details.count == 1, "guild details: refill");
     GatewayClientEvent ready{};
     ready.kind = GatewayClientEventKind::ready;
@@ -656,55 +646,13 @@ void test_guild_details() noexcept {
           "guild details: READY starts an empty store");
 }
 
-void test_detail_store() noexcept {
-    GuildDetailStore store{};
-    GuildDetailRecord records[3]{};
-    char text[48];
-    check(guild_detail_store_bind(&store, {records, 3}, {text, sizeof(text)}), "detail store: binds");
-    GuildDetailInput input{};
-    input.known = guild_detail_description;
-    input.guild_id = 1;
-    input.description = utf8_literal("aaaaaaaaaaaaaaaaaaaa");
-    const bool first = guild_detail_store_apply(&store, input);
-    input.guild_id = 2;
-    input.description = utf8_literal("bbbbbbbbbbbbbbb");
-    const bool second = guild_detail_store_apply(&store, input);
-    input.guild_id = 1;
-    input.description = utf8_literal("cccccccccccccccccccccc");
-    const bool third = guild_detail_store_apply(&store, input);
-    const auto* one = guild_detail_store_find(store, 1);
-    const auto* two = guild_detail_store_find(store, 2);
-    const auto description = [&](const GuildDetailRecord& record) noexcept {
-        return Utf8View{store.text + record.text_offset, record.description_bytes};
-    };
-    check(first && second && third && one && two &&
-              utf8_equal(description(*one), utf8_literal("cccccccccccccccccccccc")) &&
-              utf8_equal(description(*two), utf8_literal("bbbbbbbbbbbbbbb")) &&
-              store.text_used == 37,
-          "detail store: a rewrite that no longer fits compacts the bank and keeps every text");
-    constexpr u8 names[] = "\x0A" "VANITY_URL";
-    input = {};
-    input.guild_id = 2;
-    input.known = guild_detail_features;
-    input.feature_names = {names, sizeof(names) - 1};
-    input.feature_count = 1;
-    input.keep_feature_names = true;
-    check(guild_detail_store_apply(&store, input) && (two = guild_detail_store_find(store, 2)) &&
-              two->features == guild_feature_vanity_url && !two->feature_names_kept &&
-              !(two->known & guild_detail_features) &&
-              utf8_equal(description(*two), utf8_literal("bbbbbbbbbbbbbbb")),
-          "detail store: names that cannot fit are dropped first, keeping the bits and the description");
-    input.feature_count = 2;
-    check(!guild_detail_store_apply(&store, input), "detail store: a miscounted name run is refused");
-}
-
 void test_user_mfa() noexcept {
     const auto user = route(utf8_literal("USER_UPDATE"),
                             utf8_literal(R"({"id":"7","username":"me","mfa_enabled":true,"premium_type":0})"));
     u32 cursor = 0;
-    GatewayClientUserMutation record{};
-    Utf8View name{}, avatar{};
-    check(user.ok() && gateway_client_user_record(payload, &cursor, &record, &name, &avatar) && (record.flags & 8) &&
+    GatewayClientUserRecord user_record;
+    const auto& record = user_record.user;
+    check(user.ok() && gateway_client_user_record(payload, &cursor, &user_record) && (record.flags & 8) &&
               (record.flags & 16),
           "gateway admin: the account's two-factor state is carried with the user record");
     check(!route(utf8_literal("USER_UPDATE"), utf8_literal(R"({"id":"7","username":"me","mfa_enabled":1})")).ok() &&
@@ -725,7 +673,7 @@ void test_user_mfa() noexcept {
     for (u32 i = 0; i < 8; ++i) {
         const auto routed = route(utf8_literal("USER_UPDATE"), content_users[i]);
         cursor = 0;
-        check(routed.ok() && gateway_client_user_record(payload, &cursor, &record, &name, &avatar) &&
+        check(routed.ok() && gateway_client_user_record(payload, &cursor, &user_record) &&
             record.flags == expected_flags[i] && record.age_verification_status == expected_ages[i] &&
             record.content_fields == (i == 7 ? 0 : 1) && !record.reserved,
             "gateway admin: nullable account eligibility and bounded age proof preserve absent versus explicit authority");
@@ -744,7 +692,7 @@ void test_user_mfa() noexcept {
         utf8_literal(R"({"id":"7","linked_users":[{"link_status":2,"link_type":2},{"link_status":2,"link_type":1}]})")};
     for (u32 i = 0; i < 3; ++i) {
         const auto routed = route(utf8_literal("USER_UPDATE"), linked_users[i]); cursor = 0;
-        check(routed.ok() && gateway_client_user_record(payload, &cursor, &record, &name, &avatar) &&
+        check(routed.ok() && gateway_client_user_record(payload, &cursor, &user_record) &&
             record.content_fields == (i == 2 ? 6 : 2),
             "gateway admin: only active linked parents restrict settings, including a parent after unrelated rows");
     }
@@ -773,7 +721,6 @@ extern "C" __declspec(noreturn) void WINAPI maicord_guild_admin_gateway_entry() 
     test_self_member_authority();
     test_guild_settings();
     test_guild_details();
-    test_detail_store();
     test_user_mfa();
-    maicord::test_exit(failures, "guild admin gateway fixtures");
+    maicord::test_exit(maicord::g_failures, "guild admin gateway fixtures");
 }

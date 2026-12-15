@@ -3,7 +3,6 @@
 #include "maicord/ui/chat/messages/interaction.hpp"
 #include "maicord/render/d3d11/renderer.hpp"
 
-
 #include "renderer_interaction_state.hpp"
 
 #include <stddef.h>
@@ -12,7 +11,11 @@ namespace maicord {
 struct MessageTextCommand;
 namespace renderer_text_detail {
 
-// Everything append_content_text shapes and places for one text run.
+// While a scroll runs, message rows within this distance of the viewport are
+// rastered so its steps can move their glyphs; moving further rasters again.
+// Other builds raster only the viewport.
+inline constexpr float kMessageTextRasterMarginDips = 256.0f;
+
 struct ContentTextRequest {
     Utf8View input;
     float maximum_width, maximum_height, origin_x, origin_y;
@@ -34,6 +37,8 @@ struct ContentTextRequest {
     // Message text: the theme role gradients take (null: none) and the inline role-coloured name's material.
     const Theme* role_theme = nullptr;
     u32 inline_role_effect = 0;
+    // Timeline message text: only the lines within these rows (DIPs) are rastered (D3D11GlyphTextAppendRequest).
+    float visible_top = -3.0e38f, visible_bottom = 3.0e38f;
 };
 
 // Boundary ordinals within the overlay text stream. The search message
@@ -54,10 +59,19 @@ struct TextOverlayBoundaries {
     // The popup menu's text, after the popup layer surfaces' text it covers.
     u32 popup_menu_start{};
     u32 search_rich_start{}, search_rich_end{};
+#if defined(MAICORD_TOUCH_SHELL)
+    // The end of the in-app notification's text, which leads the toast's (~0u: none this frame).
+    u32 in_app_notice_end{~0u};
+#endif
 };
 constexpr u32 kComparedOverlayBoundaryBytes = offsetof(TextOverlayBoundaries, search_rich_start);
+#if defined(MAICORD_TOUCH_SHELL)
+static_assert(kComparedOverlayBoundaryBytes == 26 * sizeof(u32) &&
+              sizeof(TextOverlayBoundaries) == kComparedOverlayBoundaryBytes + 3 * sizeof(u32));
+#else
 static_assert(kComparedOverlayBoundaryBytes == 26 * sizeof(u32) &&
               sizeof(TextOverlayBoundaries) == kComparedOverlayBoundaryBytes + 2 * sizeof(u32));
+#endif
 
 // Where a boundary publishes: the renderer's text batch at that ordinal. The
 // form start and forum end are gated on a form or settings page and handled
@@ -87,6 +101,9 @@ inline constexpr OverlayBatchBoundary kOverlayBatchBoundaries[]{
      offsetof(D3D11Renderer, settings_dialog_text_first_batch)},
     {offsetof(TextOverlayBoundaries, settings_dialog_end), offsetof(D3D11Renderer, settings_dialog_text_end_batch)},
     {offsetof(TextOverlayBoundaries, toast_start), offsetof(D3D11Renderer, toast_text_first_batch)},
+#if defined(MAICORD_TOUCH_SHELL)
+    {offsetof(TextOverlayBoundaries, in_app_notice_end), offsetof(D3D11Renderer, in_app_notice_text_end_batch)},
+#endif
     {offsetof(TextOverlayBoundaries, popup_menu_start), offsetof(D3D11Renderer, popup_menu_text_first_batch)},
     {offsetof(TextOverlayBoundaries, menu_start), offsetof(D3D11Renderer, menu_text_first_batch)},
 };
@@ -110,28 +127,21 @@ struct TextRasterConsumer {
     u32 search_command_cursor{};
 };
 
-bool resolve_mention_color_callback(void* context, u64 message_id, MessageMarkdownSemanticKind kind, u64 target,
-                                    Color* color) noexcept;
+// A mention's role colour (message id 0: the composer's projected role spans); false leaves the mention's own colour.
+bool resolve_mention_color(const D3D11Renderer* renderer, u64 message_id, MessageMarkdownSemanticKind kind, u64 target,
+                           Color* color) noexcept;
 // Enhanced role gradients on part of a message command (official: the role mention and the username of a reply or a
 // compact row take the role's gradient with Role Colors "In names" in a server that has ENHANCED_ROLE_COLORS).
-struct RoleEffectContext {
-    D3D11Renderer* renderer;
-    const Theme* theme;
-    float top;
-};
-// D3D11GlyphTextResolveRoleEffect for a role mention: context is a RoleEffectContext.
-u32 resolve_role_effect_callback(void* context, u64 message_id, u64 role_id, float left) noexcept;
+// The material (slot plus one, 0: none) of role mention `role_id` from `left`, in a block whose top is `top`.
+u32 resolve_role_effect(D3D11Renderer* renderer, const Theme& theme, u64 message_id, u64 role_id, float left,
+                        float top) noexcept;
 // The material (slot plus one, 0: none) for the inline role-coloured name of a reply line or a compact row.
 u32 reply_author_role_effect(D3D11Renderer* renderer, const Theme& theme, const MessageTextCommand& command) noexcept;
 float aligned_text_origin(UiTextAlignment alignment, float start, float available, float used) noexcept;
 bool append_text_batch(RendererTextStorage* storage, const UiRect* clip, u32 first_quad,
                        bool force_new_batch, const UiRect* batch_clip) noexcept;
-u64 typography_source_identity(const TextSystem& system) noexcept;
-TextSystem command_text_system(D3D11Renderer* renderer, UiTextFace face) noexcept;
 bool flag_projection_wanted(const D3D11Renderer& renderer, const ContentTextRequest& request,
                             RendererInlineMediaLayer* layer) noexcept;
-bool append_content_text(D3D11Renderer* renderer, const ContentTextRequest& request, float* shaped_height,
-                         bool* atlas_invalidated) noexcept;
 // selection_first..selection_last (bytes of the text) shows selected.
 bool append_content_text_command(D3D11Renderer* renderer, const UiTextCommand& command, const Theme& theme,
                                  bool* atlas_invalidated, bool force_new_batch = false,
@@ -145,6 +155,8 @@ bool append_message_text_command(D3D11Renderer* renderer, const MessageTextPrese
                                  const MessageTextSelectionSpan* selection = nullptr) noexcept;
 // The glyph inputs of the shell beyond its projection, as one hash: a shell signature mixed with it keys the shell.
 u64 retention_shell_inputs(const D3D11Renderer& renderer, u32 shown) noexcept;
+// The composer's glyph inputs beyond its projection (project_shell_composer_text), as one hash.
+u64 retention_composer_inputs(const D3D11Renderer& renderer, u32 shown) noexcept;
 bool measure_content_search(D3D11Renderer* renderer) noexcept;
 bool measure_message_search(D3D11Renderer* renderer, u32 shown) noexcept;
 bool measure_media_picker(D3D11Renderer* renderer, u32 shown) noexcept;
@@ -154,7 +166,8 @@ bool project_shell_static_text(D3D11Renderer* renderer, u32 shown, const Theme& 
                                UiTextEmitter* emitter) noexcept;
 bool project_shell_member_text(D3D11Renderer* renderer, u32 shown, const Theme& theme,
                                UiTextEmitter* emitter) noexcept;
-bool project_shell_text(D3D11Renderer* renderer, u32 shown, const Theme& theme, UiTextEmitter* emitter) noexcept;
+bool project_shell_composer_text(D3D11Renderer* renderer, u32 shown, const Theme& theme,
+                                 UiTextEmitter* emitter) noexcept;
 bool project_overlay_text(D3D11Renderer* renderer, u32 shown, const Theme& theme, UiTextEmitter* emitter,
                           TextOverlayBoundaries* boundaries) noexcept;
 bool raster_text_command(void* context, const UiTextCommand& command, u32 ordinal) noexcept;

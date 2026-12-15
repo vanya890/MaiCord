@@ -13,6 +13,8 @@ struct CffIndex {
     ConstSlice<u8> objects;
     u32 count;
     u8 offset_size;
+    // The number that a charstring adds to a subroutine number of this INDEX (Type 2 charstring bias).
+    u16 bias;
 };
 
 struct CffFont {
@@ -31,6 +33,9 @@ struct CffFont {
     bool cid;
     // The Top DICT names its own FontMatrix. Without one a Font DICT matrix applies alone (Unifont).
     bool top_matrix;
+    // cff_open read every Font DICT's Private DICT and local subroutine INDEX without an error: a glyph then reads
+    // its INDEX without checking each offset again (a CJK Font DICT has thousands of subroutines).
+    bool font_dicts_checked;
 #if !defined(_WIN32)
     // CFF2 (Linux only: GDI does not select CFF2 faces): the charstrings carry no widths and no endchar, and
     // blend takes its deltas from `variations`. Noto Sans CJK on NixOS and Fedora is a CFF2 collection.
@@ -61,7 +66,6 @@ void cff_bold(GlyphOutline* outline) noexcept;
 // Whether DirectWrite widens the bold advance of the glyph: its control box has width and height. A glyph that draws
 // only a horizontal or vertical line keeps its advance. The coordinates are a CFF2 face's instance, as for
 // cff2_outline (Windows ignores them). Most glyphs answer after their first three path commands.
-SfntStatus cff_glyph_ink(const CffFont& font, u16 glyph, ConstSlice<double> coordinates, bool* ink,
-                         u32 work_limit = 1000000) noexcept;
+SfntStatus cff_glyph_ink(const CffFont& font, u16 glyph, ConstSlice<double> coordinates, bool* ink) noexcept;
 
 } // namespace maicord

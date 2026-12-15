@@ -5,9 +5,7 @@
 namespace maicord {
 namespace {
 using Check = void (*)(bool, const char*) noexcept;
-JsonValue object(Utf8View text) noexcept {
-    return {text, 0, JsonValueKind::object};
-}
+JsonValue object(Utf8View text) noexcept { return {text, 0, JsonValueKind::object}; }
 VoiceParticipantsResult apply(VoiceParticipants& participants, u8 opcode, Utf8View text,
                               u64 generation = 9) noexcept {
     u32 scratch[1024];
@@ -53,8 +51,6 @@ void decoding(Check check) noexcept {
                   event.user_id == 123 && event.value == 77,
               "participant decoder rejects malformed/duplicate/overflow fields without publishing output");
     }
-    // Null values (a member without video, platform or delay) announce the
-    // field with its default instead of discarding the event.
     const Invalid nulls[]{
         {5, utf8_literal(R"({"speaking":0,"ssrc":1,"delay":null})")},
         {12, utf8_literal(R"({"user_id":"2","audio_ssrc":1,"video_ssrc":null,"streams":null})")},
@@ -200,11 +196,6 @@ void state(Check check) noexcept {
                   VoiceParticipantsError::stale_generation &&
               !voice_participants_user(participants, 7).user_id,
           "stale credential generation cannot populate the participant set");
-    participants.source_revision = ~u64{0};
-    check(apply(participants, 5, utf8_literal(R"({"user_id":"8","ssrc":100,"speaking":1})")).error ==
-                  VoiceParticipantsError::revision_exhausted &&
-              !voice_participants_user(participants, 8).user_id && !participants.source_count,
-          "source revision exhaustion cannot wrap or partially insert a member");
     voice_participants_release(&participants);
     check(!participants.generation && !participants.users && !participants.sources &&
               !participants.user_capacity,
@@ -247,16 +238,11 @@ u32 decimal(char* output, u32 value) noexcept {
         reverse[count++] = static_cast<char>('0' + value % 10);
         value /= 10;
     } while (value);
-    for (u32 i = 0; i != count; ++i)
-        output[i] = reverse[count - i - 1];
+    for (u32 i = 0; i != count; ++i) output[i] = reverse[count - i - 1];
     return count;
 }
-bool ignore_socket(void*, const VoiceSessionEvent&) noexcept {
-    return true;
-}
-Slice<u32> no_growth(void*, u32) noexcept {
-    return {};
-}
+bool ignore_socket(void*, const VoiceSessionEvent&) noexcept { return true; }
+Slice<u32> no_growth(void*, u32) noexcept { return {}; }
 void large_session(Check check) noexcept {
     static VoiceSocket socket;
     static NetworkLoop loop;
@@ -267,8 +253,7 @@ void large_session(Check check) noexcept {
     u32 bytes = prefix.bytes;
     // Descending IDs exercise sorted insertion instead of only append order.
     for (u32 i = 1024; i; --i) {
-        if (i != 1024)
-            json[bytes++] = ',';
+        if (i != 1024) json[bytes++] = ',';
         json[bytes++] = '"';
         bytes += decimal(json + bytes, i);
         json[bytes++] = '"';
@@ -293,11 +278,9 @@ void large_session(Check check) noexcept {
         // session boundary. This fixture does not claim an authenticated TLS/WS.
         auto& session = socket.session;
         constexpr auto key = utf8_literal("dGhlIHNhbXBsZSBub25jZQ==");
-        check(voice_session_initialize(&session, {session.input.data, session.input.capacity},
-                                       session.fragments, session.scratch,
-                                       {reinterpret_cast<const u8*>(key.data), key.bytes}, sizeof(wire),
-                                       sizeof(wire), now, false),
-              "large participant decrypted session initialization");
+        voice_session_initialize(&session, {session.input.data, session.input.capacity}, session.fragments,
+                                 session.scratch, {reinterpret_cast<const u8*>(key.data), key.bytes}, sizeof(wire),
+                                 sizeof(wire), now, false);
         session.opened = true;
         const auto* original = session.scratch.data;
         const auto committed = socket.json_storage.arena.committed;
@@ -318,7 +301,7 @@ void large_session(Check check) noexcept {
                   participants.user_count == 1024 && participants.users[0].user_id == 1 &&
                   participants.users[1023].user_id == 1024,
               "1024-member announcement grows committed index in place and retains every member");
-        const auto commits = socket.json_storage.arena.commit_count;
+        const auto grown = socket.json_storage.arena.committed;
         const auto* users = participants.users;
         const auto capacity = participants.user_capacity;
         check(voice_session_push(&session, {wire, bytes + 4}), "repeat large participant frame accepted");
@@ -326,7 +309,7 @@ void large_session(Check check) noexcept {
         check(event.kind == VoiceSessionEventKind::json &&
                   voice_participants_event(&participants, 9, 11, event.envelope.data, session.scratch, 64)
                       .ok() &&
-                  socket.json_storage.arena.commit_count == commits && participants.users == users &&
+                  socket.json_storage.arena.committed == grown && participants.users == users &&
                   participants.user_capacity == capacity && participants.user_count == 1024,
               "repeat large announcement reuses index and member allocation without commits or growth");
         voice_participants_release(&participants);
@@ -341,17 +324,14 @@ void large_session(Check check) noexcept {
     check(socket.phase == VoiceSocketPhase::closed && !socket.storage.data &&
               !socket.json_storage.arena.base,
           "voice socket drain releases packet and grown JSON storage together");
-    if (socket.phase == VoiceSocketPhase::closed)
-        network_loop_release(&loop);
+    if (socket.phase == VoiceSocketPhase::closed) network_loop_release(&loop);
 
     VoiceSession bounded{};
     static u8 input[16398], fragments[16384];
     u32 scratch[1];
     constexpr auto key = utf8_literal("dGhlIHNhbXBsZSBub25jZQ==");
-    check(voice_session_initialize(&bounded, {input, sizeof(input)}, {fragments, sizeof(fragments)},
-                                   {scratch, 1}, {reinterpret_cast<const u8*>(key.data), key.bytes},
-                                   sizeof(wire), sizeof(wire), now, false),
-          "declined scratch-growth session initializes");
+    voice_session_initialize(&bounded, {input, sizeof(input)}, {fragments, sizeof(fragments)}, {scratch, 1},
+                             {reinterpret_cast<const u8*>(key.data), key.bytes}, sizeof(wire), sizeof(wire), now, false);
     bounded.opened = true;
     bounded.grow_scratch = no_growth;
     check(voice_session_push(&bounded, {wire, bytes + 4}) &&

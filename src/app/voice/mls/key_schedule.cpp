@@ -2,7 +2,6 @@
 #include "maicord/core/memory.hpp"
 #include "../../shell/byte_views.hpp"
 
-
 namespace maicord {
 namespace {
 constexpr u8 zero[32]{};
@@ -12,31 +11,25 @@ KdfResult expand(KdfSha256Workspace& workspace, const ConstSlice<u8>& secret, co
 }
 KdfResult finish(KdfSha256Workspace& workspace, MlsEpochSecrets& next, ConstSlice<u8> psk,
                  ConstSlice<u8> confirmed, ConstSlice<u8> context) noexcept {
-    u8 member[32];
+    u8 member[32], epoch[32];
     auto result = hkdf_sha256_extract(workspace, {next.joiner_secret, 32}, psk, {member, 32});
     if (result.ok())
         result = expand(workspace, {member, 32}, text_bytes("welcome"), {}, next.welcome_secret);
-    if (result.ok())
-        result = expand(workspace, {member, 32}, text_bytes("epoch"), context, next.epoch_secret);
+    if (result.ok()) result = expand(workspace, {member, 32}, text_bytes("epoch"), context, epoch);
     secure_clear_bytes(member, sizeof(member));
     struct Label {
         ConstSlice<u8> text;
         u8* output;
     };
-    const Label labels[]{{text_bytes("sender data"), next.sender_data_secret},
-                         {text_bytes("encryption"), next.encryption_secret},
-                         {text_bytes("exporter"), next.exporter_secret},
-                         {text_bytes("authentication"), next.epoch_authenticator},
-                         {text_bytes("external"), next.external_secret},
+    const Label labels[]{{text_bytes("exporter"), next.exporter_secret},
                          {text_bytes("confirm"), next.confirmation_key},
                          {text_bytes("membership"), next.membership_key},
-                         {text_bytes("resumption"), next.resumption_psk},
                          {text_bytes("init"), next.init_secret}};
     for (const auto& label : labels) {
-        if (!result.ok())
-            break;
-        result = expand(workspace, {next.epoch_secret, 32}, label.text, {}, label.output);
+        if (!result.ok()) break;
+        result = expand(workspace, {epoch, 32}, label.text, {}, label.output);
     }
+    secure_clear_bytes(epoch, sizeof(epoch));
     if (result.ok())
         result = hmac_sha256(workspace, {next.confirmation_key, 32}, {&confirmed, 1},
                              {next.confirmation_tag, 32});
@@ -45,7 +38,6 @@ KdfResult finish(KdfSha256Workspace& workspace, MlsEpochSecrets& next, ConstSlic
 KdfResult derive(KdfSha256Workspace& workspace, const ConstSlice<u8>& initial, const ConstSlice<u8>& commit,
                  const ConstSlice<u8>& psk, const ConstSlice<u8>& confirmed, const ConstSlice<u8>& context,
                  MlsEpochSecrets* output, bool from_joiner) noexcept {
-    // Every secret is written before it is copied out, and a failure clears the whole candidate.
     MlsEpochSecrets next;
     KdfResult result{};
     if (from_joiner) {
@@ -57,8 +49,7 @@ KdfResult derive(KdfSha256Workspace& workspace, const ConstSlice<u8>& initial, c
             result = expand(workspace, {pre_joiner, 32}, text_bytes("joiner"), context, next.joiner_secret);
         secure_clear_bytes(pre_joiner, sizeof(pre_joiner));
     }
-    if (result.ok())
-        result = finish(workspace, next, psk, confirmed, context);
+    if (result.ok()) result = finish(workspace, next, psk, confirmed, context);
     if (result.ok()) {
         copy_bytes(output, &next, sizeof(next));
         result.bytes = sizeof(next);
@@ -66,10 +57,8 @@ KdfResult derive(KdfSha256Workspace& workspace, const ConstSlice<u8>& initial, c
     mls_epoch_clear(&next);
     return result;
 }
-} // namespace
-void mls_epoch_clear(MlsEpochSecrets* epoch) noexcept {
-    secure_clear_bytes(epoch, sizeof(*epoch));
 }
+void mls_epoch_clear(MlsEpochSecrets* epoch) noexcept { secure_clear_bytes(epoch, sizeof(*epoch)); }
 KdfResult mls_epoch_initial(KdfSha256Workspace& workspace, ConstSlice<u8> init_secret,
                             ConstSlice<u8> context, MlsEpochSecrets* output) noexcept {
     return derive(workspace, init_secret, {zero, 32}, {zero, 32}, {}, context, output, false);
@@ -92,4 +81,4 @@ KdfResult mls_transcript_interim(KdfSha256Workspace& workspace, ConstSlice<u8> c
     const ConstSlice<u8> parts[]{confirmed_hash, {&length, 1}, confirmation_tag};
     return sha256(workspace, {parts, 3}, output);
 }
-} // namespace maicord
+}

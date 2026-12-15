@@ -12,39 +12,19 @@ inline constexpr u32 kEmojiPreferencesMaximumGroupBytes = 128 * 1024;
 inline constexpr u32 kEmojiPreferencesMaximumKeyBytes = 96;
 inline constexpr u32 kEmojiPreferencesMaximumFavorites = 250;
 inline constexpr u32 kEmojiPreferencesMaximumFrecencyEntries = 100;
-inline constexpr u32 kEmojiPreferencesMaximumPatchBytes =
-    ((3 * (kEmojiPreferencesMaximumGroupBytes + 8) + 2) / 3) * 4 + 64;
 
-enum class EmojiPreferencesError : u8 {
-    none,
-    input,
-    protobuf,
-    utf8,
-    capacity,
-    envelope,
-};
+enum class EmojiPreferencesError : u8 { none, input, protobuf, utf8, capacity };
 
 struct EmojiPreferencesSnapshot {
-    // Concatenated occurrences of each group in merge order; borrowed from
-    // the caller's owned output. sticker_frecency (field 4, map<string,
-    // FrecencyItem> stickers = 1 keyed by sticker ID) is read only and empty
-    // when malformed; it never makes the decode fail.
+    // Borrowed group bytes of the message. sticker_frecency (field 4,
+    // map<string, FrecencyItem> stickers = 1 keyed by sticker ID) is read only
+    // and empty when malformed; it never makes the decode fail.
     ConstSlice<u8> favorites, frecency, reaction_frecency, sticker_frecency;
-    u32 data_version;
 };
 
-struct EmojiPreferencesResult {
-    u32 group_bytes;
-    EmojiPreferencesError error;
-    constexpr bool ok() const noexcept {
-        return error == EmojiPreferencesError::none;
-    }
-};
-
-// Validates the whole proto. A null output measures; otherwise output must
-// hold result.group_bytes and must not overlap the input.
-EmojiPreferencesResult emoji_preferences_decode(ConstSlice<u8> proto, Slice<u8> output,
-                                                EmojiPreferencesSnapshot* snapshot) noexcept;
+// Validates the groups of an extracted settings-proto/2 message (each group
+// once, user_settings_proto_extract_base64) and borrows them.
+EmojiPreferencesError emoji_preferences_decode(ConstSlice<u8> message, EmojiPreferencesSnapshot* snapshot) noexcept;
 using EmojiFavoriteVisitor = bool (*)(void* context, Utf8View key) noexcept;
 using EmojiFrecencyVisitor = bool (*)(void* context, Utf8View key, const FrecencyItem& item) noexcept;
 // Visit in wire order; for map duplicates the last entry is authoritative.
@@ -83,21 +63,14 @@ struct EmojiPreferencesPatch {
     ConstSlice<u8> observed_frecency, observed_reaction_frecency;
     ConstSlice<EmojiFrecencyEntry> frecency, reaction_frecency;
     EmojiPreferenceIdentity identity;
-    u32 required_data_version;
     bool write_frecency;
 };
 struct EmojiPreferencesWriteResult {
-    u32 bytes, proto_bytes, favorite_count;
+    u32 bytes;
     EmojiPreferencesError error;
-    constexpr bool ok() const noexcept {
-        return error == EmojiPreferencesError::none;
-    }
+    constexpr bool ok() const noexcept { return error == EmojiPreferencesError::none; }
 };
-// Writes {"settings":"<base64>","required_data_version":N}. Scratch holds the
-// raw proto (kEmojiPreferencesMaximumGroupBytes * 3 + 32 always suffices).
-// Adding past 250 favorites fails with capacity; outputs may change on failure.
-EmojiPreferencesWriteResult emoji_preferences_write_patch(const EmojiPreferencesPatch&, Slice<u8> scratch,
-                                                          Slice<u8> json) noexcept;
-// Accepts only that envelope with root groups 5, 6 and/or 13.
-EmojiPreferencesError emoji_preferences_validate_patch_json(Utf8View) noexcept;
+// Writes the changed groups (framed top-level fields) into output when they fit; bytes is their size either way.
+// Adding past 250 favorites fails with capacity.
+EmojiPreferencesWriteResult emoji_preferences_write(const EmojiPreferencesPatch&, Slice<u8> output) noexcept;
 } // namespace maicord

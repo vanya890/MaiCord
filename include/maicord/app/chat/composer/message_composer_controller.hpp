@@ -1,6 +1,6 @@
 #pragma once
 
-#include "maicord/app/chat/messages/send_tracker.hpp"
+#include "maicord/app/chat/messages/timeline.hpp"
 #include "maicord/model/chat/message_draft_store.hpp"
 #include "maicord/protocol/media/attachment_upload.hpp"
 #include "maicord/protocol/messages/create.hpp"
@@ -10,6 +10,9 @@ namespace maicord {
 struct MessageComposer;
 
 inline constexpr u32 kMessageComposerRequestCapacity = 16;
+// A send with no delivery outcome this long after it was queued or retried (or after its retry time when rate-limited)
+// shows as failed.
+inline constexpr u64 kMessageSendTimeoutMs = 30'000;
 
 enum class MessageComposerRequestPhase : u8 {
     queued,
@@ -26,10 +29,31 @@ enum class MessageComposerControllerError : u8 {
     draft,
     request_capacity,
     text_capacity,
-    tracker,
+    // The local row or the nonce of a send.
+    delivery,
     not_found,
     busy,
     reply_unavailable,
+};
+
+enum class MessageSendHttpDisposition : u8 { success, retry_wait, terminal_failure };
+
+enum class MessageSendCompletionKind : u8 { accepted, expired };
+
+// What confirmed a send by REST, for the send log.
+enum class MessageSendConfirmation : u8 { none, history, response };
+
+struct MessageSendCompletion {
+    u64 nonce;
+    u64 channel_id;
+    u64 api_elapsed_ms;
+    u64 gateway_elapsed_ms;
+    u16 http_status;
+    MessageSendCompletionKind kind;
+    bool http_observed;
+    bool gateway_observed;
+    bool history_observed;
+    bool response_observed;
 };
 
 struct MessageComposerRequest {
@@ -44,6 +68,7 @@ struct MessageComposerRequest {
     MessageComposerRequestPhase phase;
     bool occupied;
     u32 attachment_bytes;
+    MessageSendConfirmation confirmation;
     u64 author_id;
     u64 created_at_ms;
     u64 sticker_ids[kMessageCreateMaximumStickerCount];
@@ -57,13 +82,24 @@ struct MessageComposerRequest {
     bool suppress_embeds;
     // Sent with "tts": true (the /tts command).
     bool tts;
+    // The transport answered since the last submission.
+    bool http_observed;
+    // A local timeout failed the send and take_completion has not reported it.
+    bool expired;
     MessageForwardReference forward_reference;
+    // The message id of the Gateway echo, which removed the local row; 0 before the echo.
+    u64 message_id;
+    // When the send fails without a delivery outcome; 0 for none.
+    u64 deadline_ms;
+    // Monotonic times of the queue, the last transport answer and the Gateway echo, for the send log.
+    u64 started_at_ms;
+    u64 http_at_ms;
+    u64 gateway_at_ms;
 };
 
 struct MessageComposerSubmit {
-    // prepare_submit initializes scalar fields on every outcome; attachment
-    // elements are initialized only below attachment_count. Views borrow the
-    // request bank until its next queue/discard/completion mutation.
+    // Set by a successful prepare_submit; attachment elements below attachment_count. Views borrow the request bank
+    // until its next queue/discard/completion mutation.
     Utf8View content;
     u64 nonce;
     u64 channel_id;
@@ -78,7 +114,7 @@ struct MessageComposerSubmit {
     bool tts;
     MessageForwardReference forward_reference;
 };
-static_assert(sizeof(MessageComposerRequest) == 128);
+static_assert(sizeof(MessageComposerRequest) == 168);
 static_assert(sizeof(MessageComposerSubmit) == 904);
 
 struct MessageComposerControllerResult {
@@ -87,9 +123,7 @@ struct MessageComposerControllerResult {
     MessageComposerControllerError error;
     bool changed;
 
-    constexpr bool ok() const noexcept {
-        return error == MessageComposerControllerError::none;
-    }
+    constexpr bool ok() const noexcept { return error == MessageComposerControllerError::none; }
 };
 
 // Captures the reply target for producers whose content is stored elsewhere.
@@ -113,16 +147,14 @@ struct MessageComposerController {
     u32 request_text_wasted;
     u32 request_count;
     u32 request_sequence;
+    u64 nonce_serial;
     // The transport request stays reserved across a delivery completion or local
     // timeout. Only observing the response (or submission failure) releases it.
     u64 inflight_nonce;
-    MessageSendTracker sends;
     MessageComposerRequest requests[kMessageComposerRequestCapacity];
     u64 reply_message_id;
     u32 reply_revision;
     bool mention_reply_author;
-    u32 queued;
-    u32 compactions;
 };
 
 // Requires zero-filled request storage (a fresh committed allocation) and
@@ -138,22 +170,23 @@ MessageComposerControllerResult message_composer_controller_select_channel(
 MessageComposerControllerResult message_composer_controller_set_reply(
     MessageComposerController* controller, u64 reply_message_id,
     bool mention_reply_author = true) noexcept;
-bool message_composer_controller_reply_snapshot(
-    const MessageComposerController& controller, MessageComposerReplySnapshot* snapshot) noexcept;
+// Zero without an active channel.
+MessageComposerReplySnapshot message_composer_controller_reply_snapshot(
+    const MessageComposerController& controller) noexcept;
 // Call with server-confirmed deletion; cache absence is insufficient.
 MessageComposerControllerResult message_composer_controller_clear_reply(
     MessageComposerController* controller, u64 channel_id,
     u64 reply_message_id) noexcept;
+// reply: the target captured by message_composer_controller_reply_snapshot (null: no reply). It must still be the
+// active draft's choice, and a send of the active draft without one requires a draft without a reply.
 MessageComposerControllerResult message_composer_controller_queue_send(
     MessageComposerController* controller, bool channel_allows_send,
     u64 author_id, u64 now_unix_ms, u64 now_monotonic_ms,
-    u64 reply_message_id = 0,
+    const MessageComposerReplySnapshot* reply = nullptr,
     const ConstSlice<UploadedAttachment>& attachments = {},
     const ConstSlice<u64>& attachment_sizes = {},
     MessageComposer* source = nullptr, const ConstSlice<u64>& sticker_ids = {},
-    bool mention_reply_author = true,
-    const MessageComposerReplySnapshot* reply_snapshot = nullptr, bool suppress_embeds = false,
-    bool tts = false) noexcept;
+    bool suppress_embeds = false, bool tts = false) noexcept;
 // A complete message from outside the composer (plugin actions). The reply
 // target is explicit and independent of the active draft, which is left
 // untouched; silent sends SUPPRESS_NOTIFICATIONS. The caller checked that the
@@ -196,6 +229,11 @@ bool message_composer_controller_observe_history(MessageComposerController* cont
 MessageComposerControllerResult message_composer_controller_observe_response(
     MessageComposerController* controller, u64 nonce, const GatewayMessageEvent& message,
     u64 active_channel_id) noexcept;
+// A Gateway MESSAGE_CREATE that carries a nonce. Another channel's or author's message, a replay and a different
+// message id for an echoed send are not this send's echo and change nothing.
+MessageComposerControllerResult message_composer_controller_observe_gateway(MessageComposerController* controller,
+    u64 nonce, u64 channel_id, u64 author_id, u64 message_id, u64 now_monotonic_ms) noexcept;
+// Fails a send that has no delivery outcome at its deadline; an echoed send without a response is delivered.
 bool message_composer_controller_tick(MessageComposerController* controller,
                                       u64 now_monotonic_ms, bool* changed) noexcept;
 // Rebuilds only the selected channel's loaded outbox rows. Does not submit,
@@ -205,20 +243,15 @@ bool message_composer_controller_restore_local(MessageComposerController* contro
                                                u64 channel_id, bool* changed) noexcept;
 u64 message_composer_controller_next_wake_at(
     const MessageComposerController& controller) noexcept;
+// Reports a local timeout once, then a delivered send, which releases its request.
 bool message_composer_controller_take_completion(
     MessageComposerController* controller,
     MessageSendCompletion* completion) noexcept;
-MessageSendTracker* message_composer_controller_send_tracker(
-    MessageComposerController* controller) noexcept;
 
 // The official client's confirmation before a large @everyone/@here mention. Counts are
 // the channel member list's members (all groups) and non-offline members,
 // or the thread's member count for threads.
-enum class MessageMentionWarningPlace : u8 {
-    channel,
-    thread,
-    forum_post,
-};
+enum class MessageMentionWarningPlace : u8 { channel, thread, forum_post };
 struct MessageMentionWarningInput {
     Utf8View content;
     u32 member_count;
@@ -244,4 +277,4 @@ u32 message_mention_warning_round(u32 count) noexcept;
 u32 message_mention_warning_body(const MessageMentionWarning& warning, MessageMentionWarningPlace place,
                                  Slice<char> output) noexcept;
 
-} // namespace maicord
+}

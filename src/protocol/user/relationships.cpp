@@ -4,7 +4,6 @@
 #include "maicord/protocol/encoding/json_ids.hpp"
 #include "../encoding/json_helpers.hpp"
 #include "../encoding/json_field_lists.hpp"
-#include "maicord/protocol/http/rest_route.hpp"
 #include "maicord/core/heap_sort.hpp"
 #include "maicord/protocol/http/rest.hpp"
 #include "maicord/protocol/encoding/writer.hpp"
@@ -60,9 +59,15 @@ bool visit_user(void* opaque, JsonString name, JsonValue value) noexcept {
 bool visit_member(void* opaque, JsonString name, JsonValue value) noexcept {
     auto& parse = *static_cast<Parse*>(opaque);
     auto& record = parse.mutation.record;
+#if defined(MAICORD_TOUCH_SHELL)
+    const u32 index = protocol_detail::member_index<"id", "type", "nickname", "is_spam_request", "user_ignored",
+                                                    "is_stranger_request", "user", "since", "should_notify">(name);
+    if (index > 8) return true;
+#else
     const u32 index = protocol_detail::member_index<"id", "type", "nickname", "is_spam_request", "user_ignored",
                                                     "is_stranger_request", "user", "since">(name);
     if (index > 7) return true;
+#endif
     if (!mark(parse, &parse.seen, 1u << index)) return false;
     bool valid = true;
     switch (index) {
@@ -87,10 +92,15 @@ bool visit_member(void* opaque, JsonString name, JsonValue value) noexcept {
         valid = value.kind == JsonValueKind::object || value.kind == JsonValueKind::null_value;
         parse.user = value;
         break;
+#if defined(MAICORD_TOUCH_SHELL)
+    case 8:
+        // Only notifies: an unreadable value is no reason to drop the relationship.
+        if (!json_value_to_bool(value, &parse.mutation.should_notify)) parse.mutation.should_notify = false;
+        break;
+#endif
     default:
         // An unreadable date leaves it unknown rather than dropping the relationship.
-        if (!json_value_to_timestamp(value, &record.since_ms))
-            record.since_ms = 0;
+        if (!json_value_to_timestamp(value, &record.since_ms)) record.since_ms = 0;
         break;
     }
     if (!valid) parse.error = RelationshipsDecodeError::record;
@@ -169,16 +179,15 @@ RestMethod relationship_method(RelationshipOperation operation) noexcept {
 }
 // The friends code gives a user ID exactly to the operations on one relationship (queue in friends.cpp).
 RelationshipWriteResult write_relationship_target(RelationshipOperation operation, u64 user_id, Slice<u8> output) noexcept {
-    RouteWriter writer{};
-    route_writer_initialize(&writer, output);
-    route_write(&writer, "/api/v9/users/@me/relationships");
-    if (user_id) route_write(&writer, '/', user_id);
+    GuardedWriter writer{output};
+    writer.put("/api/v9/users/@me/relationships");
+    if (user_id) writer.put('/', user_id);
     if (operation == RelationshipOperation::ignore || operation == RelationshipOperation::unignore)
-        route_write(&writer, "/ignore");
+        writer.put("/ignore");
     if (operation == RelationshipOperation::clear_incoming || operation == RelationshipOperation::clear_hidden)
-        route_write(&writer, "?relationship_type=3");
-    if (!writer.valid) return {0, RelationshipWriteError::output_too_small};
-    return {writer.bytes, RelationshipWriteError::none};
+        writer.put("?relationship_type=3");
+    if (!writer.ok) return {0, RelationshipWriteError::output_too_small};
+    return {writer.writer.used, RelationshipWriteError::none};
 }
 RelationshipWriteResult write_relationship_body(RelationshipOperation operation, Utf8View username, Slice<u8> output) noexcept {
     ProtocolWriter writer{output, 0};
@@ -254,15 +263,13 @@ RelationshipStoreResult relationship_apply_decoded(RelationshipStore* store,
             copy_bytes(record.nickname, old->nickname, sizeof(record.nickname));
         }
         // An update without `since` keeps the known date of the same relationship.
-        if (!record.since_ms && record.type == old->type)
-            record.since_ms = old->since_ms;
+        if (!record.since_ms && record.type == old->type) record.since_ms = old->since_ms;
     }
     return relationship_store_upsert(store, record);
 }
 RelationshipsDecodeResult relationships_replace(RelationshipStore* store, Utf8View input, Slice<u32> scratch,
     Slice<RelationshipRecord> candidate, RelationshipsAdmission admission, JsonIndexedDocument* indexed) noexcept {
-    if (!valid_input(input, scratch))
-        return failure(RelationshipsDecodeError::invalid_input);
+    if (!valid_input(input, scratch)) return failure(RelationshipsDecodeError::invalid_input);
     JsonIndexedDocument document{};
     if (!scan_document(input, scratch, &document)) return failure(RelationshipsDecodeError::scan);
     // The count visit writes the table of bracket ends when the scratch holds it. The record visits then step over
@@ -301,17 +308,17 @@ RelationshipUserApplyResult relationship_users_apply(UserStore* users, ConstSlic
     for (u32 i = 0; i < snapshots.count; ++i) {
         const auto& snapshot = snapshots[i];
         if (!snapshot.id || snapshot.username_bytes > sizeof(snapshot.username) || snapshot.display_name_bytes > sizeof(snapshot.display_name) ||
-            snapshot.avatar_bytes > sizeof(snapshot.avatar)) return {UserStoreError::invalid_input, i};
+            snapshot.avatar_bytes > sizeof(snapshot.avatar)) return {UserStoreError::invalid_input};
         // The stored name stays when the snapshot has none.
         Utf8View name{};
         if (snapshot.display_name_bytes) name = {snapshot.display_name, snapshot.display_name_bytes};
         else if (const auto* old = user_store_find(*users, snapshot.id)) name = user_store_name(*users, *old);
         const auto upserted = user_store_upsert(users, snapshot.id, name, {snapshot.username, snapshot.username_bytes});
-        if (!upserted.ok()) return {upserted.error, i};
+        if (!upserted.ok()) return {upserted.error};
         if (snapshot.avatar_seen && !user_store_set_avatar(users, snapshot.id, {snapshot.avatar, snapshot.avatar_bytes}))
-            return {UserStoreError::invalid_input, i};
+            return {UserStoreError::invalid_input};
     }
-    return {UserStoreError::none, snapshots.count};
+    return {UserStoreError::none};
 }
 RelationshipUserApplyResult relationships_hydrate(UserStore* users, const JsonIndexedDocument& document) noexcept {
     struct Hydrate { const JsonIndexedDocument* document; UserStore* users; RelationshipUserApplyResult result; } context{&document, users, {}};
@@ -325,7 +332,6 @@ RelationshipUserApplyResult relationships_hydrate(UserStore* users, const JsonIn
         if (!decoded.user.id) return true;
         const auto applied = relationship_users_apply(context.users, {&decoded.user, 1});
         if (!applied.ok()) { context.result.error = applied.error; return false; }
-        ++context.result.applied;
         return true;
     }, &context);
     return context.result;

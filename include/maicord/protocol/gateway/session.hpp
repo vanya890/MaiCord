@@ -85,8 +85,6 @@ struct GatewaySession {
     u64 maximum_message_bytes;
     u32 message_bytes;
     u32 compressed_bytes;
-    u32 maximum_header_bytes;
-    u32 maximum_header_fields;
     u8 client_key[kWebSocketClientKeyBytes];
     bool transport_compressed;
     bool opened;
@@ -113,9 +111,7 @@ struct GatewaySessionEvent {
     GatewaySessionError error;
     GatewaySessionEventKind kind;
 
-    constexpr bool ok() const noexcept {
-        return kind != GatewaySessionEventKind::error;
-    }
+    constexpr bool ok() const noexcept { return kind != GatewaySessionEventKind::error; }
 };
 
 bool gateway_session_initialize(GatewaySession* session, Slice<u8> input_storage, Slice<u8> message_storage,

@@ -14,16 +14,13 @@ void test_rest() noexcept;
 void test_rest_transaction() noexcept;
 void test_tls_stream_contract() noexcept;
 void test_network_resolver() noexcept;
-void test_network_worker() noexcept;
 void test_network_worker_cancel_drain() noexcept;
 
 namespace {
 u32 g_failures = 0;
 } // namespace
 
-void expect(bool condition, const char* name) noexcept {
-    test_check(&g_failures, condition, name);
-}
+void expect(bool condition, const char* name) noexcept { test_check(&g_failures, condition, name); }
 } // namespace maicord
 
 MAICORD_TEST_ENTRY(maicord_transport_entry) {
@@ -35,7 +32,6 @@ MAICORD_TEST_ENTRY(maicord_transport_entry) {
     test_rest_transaction();
     test_tls_stream_contract();
     test_network_resolver();
-    test_network_worker();
     test_network_worker_cancel_drain();
     test_exit(g_failures, "transport");
 }

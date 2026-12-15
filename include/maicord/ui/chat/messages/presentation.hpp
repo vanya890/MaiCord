@@ -32,6 +32,8 @@ struct MessageMediaCommand {
     bool search_result;
     // Non-zero: the rectangle covers a centred square tile (search media grid);
     // the renderer masks the media to that tile with this corner radius (DIP).
+    // With cover on the touch shell (kMessageMediaCoverTiles: a search card's
+    // picture), the rectangle itself is the tile.
     u8 tile_radius;
     // MessageMediaObscure: spoiler/explicit previews draw blurred.
     u8 obscure;
@@ -45,6 +47,11 @@ struct MessageMediaCommand {
     bool open_link;
 };
 static_assert(sizeof(MessageMediaCommand) == 80, "Keep media commands compact: they fill a per-frame scratch array.");
+#if defined(MAICORD_TOUCH_SHELL)
+inline constexpr bool kMessageMediaCoverTiles = true;
+#else
+inline constexpr bool kMessageMediaCoverTiles = false;
+#endif
 
 struct MessageMediaCommandStream {
     Slice<MessageMediaCommand> storage;
@@ -56,19 +63,9 @@ struct MessageMediaCommandStream {
 UiRect message_media_picture_rectangle(const MessageMediaCommand&, u32 width, u32 height,
                                       bool playing_embed) noexcept;
 
-struct MessagePresentationResult {
-    u32 geometry_quads;
-    u32 media_commands;
-};
-
-bool message_media_command_stream_initialize(
-    MessageMediaCommandStream* stream,
-    Slice<MessageMediaCommand> storage) noexcept;
 // `text` (the scene's text presentation, optional) adds the boxes of framed
-// code blocks.
-bool message_presentation_build(
-    const MessageScene& scene, const Theme& theme, PaintStream* paint,
-    MessageMediaCommandStream* media,
-    MessagePresentationResult* result, const MessageTextPresentation* text = nullptr) noexcept;
+// code blocks. A failed build (false) adds no paint commands.
+bool message_presentation_build(const MessageScene& scene, const Theme& theme, PaintStream* paint,
+                                MessageMediaCommandStream* media, const MessageTextPresentation* text = nullptr) noexcept;
 
 } // namespace maicord

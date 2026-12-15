@@ -21,8 +21,6 @@ struct LocalVideoPosterReader {
     void* context;
     u8* scratch; // kLocalVideoPosterScratchBytes
     u64 budget;  // bytes this poster may still read
-    u64 bytes_read;
-    u32 reads;
 };
 
 enum class LocalVideoPosterStep : u8 {
@@ -41,4 +39,4 @@ bool local_video_poster_service(ProgressiveSource* source, LocalVideoPosterReade
 // so a GPU decoder can be configured over the sparse source.
 LocalVideoPosterStep local_video_poster_prepare(ProgressiveSource* source, LocalVideoPosterReader* reader) noexcept;
 
-} // namespace maicord
+}

@@ -52,9 +52,8 @@ enum class MemberMedia : u8 {
     decoration_still
 };
 // MemberMedia::avatar resolves only a per-guild avatar (its own URL identity).
-// visible_only false also resolves rows outside the viewport.
-bool member_media_resolve(const MemberListScene& scene, u32 index, MemberMedia layer,
-                          ProfileMedia* output, bool visible_only = true) noexcept;
+// Rows outside the viewport resolve nothing.
+bool member_media_resolve(const MemberListScene& scene, u32 index, MemberMedia layer, ProfileMedia* output) noexcept;
 // A visible member row without a guild avatar draws the shared user-avatar
 // identity, requested and cached like message authors.
 bool member_plain_avatar_resolve(const MemberListScene& scene, u32 index, AvatarMedia* output) noexcept;
@@ -74,11 +73,13 @@ struct MemberMediaPlacement {
     UiRect rectangle, clip;
     bool circular;
 };
-// member_media_resolve without the URL, through the scene cache (a scene with a source always has one).
-bool member_media_place(const MemberListScene& scene, u32 index, MemberMedia layer,
-                        MemberMediaPlacement* output) noexcept;
+// Every member_media_resolve layer without URLs, from one cache look-up: bit l of the result is output[l]. `stamp`
+// is member_media_scene_stamp of the scene.
+u32 member_media_place(const MemberListScene& scene, u64 stamp, u32 index,
+                       MemberMediaPlacement (&output)[kMemberMediaLayerCount]) noexcept;
 // member_plain_avatar_resolve without the hash, through the scene cache.
-bool member_plain_avatar_place(const MemberListScene& scene, u32 index, MemberMediaPlacement* output) noexcept;
+bool member_plain_avatar_place(const MemberListScene& scene, u64 stamp, u32 index,
+                               MemberMediaPlacement* output) noexcept;
 bool profile_effect_media_resolve(const ProfileScene& scene, u32 index, u64 now_ms,
                                   ProfileMedia* output) noexcept;
 } // namespace maicord

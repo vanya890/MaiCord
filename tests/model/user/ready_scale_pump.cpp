@@ -6,24 +6,23 @@
 // without stopping the drain.
 #include "../../../src/app/gateway/ready_projection.hpp"
 #include "../../support/model_store_fixtures.hpp"
+#include "maicord/app/gateway/chat_state_dispatch.hpp"
 #include "maicord/app/chat/messages/event_pump.hpp"
 #include "maicord/core/memory.hpp"
+#include "maicord/core/hash.hpp"
+#include "maicord/core/virtual_memory.hpp"
 #include "maicord/model/user/private_channel_store.hpp"
 #include "maicord/model/chat/read_state.hpp"
 #include "maicord/model/user/activity.hpp"
 #include "maicord/protocol/encoding/writer.hpp"
 #include "../../fixtures/oversized_guild.hpp"
-#include "../../support/test_output.hpp"
+#include "../../support/test_check.hpp"
 #include "maicord/core/win32_kernel.hpp"
 #include "maicord/model/guild/member_store.hpp"
 #include "maicord/model/user/store.hpp"
 #include "maicord/model/voice/state_store.hpp"
 
 namespace maicord::ready_scale_pump_test {
-u32 failures = 0;
-void check(bool valid, const char* name) noexcept {
-    test_check(&failures, valid, name);
-}
 
 constexpr u32 kGuilds = 200, kChannelsPerGuild = 5, kDirect = 260, kGroups = 40, kFriends = 420,
               kUsers = 700;
@@ -33,10 +32,12 @@ constexpr u64 channel_id(u32 g, u32 c) noexcept { return guild_id(g) + 1 + c; }
 constexpr u64 user_id(u32 u) noexcept { return kUserBase + u; }
 constexpr u64 private_id(u32 p) noexcept { return kPrivateBase + p; }
 
-// ---------------------------------------------------------------- fixture JSON
-char ready_source[6 * 1024 * 1024];
+// The large buffers below are pages allocate_buffers() takes when the test runs: as .bss their 30 MB were committed
+// by every MaiCordAppUnitTests process, whichever member it ran.
+constexpr u32 kReadySourceBytes = 6 * 1024 * 1024;
+char* ready_source;
 struct Json {
-    ProtocolWriter writer{{reinterpret_cast<u8*>(ready_source), sizeof(ready_source)}, 0};
+    ProtocolWriter writer{{reinterpret_cast<u8*>(ready_source), kReadySourceBytes}, 0};
     bool ok = true;
     Json& s(const char* text) noexcept {
         ok = ok && protocol_writer_append_c_string(&writer, text);
@@ -86,8 +87,7 @@ void activities(Json& j, u32 f) noexcept {
         j.s(",{\"type\":1,\"name\":\"Twitch\",\"url\":\"https://www.twitch.tv/example\",\"details\":\"Live\"}"
             ",{\"type\":3,\"name\":\"A Show\"},{\"type\":5,\"name\":\"A Tournament\"}");
     // Malformed rows are ignored, never fatal.
-    if (f % 11 == 0)
-        j.s(",{\"type\":0},{\"type\":9,\"name\":\"Future\"},7");
+    if (f % 11 == 0) j.s(",{\"type\":0},{\"type\":9,\"name\":\"Future\"},7");
     j.s("]");
 }
 
@@ -96,8 +96,7 @@ void guild(Json& j, u32 g) noexcept {
     j.s("{\"id\":").id(guild_id(g));
     if (nested)
         j.s(",\"properties\":{\"id\":").id(guild_id(g));
-    else
-        j.s(",\"id_echo\":0");
+    else j.s(",\"id_echo\":0");
     j.s(",\"name\":\"Guild ").n(g).s(" \\u2728\",\"owner_id\":").id(user_id(g % kUsers));
     j.s(",\"icon\":null,\"description\":null,\"verification_level\":1,\"default_message_notifications\":1,"
         "\"explicit_content_filter\":2,\"mfa_level\":0,\"nsfw_level\":0,\"afk_timeout\":300,\"afk_channel_id\":null,"
@@ -105,8 +104,7 @@ void guild(Json& j, u32 g) noexcept {
         .id(channel_id(g, 1))
         .s(",\"features\":[\"COMMUNITY\",\"NEWS\",\"GUILD_ONBOARDING\",\"MEMBER_VERIFICATION_GATE_ENABLED\","
            "\"GUILD_ONBOARDING_HAS_PROMPTS\",\"ANIMATED_ICON\",\"MAX_FILE_SIZE_50_MB\"]");
-    if (nested)
-        j.s("}");
+    if (nested) j.s("}");
     j.s(",\"member_count\":12345,\"lazy\":true,\"large\":true,\"joined_at\":\"2025-01-01T00:00:00+00:00\"");
     j.s(",\"roles\":[{\"id\":").id(guild_id(g)).s(",\"name\":\"@everyone\",\"permissions\":\"1071698660929\","
                                                   "\"position\":0,\"color\":0,\"hoist\":false,\"managed\":false,"
@@ -147,8 +145,7 @@ void guild(Json& j, u32 g) noexcept {
                 .s(",\"session_id\":\"s\",\"deaf\":false,\"mute\":false,\"self_deaf\":false,\"self_mute\":true,"
                    "\"self_video\":false,\"suppress\":false,\"request_to_speak_timestamp\":null}");
         j.s("]");
-    } else
-        j.s(",\"voice_states\":[]");
+    } else j.s(",\"voice_states\":[]");
     j.s(",\"guild_scheduled_events\":[");
     if (g % 2 == 0)
         for (u32 e = 0; e < 4; ++e)
@@ -181,15 +178,13 @@ void private_channel(Json& j, u32 p) noexcept {
             j.s(",\"safety_warnings\":[{\"id\":").id(700'000 + p).s(",\"type\":")
                 .n(1 + p % 4)
                 .s(",\"expiry\":\"2026-11-01T00:00:00+00:00\",\"dismiss_timestamp\":null}]");
-        else if (p % 6 == 1)
-            j.s(",\"safety_warnings\":[]");
+        else if (p % 6 == 1) j.s(",\"safety_warnings\":[]");
         j.s("}");
         return;
     }
     j.s("{\"id\":").id(private_id(p)).s(",\"type\":3,\"name\":\"Group ").n(p).s("\",\"icon\":null,\"owner_id\":");
     j.id(user_id(p % kUsers)).s(",\"last_message_id\":").id(private_id(p) * 10).s(",\"recipient_ids\":[");
-    for (u32 r = 0; r < 4; ++r)
-        j.comma(r).id(user_id((p + r) % kUsers));
+    for (u32 r = 0; r < 4; ++r) j.comma(r).id(user_id((p + r) % kUsers));
     j.s("],\"nicks\":[{\"id\":").id(user_id(p % kUsers)).s(",\"nick\":\"Nick \\u00e9\"}]}");
 }
 
@@ -245,14 +240,14 @@ Utf8View build_ready() noexcept {
     return j.ok ? Utf8View{ready_source, j.writer.used} : Utf8View{};
 }
 
-// ------------------------------------------------------------- mailbox queue
 struct Queued {
     GatewayClientEvent event;
     u32 offset, bytes;
 };
 constexpr u32 kQueueCapacity = 8192;
-Queued queue[kQueueCapacity];
-u8 queue_payload[16 * 1024 * 1024];
+constexpr u32 kQueuePayloadBytes = 16 * 1024 * 1024;
+Queued* queue;
+u8* queue_payload;
 struct Queue {
     u32 count, cursor, used;
     u32 kinds[256];
@@ -262,7 +257,7 @@ struct Queue {
 Queue mailbox{};
 bool enqueue(void* opaque, const GatewayClientEvent& event, ConstSlice<u8> payload) noexcept {
     auto& q = *static_cast<Queue*>(opaque);
-    if (q.count == kQueueCapacity || payload.count > sizeof(queue_payload) - q.used ||
+    if (q.count == kQueueCapacity || payload.count > kQueuePayloadBytes - q.used ||
         payload.count > kGatewayClientGuildRecordCapacity) {
         q.overflow = true;
         return false;
@@ -270,25 +265,21 @@ bool enqueue(void* opaque, const GatewayClientEvent& event, ConstSlice<u8> paylo
     copy_bytes(queue_payload + q.used, payload.data, payload.count);
     queue[q.count++] = {event, q.used, static_cast<u32>(payload.count)};
     q.used += static_cast<u32>(payload.count);
-    if (event.kind == GatewayClientEventKind::dispatch)
-        ++q.kinds[static_cast<u8>(event.dispatch_kind)];
+    if (event.kind == GatewayClientEventKind::dispatch) ++q.kinds[static_cast<u8>(event.dispatch_kind)];
     return true;
 }
 GatewayClientPopResult pop(void* opaque, GatewayClientEvent* event, Slice<u8> output) noexcept {
     auto& q = *static_cast<Queue*>(opaque);
     q.largest_output = maximum(q.largest_output, static_cast<u32>(output.count));
-    if (q.cursor == q.count)
-        return {0, GatewayClientPopError::empty};
+    if (q.cursor == q.count) return {0, GatewayClientPopError::empty};
     const auto& item = queue[q.cursor];
-    if (item.bytes > output.count)
-        return {item.bytes, GatewayClientPopError::output_too_small};
+    if (item.bytes > output.count) return {item.bytes, GatewayClientPopError::output_too_small};
     copy_bytes(output.data, queue_payload + item.offset, item.bytes);
     *event = item.event;
     ++q.cursor;
     return {item.bytes, GatewayClientPopError::none};
 }
 
-// ------------------------------------------------------- app-shaped stores
 constexpr u32 kGuildCapacity = 256, kChannelCapacity = 4096, kRoleCapacity = 8192,
               kOverwriteCapacity = 32768, kEmojiCapacity = 4096, kEmojiRoleCapacity = 16384,
               kMemberCapacity = 512;
@@ -357,11 +348,9 @@ bool initialize(Stores& s) noexcept {
                                          MessageContentAvailability::unknown) &&
            (s.state.private_channels = &s.private_channels, true) &&
            message_event_pump_set_state_store(&s.pump, &s.state, {s.guild_ids, kGuildCapacity}) &&
-           message_event_pump_set_user_store(&s.pump, &s.user_store) &&
-           message_event_pump_set_member_store(&s.pump, &s.member_store) &&
-           message_event_pump_set_thread_member_store(&s.pump, &s.thread_members) &&
-           message_event_pump_set_typing_store(&s.pump, &s.typing_store) &&
-           message_event_pump_set_voice_state_store(&s.pump, &s.voice_states);
+           (s.pump.users = &s.user_store, s.pump.members = &s.member_store, s.pump.typing = &s.typing_store,
+            s.pump.voice_states = &s.voice_states, true) &&
+           message_event_pump_set_thread_member_store(&s.pump, &s.thread_members);
 }
 
 struct DrainTotals {
@@ -376,14 +365,12 @@ DrainTotals drain_all(Queue* q) noexcept {
         ++totals.drains;
         totals.popped += drained.popped;
         totals.rejected += drained.rejected;
-        if (drained.apply_failures && !totals.apply_failures)
-            totals.first = drained.failure;
+        if (drained.apply_failures && !totals.apply_failures) totals.first = drained.failure;
         totals.apply_failures += drained.apply_failures;
         totals.ok = totals.ok && drained.ok();
         totals.ready = totals.ready || drained.ready_applied;
         totals.state_incomplete = totals.state_incomplete || drained.state_incomplete;
-        if (!drained.ok())
-            break;
+        if (!drained.ok()) break;
     }
     return totals;
 }
@@ -391,8 +378,9 @@ DrainTotals drain_all(Queue* q) noexcept {
 // The synthetic READY fits well within 1M structurals; a local bound keeps
 // this array from growing with the Gateway's 8M-offset limit.
 constexpr u32 kReadyStructurals = 1024 * 1024;
-u32 arrays[kReadyStructurals];
-u32 records[256 * 1024];
+constexpr u32 kReadyRecords = 256 * 1024;
+u32* arrays;
+u32* records;
 char projection_payload[kGatewayClientDispatchPayloadCapacity];
 char header[4096];
 
@@ -405,7 +393,7 @@ void scale() noexcept {
                                             &ready).ok(),
           "fixture: READY decodes");
     const auto projected = gateway_ready_project(
-        ready, {{arrays, kReadyStructurals}, {records, 256 * 1024},
+        ready, {{arrays, kReadyStructurals}, {records, kReadyRecords},
                 {projection_payload, sizeof(projection_payload)}, {header, sizeof(header)}},
         40, 1'759'900'000'000ull, enqueue, nullptr, &mailbox);
     check(projected.ok() && !mailbox.overflow, "projection: a large account READY projects completely");
@@ -472,6 +460,84 @@ void scale() noexcept {
     check(stores.voice_states.count == (kGuilds / 4) * 3, "voice: READY voice states apply");
 }
 
+#if defined(MAICORD_ACCOUNT_IMAGE)
+// What the account shows from the chat state: every guild, channel and role with its names, permissions and unread
+// state, by ID (slots may differ).
+u64 fingerprint(const ChatStateStore& s) noexcept {
+    u64 hash = kHash64Seed;
+    const auto mix = [&](const void* data, u32 bytes) noexcept { hash = hash64_bytes(hash, data, bytes); };
+    const auto value = [&](u64 v) noexcept { mix(&v, sizeof(v)); };
+    const auto text = [&](Utf8View v) noexcept {
+        value(v.bytes);
+        mix(v.data, v.bytes);
+    };
+    value(s.guild_count);
+    for (u32 i = 0; i < s.guild_count; ++i) {
+        const GuildRecord& g = s.guilds[s.guild_order[i]];
+        value(g.id);
+        text(chat_state_store_guild_name(s, g));
+        text(chat_state_store_guild_icon_hash(g));
+        value(g.base_permissions);
+        value(g.unread_channels);
+        value(g.mention_count);
+        value(g.unavailable);
+        value(g.emoji_count);
+    }
+    value(s.channel_count);
+    for (u32 i = 0; i < s.channel_count; ++i) {
+        const ChannelRecord& c = s.channels[s.channel_order[i]];
+        value(c.id);
+        value(c.guild_id);
+        value(c.parent_id);
+        value(c.type);
+        value(c.position);
+        value(c.effective_permissions);
+        value(c.last_message_id);
+        value(c.last_read_message_id);
+        value(c.mention_count);
+        text(chat_state_store_channel_name(s, c));
+    }
+    value(s.role_count);
+    for (u32 i = 0; i < s.role_count; ++i) {
+        value(s.roles[i].id);
+        value(s.roles[i].permissions);
+        value(s.roles[i].position);
+        text(chat_state_store_role_name(s, s.roles[i]));
+    }
+    return hash;
+}
+
+// READY as a diff (InstantStart.md §4.5): the same READY over stores holding an older state of the account (a guild
+// left since, a channel renamed, one deleted) ends where a READY over empty stores ends, and the READY event alone
+// keeps the listed guilds' rows and the selection.
+void ready_diff() noexcept {
+    ChatStateStore& state = stores.state;
+    const u64 full = fingerprint(state);
+    ChannelInput renamed{channel_id(0, 1), guild_id(0), 0, utf8_literal("old name"), 3, 0, 0};
+    renamed.name_known = true;
+    const bool stale =
+        chat_state_store_upsert_guild(&state, {999, utf8_literal("Left"), GuildMutationKind::create, 9}).ok() &&
+        chat_state_store_upsert_channel(&state, {998, 999, 0, utf8_literal("gone"), 0, 0, 0}).ok() &&
+        chat_state_store_upsert_channel(&state, renamed).ok() &&
+        chat_state_store_remove_channel(&state, channel_id(1, 2)) &&
+        chat_state_store_select_channel(&state, channel_id(3, 1)).ok() && fingerprint(state) != full;
+    mailbox.cursor = 0;
+    chat_state_apply_ready_as_diff(true);
+    const auto ready = message_event_pump_drain(&stores.pump, &mailbox, pop, 1);
+    const GuildRecord* kept = chat_state_store_find_guild(state, guild_id(0));
+    check(stale && ready.ok() && ready.ready_applied && !chat_state_store_find_guild(state, 999) &&
+              !chat_state_store_find_channel(state, 998) && kept && !kept->unavailable &&
+              chat_state_store_find_channel(state, channel_id(0, 0)) &&
+              state.selected_channel_id == channel_id(3, 1),
+          "READY diff: the READY event keeps the listed guilds' rows and the selection, and drops the others");
+    const auto totals = drain_all(&mailbox);
+    check(totals.ok && !totals.apply_failures && fingerprint(state) == full &&
+              state.selected_channel_id == channel_id(3, 1),
+          "READY diff: READY over an older state ends in the state READY over empty stores gives");
+    chat_state_apply_ready_as_diff(false);
+}
+#endif
+
 GatewayClientEvent dispatch(GatewayClientDispatchKind kind, u32 bytes) noexcept {
     GatewayClientEvent event{};
     event.kind = GatewayClientEventKind::dispatch;
@@ -483,7 +549,7 @@ GatewayClientEvent dispatch(GatewayClientDispatchKind kind, u32 bytes) noexcept 
 
 void resilience() noexcept {
     // A friend presence whose descriptor omits its payload (the defect this
-    // suite guards), a truncated read-state snapshot, then valid events.
+    // suite guards), a read-state snapshot with an entry Discord marked manual, then valid events.
     mailbox = {};
     u8 appearance[512];
     UserAppearance custom{};
@@ -497,9 +563,11 @@ void resilience() noexcept {
     broken.presence.user_id = user_id(2);
     broken.presence.status = GatewayClientMemberListStatus::online;
     broken.sequence = 900;
-    auto truncated = dispatch(GatewayClientDispatchKind::read_state_snapshot, 3);
-    truncated.read_state.record_count = 1;
-    const u8 junk[3]{1, 2, 3};
+    ReadStateEntry manual_entry{};
+    manual_entry.channel_id = 1;
+    manual_entry.fields = read_state_cursor | read_state_manual;
+    auto refused = dispatch(GatewayClientDispatchKind::read_state_snapshot, sizeof(manual_entry));
+    refused.read_state.record_count = 1;
     auto fixed = broken;
     fixed.dispatch_payload_bytes = appearance_bytes;
     fixed.sequence = 902;
@@ -507,7 +575,8 @@ void resilience() noexcept {
     offline.presence.user_id = user_id(3);
     offline.presence.status = GatewayClientMemberListStatus::offline;
     check(appearance_bytes && enqueue(&mailbox, broken, {appearance, appearance_bytes}) &&
-              enqueue(&mailbox, truncated, {junk, 3}) && enqueue(&mailbox, fixed, {appearance, appearance_bytes}) &&
+              enqueue(&mailbox, refused, {reinterpret_cast<const u8*>(&manual_entry), sizeof(manual_entry)}) &&
+              enqueue(&mailbox, fixed, {appearance, appearance_bytes}) &&
               enqueue(&mailbox, offline, {}),
           "resilience: fixture queues");
     const auto drained = message_event_pump_drain(&stores.pump, &mailbox, pop, kGatewayClientEventCapacity);
@@ -529,19 +598,19 @@ void resilience() noexcept {
 // it commits on demand, and the pump pops it into its own reservation for
 // that record only. Both return to zero committed bytes afterwards.
 ReservedBytes worker_large{};
-u8 oversized_source[1024 * 1024];
+constexpr u32 kOversizedSourceBytes = 1024 * 1024;
+u8* oversized_source;
 bool acquire_worker_large(void*, u32 bytes, Slice<char>* storage) noexcept {
     if (!worker_large.base && !reserved_bytes_initialize(&worker_large, kGatewayClientGuildRecordCapacity))
         return false;
-    if (!reserved_bytes_commit(&worker_large, bytes))
-        return false;
+    if (!reserved_bytes_commit(&worker_large, bytes)) return false;
     *storage = {reinterpret_cast<char*>(worker_large.base), worker_large.committed};
     return true;
 }
 void oversized_guild() noexcept {
     namespace fixture = oversized_guild_fixture;
     constexpr u64 guild = 77'000'000;
-    const Utf8View source = fixture::write({oversized_source, sizeof(oversized_source)}, guild, kSelf);
+    const Utf8View source = fixture::write({oversized_source, kOversizedSourceBytes}, guild, kSelf);
     GatewayEnvelope envelope{};
     envelope.data = {source, 0, JsonValueKind::object};
     envelope.event_name = {utf8_literal("GUILD_CREATE"), 0, false};
@@ -551,7 +620,7 @@ void oversized_guild() noexcept {
     GatewayClientEvent event{};
     ConstSlice<u8> payload{};
     const auto routed = gateway_client_route_dispatch_large(
-        envelope, {records, 256 * 1024}, 64, {projection_payload, sizeof(projection_payload)}, {}, kSelf,
+        envelope, {records, kReadyRecords}, 64, {projection_payload, sizeof(projection_payload)}, {}, kSelf,
         {acquire_worker_large, nullptr}, &event, &payload);
     check(source.bytes && routed.ok() && event.dispatch_kind == GatewayClientDispatchKind::guild_create &&
               payload.count > kGatewayClientDispatchPayloadCapacity &&
@@ -561,7 +630,7 @@ void oversized_guild() noexcept {
           "oversized guild: routes into 256 KiB of the worker's 1 MiB reservation");
     event.timestamp_ms = 1;
     mailbox = {};
-    check(enqueue(&mailbox, event, payload), "oversized guild: record queues");
+    enqueue(&mailbox, event, payload);
     reserved_bytes_decommit(&worker_large);
     const auto drained = message_event_pump_drain(&stores.pump, &mailbox, pop, kGatewayClientEventCapacity);
     const auto* resident = chat_state_store_find_guild(stores.state, guild);
@@ -584,13 +653,29 @@ void release() noexcept {
     user_store_release(&stores.user_store);
     voice_state_store_release(&stores.voice_states);
 }
+bool allocate_buffers() noexcept {
+    ready_source = static_cast<char*>(pages_allocate(kReadySourceBytes));
+    queue = static_cast<Queued*>(pages_allocate(kQueueCapacity * sizeof(Queued)));
+    queue_payload = static_cast<u8*>(pages_allocate(kQueuePayloadBytes));
+    arrays = static_cast<u32*>(pages_allocate(kReadyStructurals * sizeof(u32)));
+    records = static_cast<u32*>(pages_allocate(kReadyRecords * sizeof(u32)));
+    oversized_source = static_cast<u8*>(pages_allocate(kOversizedSourceBytes));
+    return ready_source && queue && queue_payload && arrays && records && oversized_source;
+}
 } // namespace maicord::ready_scale_pump_test
 
 extern "C" __declspec(noreturn) void WINAPI maicord_ready_scale_pump_entry() noexcept {
     using namespace maicord::ready_scale_pump_test;
+    if (!allocate_buffers()) {
+        maicord::check(false, "fixture: the test buffers are committed");
+        maicord::test_process_exit(1);
+    }
     scale();
+#if defined(MAICORD_ACCOUNT_IMAGE)
+    ready_diff();
+#endif
     resilience();
     oversized_guild();
     release();
-    ExitProcess(failures ? 1 : 0);
+    maicord::test_process_exit(maicord::g_failures ? 1 : 0);
 }

@@ -21,11 +21,7 @@ inline constexpr u16 kForumPostDefaultArchiveDuration = 4320;
 inline constexpr u32 kForumRequireTagFlag = 1u << 4;
 inline constexpr u64 kForumPostRouteId = 0x464f52554d504f53ull;
 
-enum class ForumPostOperation : u8 {
-    parent_metadata,
-    create,
-    attachment_url
-};
+enum class ForumPostOperation : u8 { parent_metadata, create, attachment_url };
 struct ForumPostRequest {
     u64 parent_id, guild_id;
     Utf8View title, content;
@@ -39,21 +35,11 @@ struct ForumPostRequest {
     u64 upload_bytes;
     u32 upload_id, upload_reserved;
 };
-enum class ForumPostError : u8 {
-    none,
-    input,
-    capacity,
-    json,
-    duplicate,
-    identity,
-    field
-};
+enum class ForumPostError : u8 { none, input, capacity, json, duplicate, identity, field };
 struct ForumPostResult {
     u32 bytes;
     ForumPostError error;
-    constexpr bool ok() const noexcept {
-        return error == ForumPostError::none;
-    }
+    constexpr bool ok() const noexcept { return error == ForumPostError::none; }
 };
 struct ForumTagSnapshot {
     u64 id;
@@ -65,12 +51,11 @@ struct ForumTagSnapshot {
 enum ForumParentField : u8 {
     forum_parent_flags = 1,
     forum_parent_tags = 2,
-    forum_parent_default_archive_duration = 4,
     // Post list defaults: sort 0 latest activity / 1 creation date; layout
     // 0 not set / 1 list / 2 gallery; tag setting 0 match_some / 1 match_all.
-    forum_parent_default_sort_order = 8,
-    forum_parent_default_forum_layout = 16,
-    forum_parent_default_tag_setting = 32,
+    forum_parent_default_sort_order = 4,
+    forum_parent_default_forum_layout = 8,
+    forum_parent_default_tag_setting = 16,
 };
 // Absent flags/tag inventory stay unknown and cannot authorize creation.
 // An absent default auto-archive duration falls back to 4320 minutes.
@@ -122,12 +107,9 @@ ForumPostResult forum_parent_decode(Utf8View, const ForumPostRequest&, Slice<u32
                                     ForumParentSnapshot*) noexcept;
 ForumPostResult forum_post_decode(Utf8View, const ForumPostRequest&, u64 self_user_id,
                                   Slice<u32> structural_scratch, ForumPostSnapshot*) noexcept;
-// Scratch and output must be separate caller-provided banks, disjoint from input
-// and structural scratch. Output changes only after the whole response validates.
+// Output must be disjoint from input and structural scratch; its contents are undefined after a failure.
 ForumPostResult forum_post_media_decode(Utf8View, const ForumPostRequest&, u64 self_user_id,
-                                        Slice<u32> structural_scratch,
-                                        ForumPostMediaSnapshot* transaction_scratch,
-                                        ForumPostMediaSnapshot* output) noexcept;
+                                        Slice<u32> structural_scratch, ForumPostMediaSnapshot* output) noexcept;
 GatewayMessageAttachment forum_post_attachment_view(const ForumPostMediaSnapshot&, u32 index) noexcept;
 // Checks the selection against the tag inventory, REQUIRE_TAG and moderated tags. The host
 // passes a freshly resolved MANAGE_THREADS permission.

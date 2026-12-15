@@ -2,7 +2,7 @@
 #include "maicord/core/memory.hpp"
 #include "maicord/core/scratch_pages.hpp"
 
-#include "maicord/core/win32_kernel.hpp"
+#include "maicord/os/thread.hpp"
 #include "maicord/sys/speech.hpp"
 
 namespace maicord {
@@ -13,13 +13,10 @@ constexpr u32 kSpeechMaximumChars = 4096;
 } // namespace
 
 static bool speech_available(Speech* speech) noexcept {
-    if (speech->voice)
-        return true;
-    if (speech->attempted)
-        return false;
+    if (speech->voice) return true;
+    if (speech->attempted) return false;
     speech->attempted = true;
-    const HRESULT apartment = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    speech->initialized = SUCCEEDED(apartment);
+    thread_com_enter_ui();
     void* voice = nullptr;
     if (FAILED(CoCreateInstance(kSpVoiceClass, nullptr, CLSCTX_INPROC_SERVER, kSpVoiceInterface, &voice)) || !voice)
         return false;
@@ -31,8 +28,7 @@ static bool speech_available(Speech* speech) noexcept {
 }
 
 bool speech_speak(Speech* speech, Utf8View text, i32 rate) noexcept {
-    if (!text.data || !text.bytes || !speech_available(speech))
-        return false;
+    if (!text.bytes || !speech_available(speech)) return false;
     rate = rate < -10 ? -10 : rate > 10 ? 10 : rate;
     if (rate != speech->rate) {
         const i32 adjusted = speech->base + rate;
@@ -41,16 +37,14 @@ bool speech_speak(Speech* speech, Utf8View text, i32 rate) noexcept {
     }
     wchar_t* wide = static_cast<wchar_t*>(
         commit_pages((kSpeechMaximumChars + 1) * sizeof(wchar_t)));
-    if (!wide)
-        return false;
+    if (!wide) return false;
     // Over-long messages are cut at a code point boundary the converter accepts.
     u32 bytes = text.bytes;
     int count = 0;
     while (bytes && (count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data, static_cast<int>(bytes),
                                                  wide, static_cast<int>(kSpeechMaximumChars))) <= 0) {
         bytes = bytes > kSpeechMaximumChars ? kSpeechMaximumChars : bytes - 1;
-        while (bytes && (static_cast<u8>(text.data[bytes]) & 0xC0) == 0x80)
-            --bytes;
+        while (bytes && (static_cast<u8>(text.data[bytes]) & 0xC0) == 0x80) --bytes;
     }
     bool spoken = false;
     if (count > 0) {
@@ -67,8 +61,6 @@ void speech_release(Speech* speech) noexcept {
         voice->Speak(nullptr, SPF_PURGEBEFORESPEAK, nullptr);
         voice->Release();
     }
-    if (speech->initialized)
-        CoUninitialize();
     reset_value(speech);
 }
 } // namespace maicord

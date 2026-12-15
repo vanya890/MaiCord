@@ -1,6 +1,5 @@
 #pragma once
 
-
 #include "maicord/app/chat/messages/timeline.hpp"
 #include "maicord/core/stable_storage.hpp"
 #include "maicord/ui/chat/messages/rich_layout.hpp"
@@ -23,15 +22,16 @@ struct UiPollProjection;
 struct UiPollState;
 struct UiResolvedThemeStyles;
 // Borrowed from the host's lazy poll owner. No storage is acquired for ordinary
-// messages; Search and timeline retain their own local message authority.
+// messages; Search and timeline retain their own local message authority. Both hosts set the store, the measure
+// cache and project_state, which fills the state of a poll the host can act on and else returns false.
 struct MessageScenePollBinding {
-    const MessagePollStore* store{};
-    UiTextMeasureCache* measure{};
-    u64 now_ms{};
-    u16 backend_revision{};
-    bool can_vote{}, can_view_voters{};
-    bool (*project_state)(void*, u64 message_id, Slice<UiPollAnswer>, UiPollState*) noexcept = nullptr;
-    void* context{};
+    const MessagePollStore* store;
+    UiTextMeasureCache* measure;
+    u64 now_ms;
+    u16 backend_revision;
+    bool can_vote, can_view_voters;
+    bool (*project_state)(void*, u64 message_id, Slice<UiPollAnswer>, UiPollState*) noexcept;
+    void* context;
 };
 
 // Peak jump-highlight tint over the accent token.
@@ -46,14 +46,7 @@ inline constexpr u32 kMessageSceneWidgetsPerContent =
     kMessageSceneBaseWidgetsPerRow + kGatewayMessageReactionMaximum + kMessageRichItemMaximum + 1u;
 inline constexpr u32 kMessageSceneWidgetsPerRow = 2u * kMessageSceneWidgetsPerContent;
 
-enum class MessageSceneError : u8 {
-    none,
-    invalid_input,
-    capacity,
-    model,
-    widget,
-    layout,
-};
+enum class MessageSceneError : u8 { none, invalid_input, capacity, model, widget, layout };
 
 struct MessageSceneResult {
     MessageSceneError error;
@@ -65,18 +58,14 @@ struct MessageSceneResult {
     bool scroll_only;
     float scroll_shift;
 
-    constexpr bool ok() const noexcept {
-        return error == MessageSceneError::none;
-    }
+    constexpr bool ok() const noexcept { return error == MessageSceneError::none; }
 };
 
-using MessageSceneRichLayout = MessageRichLayout;
 using MessageSceneRichItemKind = MessageRichItemKind;
-using MessageSceneRichItemLayout = MessageRichItemLayout;
 
 struct MessageSceneRowWidget {
     MessageHandle message;
-    // Scalars, handles and the group layout lead (188 bytes); the per-item arrays of rich rows follow.
+    // Scalars, handles and the group layout lead (196 bytes); the reaction widths and item layout follow.
     u64 message_id;
     u64 rich_signature;
     u64 component_structure;
@@ -99,6 +88,12 @@ struct MessageSceneRowWidget {
     bool rich_layout_measured;
     bool text_measured;
     bool grouped;
+#if defined(MAICORD_TOUCH_SHELL)
+    // The touch shell's date divider above the row: the first message of a local day after an earlier one.
+    bool day_start;
+    // The touch shell's add pill follows the reaction buttons (message_rich_reaction_add).
+    bool reaction_add;
+#endif
     bool forwarded_snapshot;
     bool has_snapshot;
     // Host presentation authority; borrowed immutable Search content may stay
@@ -124,12 +119,26 @@ struct MessageSceneRowWidget {
     UiWidgetHandle thread; // thread starter card; zero height without a thread
     UiWidgetHandle invites; // invite cards for invite links in the content
     UiWidgetHandle edited;  // the "(edited)" line of a message without text; absent otherwise
-    MessageSceneRichLayout rich_layout;
-    UiWidgetHandle reaction_buttons[kGatewayMessageReactionMaximum];
+    // The reaction buttons (then the touch add pill) and the rich items take consecutive widget slots from these
+    // (message_rich_widgets_build); message_scene_reaction_widget and message_scene_rich_item_widget name each.
+    UiWidgetHandle reaction_first;
+    UiWidgetHandle item_first;
+    MessageRichLayout rich_layout;
     float reaction_widths[kGatewayMessageReactionMaximum];
-    UiWidgetHandle rich_items[kMessageRichItemMaximum];
-    MessageSceneRichItemLayout rich_item_layout;
+    MessageRichItemLayout rich_item_layout;
 };
+
+// Reaction button `index` of a row (index reaction_button_count: the touch add pill); invalid when absent.
+constexpr UiWidgetHandle message_scene_reaction_widget(const MessageSceneRowWidget& row, u32 index) noexcept {
+#if defined(MAICORD_TOUCH_SHELL)
+    const u32 count = row.reaction_button_count + (row.reaction_add ? 1u : 0u);
+#else
+    const u32 count = row.reaction_button_count;
+#endif
+    return index < count
+               ? UiWidgetHandle{static_cast<u16>(row.reaction_first.slot + index), row.reaction_first.generation}
+               : ui_widget_invalid_handle();
+}
 
 // Component interaction feedback, owned by the host: the control awaiting a
 // response draws a loading state, and a failed interaction annotates its
@@ -152,7 +161,7 @@ struct MessageReplyHit {
     u64 message_id;
 };
 
-// A sticker preview under a point: its message, rich item widget, the
+// A sticker preview under a point: its message (zero: no sticker there), rich item widget, the
 // sticker's index in its record (a forwarded message's snapshot record when
 // snapshot) and the preview square, clipped. The caption below misses.
 struct MessageStickerHit {
@@ -196,8 +205,7 @@ struct MessageSceneDisplay {
 };
 // A user colour (a role colour) at Accessibility's saturation: moved toward its luma by `desaturation` percent.
 inline Color message_user_color(Color color, u8 desaturation) noexcept {
-    if (!desaturation)
-        return color;
+    if (!desaturation) return color;
     const float luma = .2126f * color.red + .7152f * color.green + .0722f * color.blue,
                 keep = 1.f - static_cast<float>(desaturation) / 100.f;
     return {luma + (color.red - luma) * keep, luma + (color.green - luma) * keep, luma + (color.blue - luma) * keep,
@@ -298,7 +306,6 @@ struct MessageScene {
     bool scroll_dirty;
     // An update wrote layout specifications after the last layout pass.
     bool layout_specs_stale;
-    u32 result_card_revision;
     bool result_cards;
     ConstSlice<MessageHandle> source_order;
     u32 source_order_revision;
@@ -306,6 +313,10 @@ struct MessageScene {
     u64 highlight_message_id;
     float highlight_level;
     u32 highlight_revision;
+#if defined(MAICORD_TOUCH_SHELL)
+    // The touch shell's reply target: its row tinted with the accent while the composer replies to it.
+    u64 reply_target_id;
+#endif
     // The interaction-header or quoted-line part under the pointer (set by the
     // host on pointer moves): chips and the quote light up on hover. Zero id:
     // none; the target is a MessageInteractionTarget (interaction.hpp)
@@ -359,8 +370,8 @@ bool message_scene_set_intro(MessageScene* scene, const MessageSceneIntro* intro
 // does not fit is truncated at a UTF-8 boundary. False on bad input.
 bool message_scene_intro_compose(MessageSceneIntro* intro, MessageSceneIntroKind kind, u64 channel_id,
                                  const Utf8View& name, const Utf8View& username, u64 user_id, bool locked) noexcept;
-// Text layout of the intro block, valid after message_scene_update.
-bool message_scene_intro_geometry(const MessageScene& scene, MessageSceneIntroGeometry* geometry) noexcept;
+// Text layout of the intro block, valid after message_scene_update; an empty area when no intro shows.
+MessageSceneIntroGeometry message_scene_intro_geometry(const MessageScene& scene) noexcept;
 inline Utf8View message_scene_intro_header(const MessageSceneIntro& intro) noexcept {
     return {intro.text, intro.header_bytes};
 }
@@ -392,8 +403,8 @@ inline const UiPluginRenderDecoration* message_scene_plugin_decoration(const Mes
                                                                       u32 revision) noexcept {
     return scene.plugin_decorations ? ui_plugin_render(message_id, revision) : nullptr;
 }
-// The decoration a row paints: the plugins' verdict, plus the "deleted" name suffix of a kept deleted
-// message (a tombstone). Views stay valid until the next call.
+// The decoration a row paints: the plugins' verdict, plus the "deleted" mark of a kept deleted message (a tombstone)
+// at the end of its author line. Views stay valid until the next call.
 const UiPluginRenderDecoration* message_scene_tombstone_decoration(const MessageScene& scene,
                                                                    const MessageRecord& record) noexcept;
 inline const UiPluginRenderDecoration* message_scene_row_decoration(const MessageScene& scene,
@@ -457,28 +468,49 @@ constexpr bool message_scene_pending(const MessageScene& scene) noexcept {
 // known zero marks the first authoritative resident in this channel.
 // Returns true when the tint changed; a zero id or level clears it.
 bool message_scene_set_highlight(MessageScene* scene, u64 message_id, float level) noexcept;
+#if defined(MAICORD_TOUCH_SHELL)
+// Sets the touch shell's reply target (zero: none); true when it changed.
+bool message_scene_set_reply_target(MessageScene* scene, u64 message_id) noexcept;
+#endif
 bool message_scene_set_unread_cursor(MessageScene* scene, u64 channel_id, u64 last_read_message_id,
                                      bool known) noexcept;
 UiRect message_scene_unread_divider_rectangle(const MessageScene& scene,
                                               const MessageSceneRowWidget& row) noexcept;
+#if defined(MAICORD_TOUCH_SHELL)
+// The touch shell's date divider (kMessageTouchDisplay, capture 17b): a muted date between two hairlines over the
+// first message of a local day, kMessageSceneDateDividerHeight high, above the unread divider; empty for other rows.
+inline constexpr float kMessageSceneDateDividerHeight = 32.0f;
+UiRect message_scene_date_divider_rectangle(const MessageScene& scene, const MessageSceneRowWidget& row) noexcept;
+// The width a date label takes in the divider (an estimate: the line breaks around it before the text is measured).
+constexpr float message_scene_date_label_width(u32 bytes) noexcept {
+    return 6.5f * static_cast<float>(bytes);
+}
+#endif
 UiRect message_scene_message_rectangle(const MessageScene& scene,
                                        const MessageSceneRowWidget& row) noexcept;
+#if defined(MAICORD_TOUCH_SHELL)
+// The band a swipe to reply shifts: the message's rectangle across the viewport, cut to it; empty while the message is
+// not laid out. Read it from the current layout each frame: the list scrolls and reflows under a held swipe.
+UiRect message_scene_swipe_band(const MessageScene& scene, u64 message_id) noexcept;
+#endif
 bool message_scene_scroll_by(MessageScene* scene, i64 delta_units, u64 bottom_tolerance_units,
                              bool* changed) noexcept;
-bool message_scene_scroll_to_start(MessageScene* scene, bool* changed) noexcept;
-bool message_scene_scroll_to_bottom(MessageScene* scene, bool* changed) noexcept;
+bool message_scene_scroll_to_edge(MessageScene* scene, bool bottom, bool* changed) noexcept;
+// rich_item_layout may be the row's own layout, which the text build wrote in place: items_changed then tells whether
+// that build changed it.
 bool message_scene_set_text_metrics(MessageScene* scene, u32 source_index, float reply_height,
                                     float content_height, bool content_present,
-                                    const MessageSceneRichLayout* rich_layout,
-                                    const MessageSceneRichItemLayout* rich_item_layout,
-                                    const ConstSlice<float>& reaction_widths, bool* changed) noexcept;
+                                    const MessageRichLayout* rich_layout,
+                                    const MessageRichItemLayout* rich_item_layout,
+                                    const ConstSlice<float>& reaction_widths, bool* changed,
+                                    bool items_changed = false) noexcept;
 const MessageSceneRowWidget* message_scene_snapshot_row(const MessageScene& scene,
                                                         const MessageSceneRowWidget& outer) noexcept;
 bool message_scene_set_snapshot_text_metrics(MessageScene* scene, u32 source_index, float content_height,
                                              bool content_present,
-                                             const MessageSceneRichLayout* rich_layout,
-                                             const MessageSceneRichItemLayout* rich_item_layout,
-                                             bool* changed) noexcept;
+                                             const MessageRichLayout* rich_layout,
+                                             const MessageRichItemLayout* rich_item_layout,
+                                             bool* changed, bool items_changed = false) noexcept;
 UiWidgetHandle message_scene_rich_item_widget(const MessageSceneRowWidget& row,
                                               MessageSceneRichItemKind kind, u32 index) noexcept;
 const UiLayoutNode* message_scene_rich_item_layout_node(const MessageScene& scene,
@@ -491,8 +523,14 @@ const MessageSceneRowWidget* message_scene_find_row(const MessageScene& scene, u
 const UiLayoutNode* message_scene_layout_node(const MessageScene& scene, UiWidgetHandle widget) noexcept;
 MessageSceneHit message_scene_hit_test(const MessageScene& scene, float x, float y) noexcept;
 MessageReplyHit message_scene_reply_hit_test(const MessageScene& scene, float x, float y) noexcept;
-bool message_scene_reaction_index(const MessageScene& scene, MessageSceneHit hit, u32* index) noexcept;
-bool message_scene_sticker_hit(const MessageScene& scene, float x, float y, MessageStickerHit* hit) noexcept;
+// The index of the reaction button that `hit` names; kMessageSceneNoReaction when it names none.
+inline constexpr u32 kMessageSceneNoReaction = ~0u;
+u32 message_scene_reaction_index(const MessageScene& scene, MessageSceneHit hit) noexcept;
+#if defined(MAICORD_TOUCH_SHELL)
+// Whether `hit` names the touch shell's add pill after a message's reactions (message_rich_reaction_add).
+bool message_scene_reaction_add(const MessageScene& scene, MessageSceneHit hit) noexcept;
+#endif
+MessageStickerHit message_scene_sticker_hit(const MessageScene& scene, float x, float y) noexcept;
 bool message_scene_focus_message(MessageScene* scene, u64 message_id) noexcept;
 bool message_scene_reveal_message(MessageScene* scene, u64 message_id) noexcept;
 MessageSceneHit message_scene_navigate(MessageScene* scene, UiListMove move) noexcept;

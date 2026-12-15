@@ -1,9 +1,9 @@
 #include "maicord/platform/desktop/notifications.hpp"
+#include "maicord/core/ascii.hpp"
 #include "maicord/core/scratch_pages.hpp"
 #include "maicord/core/intrinsics.hpp"
 #include "maicord/core/memory.hpp"
-#include "maicord/core/time.hpp"
-#include "maicord/core/win32_kernel.hpp"
+#include "maicord/os/thread.hpp"
 #include "maicord/core/win32_process.hpp"
 #include "maicord/sys/winrt.hpp"
 #include "toast_abi.hpp"
@@ -23,16 +23,8 @@ u32 bounded_length(const wchar_t* s, u32 bound) noexcept {
     if (!s) return bound + 1;
     u32 i = 0; while (i <= bound && s[i]) ++i; return i;
 }
-bool app_id_valid(ConstSlice<wchar_t> id) noexcept {
-    if (!id.data || !id.count || id.count > 128) return false;
-    for (u32 i=0; i<id.count; ++i) {
-        const wchar_t c=id[i];
-        if (!((c>=L'a'&&c<=L'z')||(c>=L'A'&&c<=L'Z')||(c>=L'0'&&c<=L'9')||c==L'.'||c==L'-'||c==L'_')) return false;
-    }
-    return true;
-}
 bool xml_utf8(Utf8View v) noexcept {
-    if ((!v.data && v.bytes) || v.bytes >= kDesktopNotificationXmlBytes) return false;
+    if (v.bytes >= kDesktopNotificationXmlBytes) return false;
     for (u32 i=0; i<v.bytes;) {
         u32 c=static_cast<u8>(v.data[i++]), n=0, floor=0;
         if (c>=0xC2&&c<=0xDF) {c&=31;n=1;floor=0x80;}
@@ -70,7 +62,7 @@ struct Writer {
 struct Server final : IClassFactory, INotificationActivationCallback {
     volatile LONG references{1}, server_locks{};
     SRWLOCK lock{};
-    bool active{true}, enrolled{};
+    bool active{true};
     DWORD thread{}, cookie{};
     Waker wake{};
     wchar_t app_id[129]{}; u32 app_units{};
@@ -80,11 +72,6 @@ struct Server final : IClassFactory, INotificationActivationCallback {
     Object* factory{};
     Object* history{};
     Object* xml_factory{};
-    struct HistoryRequest {u64 profile{},channel{};bool refresh{};};
-    HistoryRequest history_requests[8]{};
-    u32 history_head{},history_count{},history_cursor{},history_size{};
-    Object* history_snapshot{};
-    i64 performance_frequency{};
     static void* operator new(usize, void* p) noexcept { return p; }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** out) override {
         if(!out)return E_POINTER; *out=nullptr;
@@ -105,7 +92,7 @@ struct Server final : IClassFactory, INotificationActivationCallback {
     }
     HRESULT STDMETHODCALLTYPE LockServer(BOOL hold) override {
         if(hold){InterlockedIncrement(&server_locks);AddRef();return S_OK;}
-        LONG n=InterlockedCompareExchange(&server_locks,0,0);
+        LONG n=ReadAcquire(&server_locks);
         while(n>0){const LONG observed=InterlockedCompareExchange(&server_locks,n-1,n);if(observed==n){Release();return S_OK;}n=observed;}
         return E_UNEXPECTED;
     }
@@ -129,19 +116,9 @@ static_assert(sizeof(Server)<=2048, "early activation owner remains bounded");
 Server* owner(DesktopNotifications* n) noexcept {return static_cast<Server*>(n->runtime);}
 bool ui_owner(Server* s) noexcept {return s && s->active && s->thread==current_thread_id();}
 void drop_transport(Server* s) noexcept {release(s->notifier);release(s->factory);release(s->history);release(s->xml_factory);}
-void drop_snapshot(Server* s) noexcept {release(s->history_snapshot);s->history_cursor=s->history_size=0;}
-void retire_history_request(Server* s) noexcept {
-    drop_snapshot(s);if(s->history_count){reset_value(&s->history_requests[s->history_head]);s->history_head=(s->history_head+1)%8;--s->history_count;}
-}
-void cancel_profile_history(Server* s,u64 profile) noexcept {
-    if(s->history_count&&s->history_requests[s->history_head].profile==profile)drop_snapshot(s);
-    Server::HistoryRequest keep[8]{};u32 count=0;
-    for(u32 i=0;i<s->history_count;++i){const auto r=s->history_requests[(s->history_head+i)%8];if(r.profile!=profile)keep[count++]=r;}
-    copy_bytes(s->history_requests,keep,sizeof(keep));s->history_head=0;s->history_count=count;
-}
+// Disconnected broker errors: the cached transport is dropped and rebuilt.
 bool disconnected(HRESULT h) noexcept {return h==RPC_E_DISCONNECTED||h==RPC_S_SERVER_UNAVAILABLE||h==HRESULT_FROM_WIN32(RPC_S_SERVER_UNAVAILABLE)||h==CO_E_OBJNOTCONNECTED;}
 HRESULT transport(Server* s) noexcept {
-    if(!s->enrolled)return E_ACCESSDENIED;
     if(s->notifier&&s->factory&&s->history)return S_OK;
     drop_transport(s);
     StringReference manager_name(toast::kToastNotificationManagerClass),toast_name(toast::kToastNotificationClass),id(s->app_id,s->app_units);
@@ -171,29 +148,37 @@ HRESULT document(Server* s,Toast& toast,Object** out) noexcept {
     if(SUCCEEDED(h))h=query(instance,toast::kIidXmlDocument,out);
     release(io);release(instance);return h;
 }
-HRESULT show_once(Server* s,const DesktopNotificationPayload& p,Toast& text,bool* attempted) noexcept {
-    wchar_t tag_text[17],group_text[17];desktop_notification_hex_id(p.target.message_id,{tag_text,17});desktop_notification_hex_id(p.target.profile_id,{group_text,17});
+// A toast's tag is its message and its group its channel, so a channel's toasts go in one call.
+HRESULT show_once(Server* s,const DesktopNotificationPayload& p,Toast& text) noexcept {
+    wchar_t tag_text[17],group_text[17];desktop_notification_hex_id(p.target.message_id,{tag_text,17});desktop_notification_hex_id(p.target.channel_id,{group_text,17});
     StringReference tag(tag_text,16),group(group_text,16);Object* dom=nullptr;Object* item=nullptr;Object* identity=nullptr;
     HRESULT h=transport(s);
     if(SUCCEEDED(h))h=document(s,text,&dom);
     if(SUCCEEDED(h))h=call(s->factory,toast::kCreateToast,dom,&item);
     if(SUCCEEDED(h))h=query(item,toast::kIidToastNotification2,&identity);
     if(SUCCEEDED(h))h=call(identity,toast::kToastPutTag,tag.get());if(SUCCEEDED(h))h=call(identity,toast::kToastPutGroup,group.get());
-    if(SUCCEEDED(h)){*attempted=true;h=call(s->notifier,toast::kNotifierShow,item);}
+    if(SUCCEEDED(h))h=call(s->notifier,toast::kNotifierShow,item);
     release(identity);release(item);release(dom);return h;
 }
-HRESULT remove_once(Server* s,u64 profile,u64 message) noexcept {
-    wchar_t g[17],t[17];desktop_notification_hex_id(profile,{g,17});
+// Removes one message's toast, a channel's toasts (message 0) or every toast of the app (channel 0).
+HRESULT remove_once(Server* s,u64 channel,u64 message) noexcept {
+    wchar_t g[17],t[17];
     StringReference id(s->app_id,s->app_units),group(g,16),tag(t,16);
     HRESULT h=transport(s);if(FAILED(h))return h;
+    if(!channel)return call(s->history,toast::kHistoryClear,id.get());
+    desktop_notification_hex_id(channel,{g,17});
     if(message){desktop_notification_hex_id(message,{t,17});return call(s->history,toast::kHistoryRemoveTag,tag.get(),group.get(),id.get());}
     return call(s->history,toast::kHistoryRemoveGroup,group.get(),id.get());
+}
+DesktopNotificationResult remove(DesktopNotifications* n,u64 channel,u64 message) noexcept {
+    auto* s=owner(n);if(!ui_owner(s))return failed(DesktopNotificationError::invalid_input,E_INVALIDARG);
+    HRESULT h=remove_once(s,channel,message);if(disconnected(h)){drop_transport(s);h=remove_once(s,channel,message);}
+    return FAILED(h)?failed(DesktopNotificationError::transport,h):DesktopNotificationResult{};
 }
 }
 bool desktop_notification_hex_id(u64 id,Slice<wchar_t> out) noexcept {
     if(!id||!out.data||out.count<17)return false;
-    static constexpr wchar_t digits[]=L"0123456789abcdef";
-    for(u32 i=0;i<16;++i)out[i]=digits[(id>>((15-i)*4))&15];out[16]=0;return true;
+    for(u32 i=0;i<16;++i)out[i]=static_cast<wchar_t>(ascii_hex_digit(static_cast<u32>(id>>((15-i)*4))));out[16]=0;return true;
 }
 bool desktop_notification_activation_format(DesktopNotificationActivation a,Slice<wchar_t> out,u32* count) noexcept {
     *count=0;if(!a.profile_id||!a.channel_id||!a.message_id)return false;
@@ -225,16 +210,14 @@ DesktopNotificationResult desktop_notification_xml(const DesktopNotificationPayl
     if(!ok){reset_value(out);return failed(DesktopNotificationError::capacity,HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER));}return {};
 }
 DesktopNotificationResult desktop_notifications_initialize(DesktopNotifications* n,const DesktopNotificationConfig& c) noexcept {
-    if(n->runtime||!app_id_valid(c.app_id)||c.activator_id==GUID{})return failed(DesktopNotificationError::invalid_input,E_INVALIDARG);
-    // The flags RoInitialize(RO_INIT_SINGLETHREADED) passes for a desktop STA.
-    HRESULT h=S_OK;if(c.register_activator)h=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED|COINIT_DISABLE_OLE1DDE);
+    // The client calls this once per owner, with its constant app id and activator.
+    HRESULT h=thread_com_enter_ui();
     if(FAILED(h))return failed(DesktopNotificationError::apartment,h);
-    void* allocation=CoTaskMemAlloc(sizeof(Server));if(!allocation){if(c.register_activator)CoUninitialize();return failed(DesktopNotificationError::memory,E_OUTOFMEMORY);}
-    auto* s=new(allocation) Server; s->thread=current_thread_id();s->enrolled=c.register_activator;
-    s->performance_frequency=clock_initialize().frequency;
+    void* allocation=CoTaskMemAlloc(sizeof(Server));if(!allocation)return failed(DesktopNotificationError::memory,E_OUTOFMEMORY);
+    auto* s=new(allocation) Server; s->thread=current_thread_id();
     s->wake=c.wake;s->app_units=c.app_id.count;copy_bytes(s->app_id,c.app_id.data,c.app_id.count*sizeof(wchar_t));
-    if(c.register_activator)h=CoRegisterClassObject(c.activator_id,static_cast<IClassFactory*>(s),CLSCTX_LOCAL_SERVER,REGCLS_MULTIPLEUSE,&s->cookie);
-    if(FAILED(h)){s->active=false;s->Release();CoUninitialize();return failed(DesktopNotificationError::identity,h);}n->runtime=s;return {};
+    h=CoRegisterClassObject(c.activator_id,static_cast<IClassFactory*>(s),CLSCTX_LOCAL_SERVER,REGCLS_MULTIPLEUSE,&s->cookie);
+    if(FAILED(h)){s->active=false;s->Release();return failed(DesktopNotificationError::identity,h);}n->runtime=s;return {};
 }
 DesktopNotificationShowState desktop_notification_show_state(DesktopNotificationResult result) noexcept {
     if(result.ok())return DesktopNotificationShowState::submitted;
@@ -244,72 +227,26 @@ DesktopNotificationShowState desktop_notification_show_state(DesktopNotification
 }
 DesktopNotificationShowResult desktop_notifications_show_once(DesktopNotifications* n,const DesktopNotificationPayload& p) noexcept {
     auto* s=owner(n);
-    if(!ui_owner(s))return {DesktopNotificationShowState::failed,failed(DesktopNotificationError::closed,CO_E_NOTINITIALIZED),false};
+    if(!ui_owner(s))return {DesktopNotificationShowState::failed,failed(DesktopNotificationError::closed,CO_E_NOTINITIALIZED)};
     ScratchPages<Toast> toast;
-    if(!toast.data)return {DesktopNotificationShowState::failed,failed(DesktopNotificationError::memory,E_OUTOFMEMORY),false};
+    if(!toast.data)return {DesktopNotificationShowState::failed,failed(DesktopNotificationError::memory,E_OUTOFMEMORY)};
     auto result=desktop_notification_xml(p,&toast.data->xml);
-    if(!result.ok())return {DesktopNotificationShowState::failed,result,false};
-    bool attempted=false;
-    const HRESULT h=show_once(s,p,*toast.data,&attempted);
-    if(disconnected(h)){
-        // A retained cursor belongs to the disconnected broker too. Preserve
-        // queued cleanup requests, which acquire a new snapshot on a later turn.
-        drop_snapshot(s);drop_transport(s);
-    }
+    if(!result.ok())return {DesktopNotificationShowState::failed,result};
+    const HRESULT h=show_once(s,p,*toast.data);
+    if(disconnected(h))drop_transport(s);
     result=(FAILED(h)||disconnected(h))?failed(DesktopNotificationError::transport,h):DesktopNotificationResult{};
-    return {desktop_notification_show_state(result),result,attempted};
+    return {desktop_notification_show_state(result),result};
 }
 DesktopNotificationResult desktop_notifications_remove_message(DesktopNotifications* n,DesktopNotificationActivation a) noexcept {
-    auto* s=owner(n);if(!ui_owner(s)||!a.profile_id||!a.channel_id||!a.message_id)return failed(DesktopNotificationError::invalid_input,E_INVALIDARG);
-    HRESULT h=remove_once(s,a.profile_id,a.message_id);if(disconnected(h)){drop_transport(s);h=remove_once(s,a.profile_id,a.message_id);}return FAILED(h)?failed(DesktopNotificationError::transport,h):DesktopNotificationResult{};
+    if(!a.profile_id||!a.channel_id||!a.message_id)return failed(DesktopNotificationError::invalid_input,E_INVALIDARG);
+    return remove(n,a.channel_id,a.message_id);
 }
+// One notifying profile at a time: its toasts are every toast of the app.
 DesktopNotificationResult desktop_notifications_remove_profile(DesktopNotifications* n,u64 profile) noexcept {
-    auto* s=owner(n);if(!ui_owner(s)||!profile)return failed(DesktopNotificationError::invalid_input,E_INVALIDARG);
-    cancel_profile_history(s,profile);
-    HRESULT h=remove_once(s,profile,0);if(disconnected(h)){drop_transport(s);h=remove_once(s,profile,0);}return FAILED(h)?failed(DesktopNotificationError::transport,h):DesktopNotificationResult{};
+    return profile?remove(n,0,0):failed(DesktopNotificationError::invalid_input,E_INVALIDARG);
 }
 DesktopNotificationResult desktop_notifications_remove_channel(DesktopNotifications* n,u64 profile,u64 channel) noexcept {
-    auto* s=owner(n);if(!ui_owner(s)||!profile||!channel)return failed(DesktopNotificationError::invalid_input,E_INVALIDARG);
-    for(u32 i=0;i<s->history_count;++i){auto& r=s->history_requests[(s->history_head+i)%8];if(r.profile==profile&&r.channel==channel){if(i==0&&s->history_snapshot)r.refresh=true;return {};}}
-    if(s->history_count==8)return failed(DesktopNotificationError::capacity,HRESULT_FROM_WIN32(ERROR_NOT_ENOUGH_QUOTA));
-    const bool starting=s->history_count==0;s->history_requests[(s->history_head+s->history_count)%8]={profile,channel};++s->history_count;
-    if(starting&&s->wake.window&&!window_post(s->wake,0,0)){--s->history_count;reset_value(&s->history_requests[s->history_head]);return failed(DesktopNotificationError::transport,HRESULT_FROM_WIN32(thread_last_error()));}
-    return {};
-}
-bool desktop_notifications_history_pending(const DesktopNotifications* n) noexcept {
-    const auto* s=static_cast<const Server*>(n->runtime);return s&&s->active&&s->thread==current_thread_id()&&s->history_count!=0;
-}
-DesktopNotificationResult desktop_notifications_history_step(DesktopNotifications* n,bool* pending) noexcept {
-    *pending=false;auto* s=owner(n);if(!ui_owner(s))return failed(DesktopNotificationError::invalid_input,E_INVALIDARG);
-    if(!s->history_count)return {};
-    const auto target=s->history_requests[s->history_head];LARGE_INTEGER start{};QueryPerformanceCounter(&start);
-    HRESULT h=S_OK;
-    if(!s->history_snapshot){
-        h=transport(s);Object* history=nullptr;StringReference id(s->app_id,s->app_units);
-        if(SUCCEEDED(h))h=query(s->history,toast::kIidToastNotificationHistory2,&history);
-        if(SUCCEEDED(h))h=call(history,toast::kHistoryGetWithId,id.get(),&s->history_snapshot);
-        if(SUCCEEDED(h))h=call(s->history_snapshot,toast::kViewSize,&s->history_size);release(history);
-    }
-    StringReference launch(L"launch");
-    u32 visited=0;
-    while(SUCCEEDED(h)&&s->history_cursor<s->history_size&&visited<4){
-        LARGE_INTEGER now{};QueryPerformanceCounter(&now);
-        if(visited&&s->performance_frequency>0&&now.QuadPart-start.QuadPart>=maximum<i64>(1,s->performance_frequency/500))break;
-        Object* item=nullptr;Object* dom=nullptr;Object* element=nullptr;HSTRING args=nullptr;
-        h=call(s->history_snapshot,toast::kViewGetAt,s->history_cursor++,&item);++visited;
-        if(SUCCEEDED(h))h=call(item,toast::kToastContent,&dom);if(SUCCEEDED(h))h=call(dom,toast::kXmlDocumentElement,&element);
-        if(SUCCEEDED(h))h=call(element,toast::kXmlGetAttribute,launch.get(),&args);
-        DesktopNotificationActivation a{};
-        if(SUCCEEDED(h)&&desktop_notification_activation_parse(toast::string_text(args),&a)&&a.profile_id==target.profile&&a.channel_id==target.channel)h=remove_once(s,target.profile,a.message_id);
-        if(args)WindowsDeleteString(args);release(element);release(dom);release(item);
-    }
-    if(FAILED(h))retire_history_request(s);
-    else if(s->history_cursor==s->history_size){
-        auto& request=s->history_requests[s->history_head];
-        if(request.refresh){drop_snapshot(s);request.refresh=false;}else retire_history_request(s);
-    }
-    if(disconnected(h))drop_transport(s);*pending=s->history_count!=0;
-    return FAILED(h)?failed(DesktopNotificationError::transport,h):DesktopNotificationResult{};
+    return profile&&channel?remove(n,channel,0):failed(DesktopNotificationError::invalid_input,E_INVALIDARG);
 }
 DesktopNotificationResult desktop_notifications_setting(DesktopNotifications* n,u32* out) noexcept {
     auto* s=owner(n);if(!ui_owner(s))return failed(DesktopNotificationError::invalid_input,E_INVALIDARG);*out=0;
@@ -323,7 +260,7 @@ DesktopNotificationResult desktop_notifications_setting(DesktopNotifications* n,
 DesktopNotificationResult desktop_notifications_set_wake(DesktopNotifications* n,const Waker& wake) noexcept {
     auto* s=owner(n);if(!ui_owner(s)||!wake.window)return failed(DesktopNotificationError::invalid_input,E_INVALIDARG);
     AcquireSRWLockExclusive(&s->lock);s->wake=wake;
-    const bool posted=(!s->count&&!s->history_count)||window_post(wake,0,0);const DWORD error=posted?0:thread_last_error();
+    const bool posted=!s->count||window_post(wake,0,0);const DWORD error=posted?0:thread_last_error();
     ReleaseSRWLockExclusive(&s->lock);return posted?DesktopNotificationResult{}:failed(DesktopNotificationError::transport,HRESULT_FROM_WIN32(error));
 }
 bool desktop_notifications_take_activation(DesktopNotifications* n,DesktopNotificationActivation* out) noexcept {
@@ -337,7 +274,7 @@ void desktop_notifications_discard_activations(DesktopNotifications* n) noexcept
 void desktop_notifications_release(DesktopNotifications* n) noexcept {
     auto* s=owner(n);if(!s||s->thread!=current_thread_id())return;n->runtime=nullptr;
     AcquireSRWLockExclusive(&s->lock);s->active=false;s->wake={};clear_bytes(s->queue,sizeof(s->queue));s->head=s->count=0;ReleaseSRWLockExclusive(&s->lock);
-    if(s->cookie)CoRevokeClassObject(s->cookie);drop_snapshot(s);clear_bytes(s->history_requests,sizeof(s->history_requests));s->history_count=0;
-    drop_transport(s);const bool apartment=s->enrolled;s->Release();if(apartment)CoUninitialize();
+    if(s->cookie)CoRevokeClassObject(s->cookie);
+    drop_transport(s);s->Release();
 }
 }

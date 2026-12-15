@@ -2,7 +2,6 @@
 #include "maicord/core/memory.hpp"
 #include "maicord/core/scratch_pages.hpp"
 
-
 namespace maicord {
 namespace {
 EditRecord& record(TextEditHistory& history, u32 index) noexcept {
@@ -52,7 +51,7 @@ TextEditHistoryResult restore(TextEditHistoryState* edit, bool forward) noexcept
 }
 }
 bool text_edit_enable_history(TextEditHistoryState* edit, u32 byte_budget) noexcept {
-    if (!edit || !edit->storage.data || !edit->storage.capacity || edit->storage.bytes > edit->storage.capacity ||
+    if (!edit->storage.data || !edit->storage.capacity || edit->storage.bytes > edit->storage.capacity ||
         edit->anchor > edit->storage.bytes || edit->caret > edit->storage.bytes || edit->history ||
         byte_budget > 1024 * 1024 || edit->storage.capacity > byte_budget / 2) return false;
     auto* history = static_cast<TextEditHistory*>(commit_pages(sizeof(TextEditHistory)));
@@ -137,7 +136,7 @@ void text_edit_history_finish(TextEditHistory* history, const u8* data, u32 anch
     entry.anchor_after = anchor; entry.caret_after = caret;
 }
 bool text_edit_begin_history_group(TextEditHistoryState* edit) noexcept {
-    if (!edit || !edit->storage.data) return false;
+    if (!edit->storage.data) return false;
     text_edit_break_history_run(edit);
     auto* history = edit->history;
     if (!history) return true;
@@ -181,8 +180,8 @@ TextEditHistoryResult text_edit_undo(TextEditHistoryState* edit) noexcept { retu
 TextEditHistoryResult text_edit_redo(TextEditHistoryState* edit) noexcept { return restore(edit, true); }
 TextEditHistoryCosts text_edit_history_costs(const TextEditHistoryState& edit) noexcept {
     const auto* history = edit.history;
-    return history ? TextEditHistoryCosts{sizeof(*history), history->payload.capacity, history->used,
-        history->cursor, history->count - history->cursor, history->group.capacity} : TextEditHistoryCosts{};
+    return history ? TextEditHistoryCosts{history->payload.capacity, history->cursor, history->count - history->cursor}
+                   : TextEditHistoryCosts{};
 }
 }
 

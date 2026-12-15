@@ -2,7 +2,6 @@
 
 #include "maicord/ui/text/presentation.hpp"
 #include "maicord/ui/text/measure_cache.hpp"
-#include "maicord/ui/layout/surface_geometry.hpp"
 #include "maicord/ui/theme/styles.hpp"
 #include "maicord/ui/core/cursor.hpp"
 
@@ -58,23 +57,15 @@ struct UiPollStyle {
     u32 button_style{text_style_fold_size(text_style_bold, text_size_sm)};
     Utf8View question_fallback{utf8_literal("Poll")}, answer_fallback{utf8_literal("Answer")};
     Utf8View vote{utf8_literal("Vote")}, remove_vote{utf8_literal("Remove Vote")};
-    Utf8View view_results{utf8_literal("Show results")}, back{utf8_literal("Go back to vote")};
+    Utf8View view_results{utf8_literal("Show results")}, back{utf8_literal("Back to the poll")};
     Utf8View retry{utf8_literal("Retry")};
-    Utf8View single{utf8_literal("Select one answer")}, multi{utf8_literal("Select one or more answers")};
+    Utf8View single{utf8_literal("Pick one")}, multi{utf8_literal("Pick one or more")};
     Utf8View closed{utf8_literal("Poll closed")}, unavailable{utf8_literal("Poll unavailable")};
     Utf8View unknown_results{utf8_literal("Results unavailable")};
     Utf8View loading{utf8_literal("Updating poll\xE2\x80\xA6")},
-        failed{utf8_literal("Seems like something's gone wrong. Sorry about that.")};
+        failed{utf8_literal("That did not work. Try again later.")};
 };
-inline constexpr UiPollStyle kDefaultUiPollStyle{};
-enum class UiPollControl : u8 {
-    none,
-    answer,
-    vote,
-    remove_vote,
-    results,
-    retry
-};
+enum class UiPollControl : u8 { none, answer, vote, remove_vote, results, retry };
 struct UiPollTarget {
     UiPollControl control;
     u32 answer_id;
@@ -88,7 +79,7 @@ struct UiPollAnswerGeometry {
     UiRect bounds, marker, emoji, text, result, percent;
 };
 struct UiPollGeometry {
-    UiRect bounds, question, instruction, status, summary, expiry;
+    UiRect bounds, question, instruction, status, summary;
     UiPollAnswerGeometry answers[kUiPollMaximumAnswers];
     UiRect vote, remove_vote, results, retry;
     u8 footer_rows;
@@ -133,15 +124,7 @@ UiPollTarget ui_poll_controls_hit(const UiPollProjection&, UiPoint) noexcept;
 UiRect ui_poll_target_rectangle(const UiPollProjection&, UiPollTarget) noexcept;
 bool ui_poll_target_enabled(const UiPollProjection&, UiPollTarget) noexcept;
 bool ui_poll_target_visible(const UiPollProjection&, UiPollTarget) noexcept;
-enum class UiPollActionKind : u8 {
-    none,
-    toggle_answer,
-    vote,
-    remove_vote,
-    results,
-    voters,
-    retry
-};
+enum class UiPollActionKind : u8 { none, toggle_answer, vote, remove_vote, results, voters, retry };
 struct UiPollAction {
     u64 owner, generation, revision;
     UiPollActionKind kind;
@@ -149,20 +132,9 @@ struct UiPollAction {
 };
 bool ui_poll_controls_action(const UiPollProjection&, UiPollTarget, UiPollAction*) noexcept;
 bool ui_poll_action_current(const UiPollState&, const UiPollAction&) noexcept;
-enum class UiPollKey : u8 {
-    activate,
-    previous,
-    next,
-    first,
-    last
-};
-enum class UiPollPointerEvent : u8 {
-    down,
-    move,
-    up,
-    leave,
-    cancel
-};
+// next, previous, first and last come first so that ui_ring() converts them.
+enum class UiPollKey : u8 { next, previous, first, last, activate };
+enum class UiPollPointerEvent : u8 { down, move, up, leave, cancel };
 enum class UiPollSourceSurface : u8 { timeline, search };
 // A poll surface's owner widget still exists, is enabled and takes input. Internal linkage, as the per-file
 // copies it replaces had: the per-frame revision checks call it without home space and keep their tail calls.
@@ -171,13 +143,16 @@ static inline bool ui_poll_owner_current(UiWidgetReference owner) noexcept {
     return widget && (widget->flags & ui_widget_enabled) && !(widget->flags & ui_widget_block_input);
 }
 struct UiPollScene {
-    UiPollProjection projection{};
-    UiPollStyle style{};
-    UiWidgetReference owner{};
-    UiRect clip{};
-    UiPollTarget focus{}, hover{}, capture{};
-    UiPollSourceSurface surface{};
-    bool keyboard_focus{}, active{};
+    UiPollProjection projection;
+    UiPollStyle style;
+    UiWidgetReference owner;
+    UiRect clip;
+    UiPollTarget focus, hover, capture;
+    UiPollSourceSurface surface;
+    bool keyboard_focus, active;
+    // Signature of the text output, set when the projection or the hover changes: the per-frame
+    // ui_poll_scene_text_revision reads it and does not emit the text again.
+    u64 text_signature;
 };
 struct UiPollSceneResult {
     UiPollAction action;
@@ -219,15 +194,7 @@ struct UiPollVotersStyle {
     Utf8View loading{utf8_literal("Loading voters…")}, failed{utf8_literal("Couldn't load voters")};
     Utf8View empty{utf8_literal("No voters to show")};
 };
-enum class UiPollVotersControl : u8 {
-    none,
-    close,
-    answer,
-    user,
-    previous,
-    next,
-    retry
-};
+enum class UiPollVotersControl : u8 { none, close, answer, user, previous, next, retry };
 struct UiPollVotersTarget {
     UiPollVotersControl control;
     u64 id;
@@ -243,17 +210,17 @@ struct UiPollVotersGeometry {
     bool columns;
 };
 struct UiPollVotersScene {
-    UiPollVotersState state{};
-    UiPollVotersStyle style{};
-    UiPollVotersGeometry geometry{};
-    UiWidgetReference owner{};
-    UiPollVotersTarget focus{}, hover{}, capture{};
-    Color surface{}, foreground{}, secondary{}, accent{}, accent_foreground{}, error{};
-    char page_text[24]{};
-    u8 page_bytes{};
-    float scroll{};
-    u32 first{}, visible{};
-    bool keyboard_focus{}, active{};
+    UiPollVotersState state;
+    UiPollVotersStyle style;
+    UiPollVotersGeometry geometry;
+    UiWidgetReference owner;
+    UiPollVotersTarget focus, hover, capture;
+    Color surface, foreground, secondary, accent, accent_foreground, error;
+    char page_text[24];
+    u8 page_bytes;
+    float scroll;
+    u32 first, visible;
+    bool keyboard_focus, active;
 };
 struct UiPollVotersAction {
     u64 owner, generation, revision;
@@ -276,7 +243,8 @@ bool ui_poll_voters_avatar(const UiPollVotersScene&, u32 index, UiRect* rectangl
 UiRect ui_poll_voters_target_rectangle(const UiPollVotersScene&, UiPollVotersTarget) noexcept;
 bool ui_poll_voters_target_enabled(const UiPollVotersScene&, UiPollVotersTarget) noexcept;
 UiPollVotersTarget ui_poll_voters_scene_hit(const UiPollVotersScene&, UiPoint) noexcept;
-bool ui_poll_voters_scene_focus(UiPollVotersScene*, UiPollVotersTarget, bool keyboard) noexcept;
+// Keyboard focus on an enabled target, scrolled into the body.
+bool ui_poll_voters_scene_focus(UiPollVotersScene*, UiPollVotersTarget) noexcept;
 UiPollVotersSceneResult ui_poll_voters_scene_pointer(UiPollVotersScene*, UiPollPointerEvent,
                                                      UiPoint) noexcept;
 UiPollVotersSceneResult ui_poll_voters_scene_key(UiPollVotersScene*, UiPollKey) noexcept;
@@ -285,8 +253,7 @@ inline UiCursor ui_poll_controls_cursor(const UiPollProjection& projection, UiPo
     return ui_action_cursor(target.control != UiPollControl::none && ui_poll_target_enabled(projection, target));
 }
 inline UiCursor ui_poll_scene_cursor(const UiPollScene& scene, UiPoint point) noexcept {
-    if (!scene.active)
-        return UiCursor::arrow;
+    if (!scene.active) return UiCursor::arrow;
     const auto target = ui_poll_scene_hit(scene, point);
     return ui_action_cursor(target.control != UiPollControl::none &&
                             ui_poll_target_enabled(scene.projection, target));

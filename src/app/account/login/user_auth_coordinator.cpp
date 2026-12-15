@@ -3,8 +3,8 @@
 #include "maicord/core/time.hpp"
 #include "maicord/protocol/auth/login_continuations.hpp"
 #include "maicord/protocol/auth/browser_sign_in.hpp"
-#include "maicord/core/win32_kernel.hpp"
 #include "maicord/core/scratch_pages.hpp"
+#include "../../shell/owner.hpp"
 
 namespace maicord {
 namespace {
@@ -13,9 +13,9 @@ static_assert(kPhoneTokenOffset + kUserAuthPhoneResetTokenBytes == kScratchCapac
 
 static_assert(kCaptchaFlowOffset + kCaptchaFlowCapacity == kUserAuthCoordinatorSecretBytes);
 
-constexpr u32 kRuntimeBytes = (sizeof(UserAuthCoordinatorRuntime) + 4095) & ~4095u;
+constexpr u32 kRuntimeBytes = align_up(static_cast<u32>(sizeof(UserAuthCoordinatorRuntime)), 4096u);
 
-} // namespace
+}
 namespace user_auth_coordinator_detail {
 
 UserAuthCoordinatorRuntime* runtime_of(UserAuthCoordinator* coordinator) noexcept {
@@ -26,11 +26,11 @@ const UserAuthCoordinatorRuntime* runtime_of(const UserAuthCoordinator* coordina
     return static_cast<const UserAuthCoordinatorRuntime*>(coordinator->runtime);
 }
 
-} // namespace user_auth_coordinator_detail
+}
 namespace {
 
-bool locked_input(const SecureBuffer* value, u32 maximum) noexcept {
-    return value && value->data && value->locked && value->bytes != 0 && value->bytes <= value->capacity &&
+bool secure_input(const SecureBuffer* value, u32 maximum) noexcept {
+    return value && value->data && value->bytes != 0 && value->bytes <= value->capacity &&
            value->bytes <= maximum;
 }
 
@@ -38,30 +38,23 @@ Utf8View secure_utf8(const SecureBuffer& value) noexcept {
     return Utf8View{reinterpret_cast<const char*>(value.data), value.bytes};
 }
 
-u8* secret(UserAuthCoordinatorRuntime* runtime, u32 offset) noexcept {
+// The partitions after the request scratch move with the request capacity (the reset owner's is larger).
+u8* secret(const UserAuthCoordinatorRuntime* runtime, u32 offset) noexcept {
     return runtime->secrets.data + offset +
         (offset >= kTokenOffset ? runtime->request_capacity - kScratchCapacity : 0);
 }
 
-const u8* secret(const UserAuthCoordinatorRuntime* runtime, u32 offset) noexcept {
-    return runtime->secrets.data + offset +
-        (offset >= kTokenOffset ? runtime->request_capacity - kScratchCapacity : 0);
 }
-
-} // namespace
 namespace user_auth_coordinator_detail {
 
 void clear_secret(UserAuthCoordinatorRuntime* runtime, u32 offset, u32 capacity) noexcept {
     secure_clear_bytes(secret(runtime, offset), capacity);
 }
 
-void clear_retained(UserAuthCoordinatorRuntime* runtime) noexcept {
-    secure_clear_bytes(secret(runtime, kTokenOffset), kUserAuthCoordinatorSecretBytes - kTokenOffset);
-    runtime->token_bytes = 0;
-    runtime->ticket_bytes = 0;
-    runtime->mfa_capabilities = 0;
-    runtime->login_instance_bytes = 0;
-    runtime->webauthn_bytes = 0;
+// The six CAPTCHA strings, without retiring the revision of the active request.
+static void erase_captcha(UserAuthCoordinatorRuntime* runtime) noexcept {
+    // They are adjacent, from the service to the user flow.
+    clear_secret(runtime, kCaptchaServiceOffset, kUserAuthCoordinatorSecretBytes - kCaptchaServiceOffset);
     runtime->captcha_service_bytes = 0;
     runtime->captcha_sitekey_bytes = 0;
     runtime->captcha_rqdata_bytes = 0;
@@ -69,6 +62,13 @@ void clear_retained(UserAuthCoordinatorRuntime* runtime) noexcept {
     runtime->captcha_session_bytes = 0;
     runtime->captcha_flow_bytes = 0;
     runtime->captcha_invisible = false;
+}
+
+void clear_retained(UserAuthCoordinatorRuntime* runtime) noexcept {
+    clear_secret(runtime, kTokenOffset, kTokenCapacity);
+    runtime->token_bytes = 0;
+    clear_mfa(runtime);
+    erase_captcha(runtime);
 }
 
 void clear_request(UserAuthCoordinatorRuntime* runtime) noexcept {
@@ -122,31 +122,21 @@ void clear_mfa(UserAuthCoordinatorRuntime* runtime) noexcept {
 
 void clear_captcha(UserAuthCoordinatorRuntime* runtime) noexcept {
     ++runtime->captcha_revision;
-    // The six CAPTCHA strings are adjacent, from the service to the user flow.
-    clear_secret(runtime, kCaptchaServiceOffset, kUserAuthCoordinatorSecretBytes - kCaptchaServiceOffset);
-    runtime->captcha_service_bytes = 0;
-    runtime->captcha_sitekey_bytes = 0;
-    runtime->captcha_rqdata_bytes = 0;
-    runtime->captcha_rqtoken_bytes = 0;
-    runtime->captcha_session_bytes = 0;
-    runtime->captcha_flow_bytes = 0;
-    runtime->captcha_invisible = false;
+    erase_captcha(runtime);
 }
 
 void clear_tail(UserAuthCoordinatorRuntime* runtime, u32 offset, u32 bytes, u32 capacity) noexcept {
-    if (bytes < capacity) {
-        secure_clear_bytes(secret(runtime, offset) + bytes, capacity - bytes);
-    }
+    if (bytes < capacity) secure_clear_bytes(secret(runtime, offset) + bytes, capacity - bytes);
 }
 
-} // namespace user_auth_coordinator_detail
+}
 namespace {
 
 inline Slice<char> char_storage(UserAuthCoordinatorRuntime* runtime, u32 offset, u32 capacity) noexcept {
     return Slice<char>{reinterpret_cast<char*>(secret(runtime, offset)), capacity};
 }
 
-} // namespace
+}
 namespace user_auth_coordinator_detail {
 
 UserAuthResponseStorage response_storage(UserAuthCoordinatorRuntime* runtime) noexcept {
@@ -162,14 +152,23 @@ UserAuthResponseStorage response_storage(UserAuthCoordinatorRuntime* runtime) no
                                    char_storage(runtime, kCaptchaFlowOffset, kCaptchaFlowCapacity)};
 }
 
-} // namespace user_auth_coordinator_detail
+}
 namespace {
 
 inline SecureBuffer partition(UserAuthCoordinatorRuntime* runtime, u32 offset, u32 capacity, u32 bytes) noexcept {
-    return SecureBuffer{secret(runtime, offset), capacity, bytes, true};
+    return SecureBuffer{secret(runtime, offset), capacity, bytes};
 }
 
-} // namespace
+// The MFA code as sent: a WebAuthn assertion as given, another code normalized into the token partition (the caller
+// clears it after the write). Null, with nothing written, when the code does not normalize.
+const SecureBuffer* prepare_code(UserAuthCoordinatorRuntime* runtime, const UserAuthMfaInput& input,
+                                 SecureBuffer* normalized) noexcept {
+    if (input.type == UserAuthMfaType::webauthn) return input.code;
+    *normalized = partition(runtime, kTokenOffset, kLoginMfaNormalizedCodeBytes, 0);
+    return login_mfa_prepare_code(input.type, secure_buffer_view(*input.code), normalized) ? normalized : nullptr;
+}
+
+}
 namespace user_auth_coordinator_detail {
 
 UserAuthCoordinatorPhase coordinator_phase(UserAuthPhase phase) noexcept {
@@ -185,7 +184,7 @@ UserAuthCoordinatorPhase coordinator_phase(UserAuthPhase phase) noexcept {
     return index < sizeof(kPhases) ? kPhases[index] : P::failed;
 }
 
-} // namespace user_auth_coordinator_detail
+}
 namespace {
 
 UserAuthCoordinatorResult fail(UserAuthCoordinator* coordinator, UserAuthCoordinatorError error,
@@ -210,7 +209,7 @@ UserAuthCoordinatorResult submit_failed(UserAuthCoordinator* coordinator, RestCl
 
 u64 claim_request_id(UserAuthCoordinator* coordinator) noexcept {
     const u64 request_id = coordinator->next_request_id == 0 ? 1 : coordinator->next_request_id;
-    coordinator->next_request_id = request_id == ~0ull ? 1 : request_id + 1;
+    coordinator->next_request_id = request_id + 1;
     return request_id;
 }
 
@@ -225,7 +224,7 @@ RestClientSubmitResult submit_prepared(UserAuthCoordinator* coordinator,
     const u32 capacity = runtime->phone_context_active ? kPhoneTokenOffset : runtime->request_capacity;
     if (body_offset > capacity || body_bytes > capacity - body_offset)
         return {RestClientSubmitError::body_capacity};
-    SecureBuffer body{runtime->secrets.data + body_offset, runtime->request_capacity - body_offset, body_bytes, true};
+    SecureBuffer body{runtime->secrets.data + body_offset, runtime->request_capacity - body_offset, body_bytes};
     SecureBuffer rqtoken =
         partition(runtime, kCaptchaRqtokenOffset, kCaptchaRqtokenCapacity, runtime->captcha_rqtoken_bytes);
     SecureBuffer session =
@@ -236,9 +235,7 @@ RestClientSubmitResult submit_prepared(UserAuthCoordinator* coordinator,
         RestUserAuthRequest{&body, captcha_key, retry && rqtoken.bytes != 0 ? &rqtoken : nullptr,
                             retry && session.bytes != 0 ? &session : nullptr, request_id,
                             kRestClientDefaultTimeoutMs, operation});
-    if (!submitted.ok()) {
-        return submitted;
-    }
+    if (!submitted.ok()) return submitted;
     runtime->retained_request_bytes = body_bytes;
     runtime->active_body_offset = body_offset;
     runtime->active_captcha_revision = runtime->captcha_revision;
@@ -254,23 +251,22 @@ RestClientSubmitResult submit_prepared(UserAuthCoordinator* coordinator,
         coordinator->state.phase = UserAuthCoordinatorPhase::reset_mfa_pending;
     if (operation == UserAuthOperation::phone_resend)
         coordinator->state.phase = UserAuthCoordinatorPhase::phone_resend_pending;
-    if (operation == UserAuthOperation::mfa_sms_send) {
+    if (operation == UserAuthOperation::mfa_sms_send)
         coordinator->state.phase = UserAuthCoordinatorPhase::sms_send_pending;
-    }
     return submitted;
 }
 
 // A request that is one secret string (the login to recover, a verification link's token), from an idle owner.
 UserAuthCoordinatorResult submit_text(UserAuthCoordinator* coordinator, const SecureBuffer* text, u32 maximum,
-                                      UserAuthTransitionResult (*begin)(UserAuthState*) noexcept,
+                                      UserAuthPhase pending,
                                       UserAuthWriteResult (*write)(Utf8View, Slice<u8>) noexcept,
                                       UserAuthOperation operation) noexcept {
     auto* runtime = runtime_of(coordinator);
     if (!runtime || runtime->reset_owner || runtime->transport_stopped || runtime->active_request_id ||
-        !locked_input(text, maximum))
+        !secure_input(text, maximum))
         return fail(coordinator, UserAuthCoordinatorError::invalid_input);
     UserAuthState next = runtime->flow;
-    if (!begin(&next).ok()) return fail(coordinator, UserAuthCoordinatorError::state);
+    if (!user_auth_state_begin(&next, pending).ok()) return fail(coordinator, UserAuthCoordinatorError::state);
     const auto written = write(secure_utf8(*text), {secret(runtime, kScratchOffset), runtime->request_capacity});
     if (!written.ok()) { clear_request(runtime); return fail(coordinator, UserAuthCoordinatorError::request_write); }
     const auto submitted = submit_prepared(coordinator, runtime, next, operation, written.bytes, nullptr,
@@ -283,14 +279,13 @@ UserAuthCoordinatorResult submit_text(UserAuthCoordinator* coordinator, const Se
     return coordinator->state;
 }
 
-} // namespace
+}
 
 static UserAuthCoordinatorResult start_coordinator(UserAuthCoordinator* coordinator, bool reset) noexcept {
     reset_value<UserAuthCoordinator>(coordinator);
-    coordinator->runtime = commit_pages(kRuntimeBytes);
-    if (!coordinator->runtime) {
+    coordinator->runtime = app_detail::owner_pages_allocate(kRuntimeBytes);
+    if (!coordinator->runtime)
         return fail(coordinator, UserAuthCoordinatorError::memory, thread_last_error());
-    }
     UserAuthCoordinatorRuntime* runtime = runtime_of(coordinator);
     runtime->request_capacity = reset ? kUserAuthResetCoordinatorRequestBytes : kUserAuthCoordinatorRequestBytes;
     runtime->reset_owner = reset;
@@ -329,7 +324,7 @@ UserAuthCoordinatorResult user_auth_coordinator_submit_reset(UserAuthCoordinator
     const SecureBuffer* token, const SecureBuffer* password) noexcept {
     auto* runtime = runtime_of(coordinator);
     if (!runtime || !runtime->reset_owner || runtime->transport_stopped || runtime->active_request_id ||
-        !locked_input(password, kUserAuthMaximumPasswordBytes))
+        !secure_input(password, kUserAuthMaximumPasswordBytes))
         return fail(coordinator, UserAuthCoordinatorError::invalid_input);
     if (coordinator->state.phase == UserAuthCoordinatorPhase::failed ||
         coordinator->state.phase == UserAuthCoordinatorPhase::stopping ||
@@ -338,10 +333,10 @@ UserAuthCoordinatorResult user_auth_coordinator_submit_reset(UserAuthCoordinator
     const bool retry = token == nullptr;
     if (retry ? !runtime->reset_prefix_retry || !runtime->continuation_token_bytes :
         runtime->reset_context_active || runtime->flow.phase != UserAuthPhase::idle ||
-        !locked_input(token, kLoginResetMaximumTokenBytes))
+        !secure_input(token, kLoginResetMaximumTokenBytes))
         return fail(coordinator, UserAuthCoordinatorError::invalid_input);
     UserAuthState next = runtime->flow;
-    if (!user_auth_state_begin_reset(&next).ok()) return fail(coordinator, UserAuthCoordinatorError::state);
+    if (!user_auth_state_begin(&next, UserAuthPhase::reset_pending).ok()) return fail(coordinator, UserAuthCoordinatorError::state);
     u32 bytes = 0, prefix = runtime->continuation_token_bytes;
     if (retry) {
         const auto written = user_auth_write_reset_password_tail(secure_utf8(*password),
@@ -376,20 +371,14 @@ static UserAuthCoordinatorResult submit_reset_mfa(UserAuthCoordinator* coordinat
     if (!runtime || runtime->transport_stopped || runtime->active_request_id ||
         runtime->flow.phase != UserAuthPhase::mfa_required || !runtime->continuation_base_bytes ||
         !runtime->ticket_bytes || !(runtime->mfa_capabilities & login_mfa_capability(input.type)) ||
-        input.captcha_key || !locked_input(input.code, user_auth_mfa_data_maximum(input.type)) ||
+        input.captcha_key || !secure_input(input.code, user_auth_mfa_data_maximum(input.type)) ||
         (runtime->continuation_retry_at_ms && clock_monotonic_milliseconds() < runtime->continuation_retry_at_ms))
         return fail(coordinator, UserAuthCoordinatorError::state);
     UserAuthState next = runtime->flow;
     if (!user_auth_state_begin_mfa(&next, input.type).ok()) return fail(coordinator, UserAuthCoordinatorError::state);
     SecureBuffer normalized{};
-    const SecureBuffer* code = input.code;
-    if (input.type != UserAuthMfaType::webauthn) {
-        normalized = partition(runtime, kTokenOffset, kLoginMfaNormalizedCodeBytes, 0);
-        if (!login_mfa_prepare_code(input.type, secure_buffer_view(*code), &normalized).ok()) {
-            secure_buffer_clear(&normalized); return fail(coordinator, UserAuthCoordinatorError::invalid_input);
-        }
-        code = &normalized;
-    }
+    const SecureBuffer* code = prepare_code(runtime, input, &normalized);
+    if (!code) return fail(coordinator, UserAuthCoordinatorError::invalid_input);
     const Utf8View ticket{reinterpret_cast<const char*>(secret(runtime, kTicketOffset)), runtime->ticket_bytes};
     const u32 offset = runtime->continuation_base_bytes - 1;
     const auto written = user_auth_write_reset_mfa_suffix(secure_utf8(*code), ticket, input.type,
@@ -411,21 +400,17 @@ static UserAuthCoordinatorResult submit_reset_mfa(UserAuthCoordinator* coordinat
 UserAuthCoordinatorResult user_auth_coordinator_submit_password(
     UserAuthCoordinator* coordinator, const UserAuthPasswordInput& input) noexcept {
     UserAuthCoordinatorRuntime* runtime = runtime_of(coordinator);
-    if (!runtime || runtime->reset_owner || runtime->transport_stopped || !locked_input(input.login, kUserAuthMaximumLoginBytes) ||
-        !locked_input(input.password, kUserAuthMaximumPasswordBytes) || runtime->active_request_id != 0) {
+    if (!runtime || runtime->reset_owner || runtime->transport_stopped || !secure_input(input.login, kUserAuthMaximumLoginBytes) ||
+        !secure_input(input.password, kUserAuthMaximumPasswordBytes) || runtime->active_request_id != 0)
         return fail(coordinator, UserAuthCoordinatorError::invalid_input);
-    }
     const bool retry = captcha_retry(runtime->flow, UserAuthPhase::password_pending);
     if (retry != (input.captcha_key != nullptr) ||
-        (input.captcha_key && !locked_input(input.captcha_key, kUserAuthMaximumCaptchaKeyBytes))) {
+        (input.captcha_key && !secure_input(input.captcha_key, kUserAuthMaximumCaptchaKeyBytes)))
         return fail(coordinator, UserAuthCoordinatorError::state);
-    }
     UserAuthState next = runtime->flow;
     const UserAuthTransitionResult transition =
-        retry ? user_auth_state_resume_captcha(&next) : user_auth_state_begin_password(&next);
-    if (!transition.ok()) {
-        return fail(coordinator, UserAuthCoordinatorError::state);
-    }
+        retry ? user_auth_state_resume_captcha(&next) : user_auth_state_begin(&next, UserAuthPhase::password_pending);
+    if (!transition.ok()) return fail(coordinator, UserAuthCoordinatorError::state);
     const UserAuthWriteResult written = user_auth_write_password_request(
         UserAuthPasswordRequest{secure_utf8(*input.login), secure_utf8(*input.password), input.undelete},
         Slice<u8>{secret(runtime, kScratchOffset), runtime->request_capacity});
@@ -452,7 +437,7 @@ UserAuthCoordinatorResult user_auth_coordinator_submit_password(
 
 UserAuthCoordinatorResult user_auth_coordinator_submit_recovery(
     UserAuthCoordinator* coordinator, const SecureBuffer* login) noexcept {
-    return submit_text(coordinator, login, kUserAuthMaximumLoginBytes, user_auth_state_begin_recovery,
+    return submit_text(coordinator, login, kUserAuthMaximumLoginBytes, UserAuthPhase::recovery_pending,
                        user_auth_write_recovery_request, UserAuthOperation::recovery);
 }
 
@@ -464,7 +449,7 @@ static UserAuthCoordinatorResult submit_phone(UserAuthCoordinator* coordinator, 
         !runtime->continuation_base_bytes || runtime->continuation_base_bytes > kPhoneTokenOffset ||
         runtime->continuation_token_bytes || (runtime->continuation_retry_at_ms && clock_monotonic_milliseconds() < runtime->continuation_retry_at_ms))
         return fail(coordinator, UserAuthCoordinatorError::state);
-    if (verify && (!locked_input(code, kUserAuthPhoneCodeBytes) ||
+    if (verify && (!secure_input(code, kUserAuthPhoneCodeBytes) ||
         !user_auth_phone_code_valid(secure_utf8(*code))))
         return fail(coordinator, UserAuthCoordinatorError::invalid_input);
     const u32 base = runtime->continuation_base_bytes;
@@ -513,7 +498,7 @@ SecureBufferResult user_auth_coordinator_take_phone_reset_token(UserAuthCoordina
 
 UserAuthCoordinatorResult user_auth_coordinator_submit_verification(
     UserAuthCoordinator* coordinator, const SecureBuffer* link_token) noexcept {
-    return submit_text(coordinator, link_token, kLoginVerificationMaximumTokenBytes, user_auth_state_begin_verification,
+    return submit_text(coordinator, link_token, kLoginVerificationMaximumTokenBytes, UserAuthPhase::verification_pending,
                        login_verification_write_request, UserAuthOperation::verification);
 }
 
@@ -521,7 +506,7 @@ UserAuthCoordinatorResult user_auth_coordinator_submit_browser_handoff_exchange(
     UserAuthCoordinator* coordinator, const SecureBuffer* exchange_request) noexcept {
     auto* runtime = runtime_of(coordinator);
     if (!runtime || runtime->transport_stopped ||
-        !locked_input(exchange_request, kBrowserSignInMaximumBodyBytes))
+        !secure_input(exchange_request, kBrowserSignInMaximumBodyBytes))
         return fail(coordinator, UserAuthCoordinatorError::invalid_input);
     if (runtime->reset_owner || runtime->reset_context_active || runtime->phone_context_active ||
         runtime->active_request_id || (runtime->flow.phase != UserAuthPhase::idle &&
@@ -533,7 +518,7 @@ UserAuthCoordinatorResult user_auth_coordinator_submit_browser_handoff_exchange(
         {runtime->structurals, kStructuralCount}, 16))
         return fail(coordinator, UserAuthCoordinatorError::invalid_input);
     UserAuthState next = runtime->flow;
-    if (!user_auth_state_begin_browser_exchange(&next).ok())
+    if (!user_auth_state_begin(&next, UserAuthPhase::browser_exchange_pending).ok())
         return fail(coordinator, UserAuthCoordinatorError::state);
     copy_bytes(secret(runtime, kScratchOffset), exchange_request->data, exchange_request->bytes);
     const auto submitted = submit_prepared(coordinator, runtime, next,
@@ -541,9 +526,7 @@ UserAuthCoordinatorResult user_auth_coordinator_submit_browser_handoff_exchange(
     // Enqueueing the request synchronously copies the protected body. Neither
     // success nor failure retains a credential for a later implicit replay.
     clear_request(runtime);
-    if (!submitted.ok()) {
-        return submit_failed(coordinator, submitted.error);
-    }
+    if (!submitted.ok()) return submit_failed(coordinator, submitted.error);
     clear_retained(runtime);
     return coordinator->state;
 }
@@ -554,40 +537,25 @@ UserAuthCoordinatorResult user_auth_coordinator_submit_mfa(UserAuthCoordinator* 
     if (runtime && runtime->reset_context_active) return submit_reset_mfa(coordinator, input);
     const u32 data_maximum = user_auth_mfa_data_maximum(input.type);
     if (!runtime || runtime->transport_stopped || data_maximum == 0 ||
-        !locked_input(input.code, data_maximum) || runtime->ticket_bytes == 0 ||
-        runtime->login_instance_bytes == 0 || runtime->active_request_id != 0) {
+        !secure_input(input.code, data_maximum) || runtime->ticket_bytes == 0 ||
+        runtime->login_instance_bytes == 0 || runtime->active_request_id != 0)
         return fail(coordinator, UserAuthCoordinatorError::invalid_input);
-    }
     const bool retry = captcha_retry(runtime->flow, UserAuthPhase::mfa_pending);
     if (retry != (input.captcha_key != nullptr) ||
-        (input.captcha_key && !locked_input(input.captcha_key, kUserAuthMaximumCaptchaKeyBytes))) {
+        (input.captcha_key && !secure_input(input.captcha_key, kUserAuthMaximumCaptchaKeyBytes)))
         return fail(coordinator, UserAuthCoordinatorError::state);
-    }
     UserAuthState next = runtime->flow;
     UserAuthTransitionResult transition{};
     if (retry) {
-        if (next.mfa_type != input.type) {
-            return fail(coordinator, UserAuthCoordinatorError::state);
-        }
+        if (next.mfa_type != input.type) return fail(coordinator, UserAuthCoordinatorError::state);
         transition = user_auth_state_resume_captcha(&next);
     } else {
         transition = user_auth_state_begin_mfa(&next, input.type);
     }
-    if (!transition.ok()) {
-        return fail(coordinator, UserAuthCoordinatorError::state);
-    }
+    if (!transition.ok()) return fail(coordinator, UserAuthCoordinatorError::state);
     SecureBuffer normalized_code{};
-    const SecureBuffer* prepared_code = input.code;
-    if (input.type != UserAuthMfaType::webauthn) {
-        normalized_code = partition(runtime, kTokenOffset, kLoginMfaNormalizedCodeBytes, 0);
-        const LoginMfaCodeResult prepared =
-            login_mfa_prepare_code(input.type, secure_buffer_view(*input.code), &normalized_code);
-        if (!prepared.ok()) {
-            secure_buffer_clear(&normalized_code);
-            return fail(coordinator, UserAuthCoordinatorError::invalid_input);
-        }
-        prepared_code = &normalized_code;
-    }
+    const SecureBuffer* prepared_code = prepare_code(runtime, input, &normalized_code);
+    if (!prepared_code) return fail(coordinator, UserAuthCoordinatorError::invalid_input);
     const UserAuthWriteResult written = user_auth_write_mfa_request(
         UserAuthMfaRequest{
             secure_utf8(*prepared_code),
@@ -596,9 +564,7 @@ UserAuthCoordinatorResult user_auth_coordinator_submit_mfa(UserAuthCoordinator* 
                      runtime->login_instance_bytes},
             input.type},
         Slice<u8>{secret(runtime, kScratchOffset), runtime->request_capacity});
-    if (normalized_code.data) {
-        secure_buffer_clear(&normalized_code);
-    }
+    if (normalized_code.data) secure_buffer_clear(&normalized_code);
     if (!written.ok()) {
         secure_clear_bytes(secret(runtime, kScratchOffset), runtime->request_capacity);
         return fail(coordinator, UserAuthCoordinatorError::request_write);
@@ -653,23 +619,19 @@ UserAuthCoordinatorResult user_auth_coordinator_submit_captcha(UserAuthCoordinat
         runtime->active_operation == UserAuthOperation::browser_handoff_exchange ||
         runtime->active_body_offset > runtime->request_capacity ||
         runtime->retained_request_bytes > runtime->request_capacity - runtime->active_body_offset ||
-        !locked_input(solution, kUserAuthMaximumCaptchaKeyBytes) ||
+        !secure_input(solution, kUserAuthMaximumCaptchaKeyBytes) ||
         (runtime->phone_context_active && (runtime->active_body_offset != 0 ||
             runtime->retained_request_bytes > kPhoneTokenOffset))) {
         return fail(coordinator, UserAuthCoordinatorError::state);
     }
     UserAuthState next = runtime->flow;
     const UserAuthTransitionResult resumed = user_auth_state_resume_captcha(&next);
-    if (!resumed.ok()) {
-        return fail(coordinator, UserAuthCoordinatorError::state);
-    }
+    if (!resumed.ok()) return fail(coordinator, UserAuthCoordinatorError::state);
     const u64 request_id = claim_request_id(coordinator);
     const RestClientSubmitResult submitted =
         submit_prepared(coordinator, runtime, next, runtime->active_operation,
                         runtime->retained_request_bytes, solution, request_id, runtime->active_body_offset);
-    if (!submitted.ok()) {
-        return submit_failed(coordinator, submitted.error);
-    }
+    if (!submitted.ok()) return submit_failed(coordinator, submitted.error);
     clear_captcha(runtime);
     runtime->active_captcha_revision = runtime->captcha_revision;
     return coordinator->state;
@@ -678,9 +640,8 @@ UserAuthCoordinatorResult user_auth_coordinator_submit_captcha(UserAuthCoordinat
 UserAuthCoordinatorResult user_auth_coordinator_pump(UserAuthCoordinator* coordinator,
                                                      UserAuthCoordinatorEvent* event) noexcept {
     UserAuthCoordinatorRuntime* runtime = runtime_of(coordinator);
-    if (!runtime || runtime->transport_stopped) {
+    if (!runtime || runtime->transport_stopped)
         return fail(coordinator, UserAuthCoordinatorError::invalid_input);
-    }
     reset_value<UserAuthCoordinatorEvent>(event);
     if (coordinator->state.phase == UserAuthCoordinatorPhase::stopping ||
         coordinator->state.phase == UserAuthCoordinatorPhase::failed) return coordinator->state;
@@ -731,8 +692,7 @@ SecureBufferResult user_auth_coordinator_copy_secret(const UserAuthCoordinator* 
     u32 offset = kWebauthnOffset;
     u32 bytes = runtime->webauthn_bytes;
     switch (kind) {
-    case UserAuthCoordinatorSecretKind::webauthn_challenge:
-        break;
+    case UserAuthCoordinatorSecretKind::webauthn_challenge: break;
     case UserAuthCoordinatorSecretKind::captcha_sitekey:
         offset = kCaptchaSitekeyOffset;
         bytes = runtime->captcha_sitekey_bytes;
@@ -746,9 +706,7 @@ SecureBufferResult user_auth_coordinator_copy_secret(const UserAuthCoordinator* 
         bytes = runtime->captcha_flow_bytes;
         break;
     }
-    if (bytes == 0) {
-        return SecureBufferResult{0, ERROR_NOT_FOUND, SecureBufferError::invalid_input};
-    }
+    if (bytes == 0) return SecureBufferResult{0, ERROR_NOT_FOUND, SecureBufferError::invalid_input};
     return secure_buffer_assign(output, ConstSlice<u8>{secret(runtime, offset), bytes});
 }
 
@@ -757,9 +715,8 @@ CaptchaChallengeSnapshot user_auth_coordinator_captcha_snapshot(
     const UserAuthCoordinatorRuntime* runtime = runtime_of(coordinator);
     if (!runtime ||
         runtime->flow.phase != UserAuthPhase::captcha_required ||
-        coordinator->state.phase != UserAuthCoordinatorPhase::captcha_required) {
+        coordinator->state.phase != UserAuthCoordinatorPhase::captcha_required)
         return {};
-    }
     return CaptchaChallengeSnapshot{
         runtime->captcha_service_bytes, runtime->captcha_sitekey_bytes,
         runtime->captcha_rqdata_bytes, runtime->captcha_rqtoken_bytes,
@@ -773,9 +730,8 @@ UserAuthCoordinatorResult user_auth_coordinator_take_profile(UserAuthCoordinator
                                                              u32 stop_timeout_ms) noexcept {
     UserAuthCoordinatorRuntime* runtime = runtime_of(coordinator);
     if (!runtime ||
-        runtime->flow.phase != UserAuthPhase::authenticated || runtime->token_bytes == 0) {
+        runtime->flow.phase != UserAuthPhase::authenticated || runtime->token_bytes == 0)
         return fail(coordinator, UserAuthCoordinatorError::invalid_input);
-    }
     if (!runtime->transport_stopped) {
         const RestClientResult stopped =
             rest_client_stop(&coordinator->transport, stop_timeout_ms);
@@ -790,9 +746,8 @@ UserAuthCoordinatorResult user_auth_coordinator_take_profile(UserAuthCoordinator
     SecureBuffer token{};
     const SecureBufferResult initialized =
         secure_buffer_initialize(&token, kAccountProfileMaximumCredentialBytes);
-    if (!initialized.ok()) {
+    if (!initialized.ok())
         return fail(coordinator, UserAuthCoordinatorError::memory, initialized.native_error);
-    }
     const SecureBufferResult assigned =
         secure_buffer_assign(&token, ConstSlice<u8>{secret(runtime, kTokenOffset), runtime->token_bytes});
     if (!assigned.ok()) {
@@ -824,9 +779,7 @@ UserAuthCoordinatorResult user_auth_coordinator_status(const UserAuthCoordinator
 UserAuthCoordinatorResult user_auth_coordinator_stop(UserAuthCoordinator* coordinator,
                                                      u32 timeout_ms) noexcept {
     UserAuthCoordinatorRuntime* runtime = runtime_of(coordinator);
-    if (!runtime) {
-        return fail(coordinator, UserAuthCoordinatorError::invalid_input);
-    }
+    if (!runtime) return fail(coordinator, UserAuthCoordinatorError::invalid_input);
     // Keep the exact admitted request receipt across a failed join. Stop never
     // consumes authentication data, even when a successful response races it.
     const u64 stopping_request_id =
@@ -858,7 +811,7 @@ UserAuthCoordinatorResult user_auth_coordinator_stop(UserAuthCoordinator* coordi
         runtime->transport_stopped = true;
     }
     secure_buffer_release(&runtime->secrets);
-    secure_clear_bytes(runtime, kRuntimeBytes);
+    app_detail::owner_wipe_written(runtime, kRuntimeBytes);
     pages_release(runtime);
     UserAuthCoordinatorResult stopped{};
     stopped.phase = UserAuthCoordinatorPhase::stopped;
@@ -872,4 +825,4 @@ UserAuthCoordinatorResult user_auth_coordinator_stop(UserAuthCoordinator* coordi
     return stopped;
 }
 
-} // namespace maicord
+}

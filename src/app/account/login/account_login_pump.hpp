@@ -1,5 +1,6 @@
 #pragma once
 
+#include "maicord/core/interlocked.hpp"
 #include "maicord/core/virtual_memory.hpp"
 #include "maicord/os/thread.hpp"
 #include "maicord/app/net/signed_out_session.hpp"
@@ -11,39 +12,17 @@
 namespace maicord {
 namespace {
 
-bool load_remote_user_id(AccountLoginRuntime* runtime) noexcept {
-    char payload[kRemoteAuthMaximumUserPayloadBytes];
-    u32 payload_bytes = 0;
-    const bool copied = remote_auth_client_copy_user(
-        runtime->remote_auth, Slice<char>{payload, static_cast<u32>(sizeof(payload))}, &payload_bytes);
-    RemoteAuthUserPreview preview{};
-    const RemoteAuthUserPreviewResult parsed =
-        copied ? remote_auth_parse_user_preview(Utf8View{payload, payload_bytes}, &preview)
-               : RemoteAuthUserPreviewResult{0, RemoteAuthUserPreviewError::invalid_input};
-    secure_clear_bytes(payload, sizeof(payload));
-    if (!parsed.ok() || preview.user_id == 0) {
-        runtime->error = AccountLoginError::remote_auth;
-        runtime->remote_status.native_error = ERROR_INVALID_DATA;
-        runtime->remote_status.handshake_error = RemoteAuthHandshakeError::invalid_user_payload;
-        return false;
-    }
-    runtime->user_id = preview.user_id;
-    return true;
-}
-
 bool profile_failure(AccountLoginRuntime* runtime, u32 native_error) noexcept {
     runtime->error = AccountLoginError::profile;
     runtime->profile_native_error = native_error;
-    if (runtime->remote_mode)
-        runtime->remote_status.native_error = native_error;
+    if (runtime->remote_mode) runtime->remote_status.native_error = native_error;
     return false;
 }
 
 bool commit_login_profile(AccountLoginRuntime* runtime) noexcept {
     const AccountProfilePromotionResult committed =
         account_profile_promotion_commit(&runtime->promotion, runtime->profile_path);
-    if (!committed.ok())
-        return profile_failure(runtime, committed.native_error);
+    if (!committed.ok()) return profile_failure(runtime, committed.native_error);
     runtime->error = AccountLoginError::none;
     runtime->profile_native_error = 0;
     runtime->profile_saved = true;
@@ -56,15 +35,29 @@ bool commit_login_profile(AccountLoginRuntime* runtime) noexcept {
     return true;
 }
 
+// Moves the taken credential into the promotion (profile is released either way) and saves it.
+bool stage_profile(AccountLoginRuntime* runtime, AccountProfile* profile) noexcept {
+    const AccountProfilePromotionResult staged = account_profile_promotion_stage(&runtime->promotion, profile);
+    account_profile_release(profile);
+    if (!staged.ok()) return profile_failure(runtime, staged.native_error);
+    runtime->authenticated_pending = false;
+    return commit_login_profile(runtime);
+}
+
 bool stage_remote_profile(AccountLoginRuntime* runtime) noexcept {
-    if (runtime->user_id == 0 && !load_remote_user_id(runtime)) {
+    // The worker publishes the ID with the mobile preview; a login without that preview has none.
+    if (runtime->user_id == 0)
+        runtime->user_id = static_cast<u64>(read_acquire(&runtime->remote_auth.user_id));
+    if (runtime->user_id == 0) {
+        runtime->error = AccountLoginError::remote_auth;
+        runtime->remote_status.native_error = ERROR_INVALID_DATA;
+        runtime->remote_status.handshake_error = RemoteAuthHandshakeError::invalid_user_payload;
         return false;
     }
     AccountProfile profile{};
     const SecureBufferResult initialized =
         secure_buffer_initialize(&profile.credential, kAccountProfileMaximumCredentialBytes);
-    if (!initialized.ok())
-        return profile_failure(runtime, initialized.native_error);
+    if (!initialized.ok()) return profile_failure(runtime, initialized.native_error);
     profile.metadata = AccountProfileMetadata{runtime->user_id};
     const SecureBufferResult taken =
         remote_auth_client_take_credential(&runtime->remote_auth, &profile.credential);
@@ -72,13 +65,7 @@ bool stage_remote_profile(AccountLoginRuntime* runtime) noexcept {
         account_profile_release(&profile);
         return profile_failure(runtime, taken.native_error);
     }
-    const AccountProfilePromotionResult staged =
-        account_profile_promotion_stage(&runtime->promotion, &profile);
-    account_profile_release(&profile);
-    if (!staged.ok())
-        return profile_failure(runtime, staged.native_error);
-    runtime->authenticated_pending = false;
-    return commit_login_profile(runtime);
+    return stage_profile(runtime, &profile);
 }
 
 bool stage_coordinator_profile(AccountLoginRuntime* runtime) noexcept {
@@ -95,14 +82,8 @@ bool stage_coordinator_profile(AccountLoginRuntime* runtime) noexcept {
     }
     AccountProfile profile{};
     const auto promoted = user_auth_coordinator_take_profile(&runtime->coordinator, runtime->user_id, &profile, 5'000);
-    if (!promoted.ok())
-        return profile_failure(runtime, promoted.native_error);
-    const auto staged = account_profile_promotion_stage(&runtime->promotion, &profile);
-    account_profile_release(&profile);
-    if (!staged.ok())
-        return profile_failure(runtime, staged.native_error);
-    runtime->authenticated_pending = false;
-    return commit_login_profile(runtime);
+    if (!promoted.ok()) return profile_failure(runtime, promoted.native_error);
+    return stage_profile(runtime, &profile);
 }
 
 AccountLoginStatus pump_remote_auth(AccountLoginRuntime* runtime) noexcept {
@@ -110,15 +91,9 @@ AccountLoginStatus pump_remote_auth(AccountLoginRuntime* runtime) noexcept {
     RemoteAuthClientEvent event{};
     while (remote_auth_client_pop_event(&runtime->remote_auth, &event)) {
         runtime->last_remote_event = event.kind;
-        if (event.kind == RemoteAuthClientEventKind::authenticated)
-            runtime->authenticated_pending = true;
+        if (event.kind == RemoteAuthClientEventKind::authenticated) runtime->authenticated_pending = true;
     }
     runtime->remote_status = remote_auth_client_status(&runtime->remote_auth);
-    if (runtime->last_remote_event == RemoteAuthClientEventKind::mobile_pending &&
-        !load_remote_user_id(runtime)) {
-        remote_auth_client_cancel(&runtime->remote_auth);
-        return login_status(runtime);
-    }
     const bool profile_retry = account_profile_promotion_has_credential(runtime->promotion);
     if ((runtime->authenticated_pending || profile_retry) &&
         !runtime->profile_saved) {
@@ -128,9 +103,8 @@ AccountLoginStatus pump_remote_auth(AccountLoginRuntime* runtime) noexcept {
             // handle; this is readiness, not an authentication rejection.
             return login_status(runtime);
         }
-        if (!(profile_retry ? commit_login_profile(runtime) : stage_remote_profile(runtime))) {
+        if (!(profile_retry ? commit_login_profile(runtime) : stage_remote_profile(runtime)))
             return login_status(runtime);
-        }
         const RemoteAuthClientResult stopped = remote_auth_client_stop(&runtime->remote_auth, 5'000);
         runtime->remote_active = false;
         if (!stopped.ok()) {
@@ -160,14 +134,9 @@ AccountLoginStatus module_login_pump(void* instance) noexcept {
     runtime->last_event = UserAuthCoordinatorEventKind::none;
     // A quarantined stop only tears down. Neither a pending browser
     // response nor a late QR completion may restart profile setup.
-    if (runtime->error == AccountLoginError::stop)
-        return login_status(runtime);
-    if (runtime->remote_mode) {
-        return pump_remote_auth(runtime);
-    }
-    if (!runtime->coordinator_started) {
-        return login_status(runtime);
-    }
+    if (runtime->error == AccountLoginError::stop) return login_status(runtime);
+    if (runtime->remote_mode) return pump_remote_auth(runtime);
+    if (!runtime->coordinator_started) return login_status(runtime);
     if (account_profile_promotion_has_credential(runtime->promotion) && !runtime->profile_saved) {
         commit_login_profile(runtime);
         return login_status(runtime);
@@ -193,8 +162,7 @@ AccountLoginStatus module_login_pump(void* instance) noexcept {
                 browser_login_stop(&runtime->browser, 5'000);
                 return login_status(runtime);
             }
-            if (!browser.accepted)
-                return login_status(runtime);
+            if (!browser.accepted) return login_status(runtime);
         }
     } else {
         pumped = user_auth_coordinator_pump(&runtime->coordinator, &event);
@@ -204,9 +172,8 @@ AccountLoginStatus module_login_pump(void* instance) noexcept {
         runtime->user_id = event.response.has_user_id ? event.response.user_id : runtime->user_id;
         runtime->error_code = event.response.has_error_code ? event.response.error_code : 0;
         runtime->account_suspended = event.response.suspended;
-        if (event.response.mfa_capabilities != 0) {
+        if (event.response.mfa_capabilities != 0)
             runtime->mfa_capabilities = event.response.mfa_capabilities;
-        }
     }
     if (!pumped.ok()) {
         runtime->error = AccountLoginError::coordinator;
@@ -284,8 +251,7 @@ AccountLoginStatus module_login_stop(void** instance, u32 timeout_ms) noexcept {
                 maximum(runtime->coordinator.state.retry_at_ms, stopped.retry_at_ms);
         }
         if (!stopped.ok()) {
-            if (!retained)
-                runtime->profile_native_error = stopped.native_error;
+            if (!retained) runtime->profile_native_error = stopped.native_error;
             retained = true;
         } else {
             runtime->coordinator_started = false;
@@ -293,8 +259,7 @@ AccountLoginStatus module_login_stop(void** instance, u32 timeout_ms) noexcept {
     }
     // Every independent owner receives stop/secret erasure even if an earlier
     // join failed. Keep the enclosing address while any owner remains.
-    if (retained)
-        return login_status(runtime);
+    if (retained) return login_status(runtime);
     const bool profile_saved = runtime->profile_saved;
     const bool remote_limited = runtime->remote_status.http_status == 429;
     const bool ordinary_limited = runtime->coordinator.state.http_status == 429;
@@ -313,5 +278,5 @@ AccountLoginStatus module_login_stop(void** instance, u32 timeout_ms) noexcept {
     return status;
 }
 
-} // namespace
-} // namespace maicord
+}
+}

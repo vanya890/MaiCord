@@ -42,16 +42,13 @@ struct Temporary {
     ~Temporary() noexcept {
         if (hash) hash_stream_destroy(hash);
         if (file != INVALID_HANDLE_VALUE) file_close(file);
-        SecureZeroMemory(digest, sizeof(digest));
     }
 };
-} // namespace
+}
 
 UpdateArtifactResult update_artifact_verify(ConstSlice<wchar_t> absolute_path,
     const UpdateManifest& approved, UpdateArtifact* output) noexcept {
-    if (!absolute_path.data || !absolute_path.count ||
-        absolute_path.count > kUpdateArtifactMaximumPathCharacters || !approved.version ||
-        !approved.artifact_bytes || approved.artifact_bytes > kUpdateArtifactMaximumBytes)
+    if (!absolute_path.data || !absolute_path.count || absolute_path.count > kUpdateArtifactMaximumPathCharacters)
         return result(UpdateArtifactError::invalid_input);
     if (!valid_path(absolute_path)) return result(UpdateArtifactError::path);
     wchar_t terminated[kUpdateArtifactMaximumPathCharacters + 1];
@@ -64,8 +61,7 @@ UpdateArtifactResult update_artifact_verify(ConstSlice<wchar_t> absolute_path,
     FileStat information{};
     if (!file_stat(temporary.file, &information)) return result(UpdateArtifactError::file, thread_last_error());
     if (information.kind != FileKind::regular) return result(UpdateArtifactError::file);
-    if (information.bytes != approved.artifact_bytes)
-        return result(UpdateArtifactError::size);
+    if (information.bytes != approved.artifact_bytes) return result(UpdateArtifactError::size);
     i32 status = hash_stream_begin(&temporary.hash, HashAlgorithm::sha256);
     if (status < 0) return result(UpdateArtifactError::hash, 0, status);
     u8 buffer[kUpdateArtifactReadBufferBytes];
@@ -89,13 +85,12 @@ UpdateArtifactResult update_artifact_verify(ConstSlice<wchar_t> absolute_path,
     status = hash_stream_destroy(temporary.hash);
     if (status < 0) return result(UpdateArtifactError::hash, 0, status);
     temporary.hash = nullptr;
-    if (!file_seek(temporary.file, 0, FileSeek::begin)) return result(UpdateArtifactError::read, thread_last_error());
+    if (!file_seek(temporary.file, 0)) return result(UpdateArtifactError::read, thread_last_error());
     UpdateArtifact candidate{};
     candidate.file = temporary.file;
     candidate.bytes = approved.artifact_bytes;
     candidate.version = approved.version;
     copy_bytes(candidate.sha256, temporary.digest, sizeof(candidate.sha256));
-    copy_bytes(candidate.manifest_sha256, approved.manifest_sha256, sizeof(candidate.manifest_sha256));
     *output = candidate;
     temporary.file = INVALID_HANDLE_VALUE;
     return result(UpdateArtifactError::none);
@@ -106,4 +101,4 @@ UpdateArtifactResult update_artifact_release(UpdateArtifact* artifact) noexcept 
     SecureZeroMemory(artifact, sizeof(*artifact));
     return result(UpdateArtifactError::none);
 }
-} // namespace maicord
+}

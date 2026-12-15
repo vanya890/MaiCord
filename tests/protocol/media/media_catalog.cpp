@@ -16,18 +16,14 @@ MediaCatalogDecodeResult decode(MediaCatalogOperation operation, Utf8View body, 
     return media_catalog_decode(operation, body, {index, 8192}, 16, {items, capacity}, {text, bytes});
 }
 void sentinel() noexcept {
-    for (auto& item : items)
-        item = {};
+    for (auto& item : items) item = {};
     items[0].width = 777;
-    for (u32 i = 0; i < sizeof(text); ++i)
-        text[i] = '~';
+    for (u32 i = 0; i < sizeof(text); ++i) text[i] = '~';
 }
 bool untouched() noexcept {
-    if (items[0].width != 777)
-        return false;
+    if (items[0].width != 777) return false;
     for (u32 i = 0; i < sizeof(text); ++i)
-        if (text[i] != '~')
-            return false;
+        if (text[i] != '~') return false;
     return true;
 }
 constexpr auto gif = utf8_literal(
@@ -40,8 +36,7 @@ Utf8View array_fixture(u32 count, Utf8View entry, bool packs = false) noexcept {
     else
         protocol_writer_append_literal(&w, "[");
     for (u32 i = 0; i < count; ++i) {
-        if (i)
-            protocol_writer_append_literal(&w, ",");
+        if (i) protocol_writer_append_literal(&w, ",");
         protocol_writer_append_bytes(&w, {reinterpret_cast<const u8*>(entry.data), entry.bytes});
     }
     if (packs)
@@ -89,12 +84,7 @@ void test_media_catalog(void (*check)(bool, const char*) noexcept) noexcept {
     check(written.ok() && same({reinterpret_cast<const char*>(target), written.bytes},
                                utf8_literal("/api/v9/gifs/search?q=dap&media_format=webp&locale=en-US&limit=20")),
           "media catalog: inline /gif search target is the client's integration request");
-    target[0] = 0x55;
-    query.limit = 50;
     query.format = MediaCatalogFormat::webm;
-    written = media_catalog_write_target(query, {target, 1});
-    check(written.error == MediaCatalogError::capacity && target[0] == 0x55,
-          "media catalog: target capacity failure preserves destination");
     query.query = utf8_literal("cat");
     query.operation = MediaCatalogOperation::gif_suggestions;
     query.limit = 5;
@@ -158,9 +148,9 @@ void test_media_catalog(void (*check)(bool, const char*) noexcept) noexcept {
 
     auto input = array_fixture(1, gif);
     auto result = decode(MediaCatalogOperation::gif_search, input);
-    check(result.ok() && result.item_count == 1 && result.source_count == 1 && !result.truncated &&
+    check(result.ok() && result.item_count == 1 && !result.truncated &&
               items[0].kind == MediaCatalogItemKind::gif && items[0].width == 200 &&
-              items[0].height == 100 && same(items[0].provider_id, utf8_literal("fixture-provider-id")) &&
+              items[0].height == 100 &&
               same(items[0].name, utf8_literal("Hello \xF0\x9F\x91\x8B")) &&
               same(items[0].send_url, utf8_literal("https://klipy.com/gifs/fixture")) &&
               byte_ranges_overlap(
@@ -169,10 +159,8 @@ void test_media_catalog(void (*check)(bool, const char*) noexcept) noexcept {
               !byte_ranges_overlap(
                   {reinterpret_cast<const u8*>(items[0].send_url.data), items[0].send_url.bytes},
                   {reinterpret_cast<const u8*>(input.data), input.bytes}),
-          "media catalog: real field family decodes into owned page text with opaque provider identity and "
-          "separate send/preview URLs");
-    for (u32 i = 0; i < input.bytes; ++i)
-        generated[i] = '?';
+          "media catalog: real field family decodes into owned page text with separate send/preview URLs");
+    for (u32 i = 0; i < input.bytes; ++i) generated[i] = '?';
     check(same(items[0].send_url, utf8_literal("https://klipy.com/gifs/fixture")),
           "media catalog: released response bank cannot change selected GIF send URL");
     const auto categories = utf8_literal(
@@ -196,15 +184,14 @@ void test_media_catalog(void (*check)(bool, const char*) noexcept) noexcept {
     const auto landing_measure =
         media_catalog_measure(MediaCatalogOperation::gif_categories, landing_input, {index, 8192}, 16);
     result = decode(MediaCatalogOperation::gif_categories, landing_input);
-    check(landing_measure.ok() && result.ok() && result.item_count == 2 && result.source_count == 2 &&
+    check(landing_measure.ok() && result.ok() && result.item_count == 2 &&
               result.text_bytes == landing_measure.text_bytes &&
               items[0].kind == MediaCatalogItemKind::gif &&
-              same(items[0].provider_id, utf8_literal("fixture-provider-id")) &&
               items[1].kind == MediaCatalogItemKind::category && same(items[1].name, utf8_literal("hello")),
           "media catalog: one supplied Trending preview precedes categories independently of wire member "
           "order");
     result = decode(MediaCatalogOperation::gif_categories, landing_input, 1);
-    check(result.ok() && result.item_count == 1 && result.source_count == 2 && result.truncated &&
+    check(result.ok() && result.item_count == 1 && result.truncated &&
               items[0].kind == MediaCatalogItemKind::gif,
           "media catalog: mixed landing catalog retains bounded local publication");
     const Utf8View invalid_landing[]{
@@ -262,7 +249,7 @@ void test_media_catalog(void (*check)(bool, const char*) noexcept) noexcept {
     const auto measure =
         media_catalog_measure(MediaCatalogOperation::sticker_packs, input, {index, 8192}, 16);
     result = decode(MediaCatalogOperation::sticker_packs, input, 128);
-    check(measure.ok() && measure.item_count == 60 && measure.source_count == 60 && !measure.truncated &&
+    check(measure.ok() && measure.item_count == 60 && !measure.truncated &&
               result.ok() && result.item_count == 60 && result.text_bytes == measure.text_bytes &&
               !result.truncated && items[59].sticker_id == 7 && items[59].pack_id == 42 &&
               items[59].sticker_format == 2 && !items[59].available &&
@@ -299,7 +286,7 @@ void test_media_catalog(void (*check)(bool, const char*) noexcept) noexcept {
           "media catalog: accepting metadata whitespace does not admit NUL or partially publish records");
     result = media_catalog_decode(MediaCatalogOperation::gif_search, utf8_literal("[]"), {index, 8192}, 16,
                                   {}, {});
-    check(result.ok() && !result.item_count && !result.source_count && !result.truncated,
+    check(result.ok() && !result.item_count && !result.truncated,
           "media catalog: authoritative empty result requires no output allocation");
     constexpr auto covered = utf8_literal(
         R"({"sticker_packs":[{"id":"42","name":"Pack","cover_sticker_id":"8","stickers":[)"

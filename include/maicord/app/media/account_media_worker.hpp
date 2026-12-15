@@ -10,8 +10,6 @@ namespace maicord {
 inline constexpr u32 kAccountMediaWorkerTextCapacity = kCdnMaximumTargetBytes + 64;
 inline constexpr u32 kAccountMediaWorkerStackBytes = 1024u * 1024u;
 inline constexpr u32 kAccountMediaDecodeLaneCount = 8;
-inline constexpr u32 kAccountMediaWorkerRetryCapacity = 128;
-inline constexpr u32 kAccountMediaWorkerRetryWays = 4;
 
 enum class AccountMediaWorkKind : u8 {
     none,
@@ -22,6 +20,7 @@ enum class AccountMediaWorkKind : u8 {
     catalog_preview,
     local_draft_preview,
     collection_title,
+    release_video, // account_media_worker_release_videos: the lane lets its looping video's decoder go
 };
 
 enum class AccountMediaWorkerPhase : u8 {
@@ -62,7 +61,6 @@ struct AccountMediaWorkItem {
     u64 catalog_scope;
     MediaTrackId title_track;
     u32 catalog_generation;
-    u32 catalog_reserved;
     UploadSource local_content;
     FileSnapshot local_snapshot;
     u64 lease_serial;
@@ -74,8 +72,9 @@ struct AccountMediaVideoRuntime;
 
 struct AccountMediaWorkerLane {
     AccountMedia media;
+    // The UI thread writes the command only while the lane is idle, so it also names the published output (and
+    // the leased and poster phases after it) until the next command.
     AccountMediaWorkItem command;
-    AccountMediaWorkItem completed;
     AccountMediaRequestResult completed_result;
     // Transient packed batch names, owned by this lane until completion/stop.
     char* collection_titles;
@@ -97,17 +96,7 @@ struct AccountMediaWorkerLane {
     bool initialized;
     bool local_retained;
     bool poster_registered;
-    u8 reserved;
 };
-
-struct AccountMediaWorkerRetry {
-    MediaAssetKey key;
-    u64 retry_at_ms;
-    // Reported again with retry_wait: a video without a decoder stays labelled (AccountMediaFailure).
-    AccountMediaVideoFailure video_failure;
-};
-
-static_assert(sizeof(AccountMediaWorkerRetry) == 32);
 
 // Eight bounded media lanes share one immutable, leased encoded-byte cache.
 // Each lane owns its parser workspaces and scanline output, so cold decodes can
@@ -120,8 +109,9 @@ struct AccountMediaWorker {
     AccountMediaWorkerLane lanes[kAccountMediaDecodeLaneCount];
     // UI-thread admission cache shared by every decode lane.  Per-lane codec
     // caches protect the decoder itself; this table prevents cached failures
-    // from being re-enqueued through a different lane every paint pump.
-    AccountMediaWorkerRetry retries[kAccountMediaWorkerRetryCapacity];
+    // from being re-enqueued through a different lane every paint pump. A retained
+    // failure is reported again with retry_wait (a video without a decoder stays labelled).
+    AccountMediaFailureTable retries;
     HANDLE stop_event;
     HANDLE output_event;
     // Admission and frame leasing run on the UI thread.
@@ -134,9 +124,8 @@ struct AccountMediaWorker {
     volatile LONG poster_admission_waiter;
     GpuDevice* poster_disabled_device;
     bool initialized;
-    u8 reserved[3];
-    // Clock tick (low 32 bits) at which stop_event was last seen clear; see account_media_worker_stop_requested.
-    volatile LONG stop_checked_tick;
+    // Nonzero once account_media_worker_stop set the stop event (stored before it, never cleared).
+    volatile LONG stop_flag;
     // Nonzero: lossy WebP decodes on the CPU into RGBA8 (the renderer's GPU has no VP8 path). Set by the UI
     // thread (account_media_worker_set_vp8_cpu), read by each lane before a decode.
     volatile LONG vp8_on_cpu;
@@ -145,8 +134,8 @@ struct AccountMediaWorker {
 // Creates the events and lane 0's cache and storage; starts no lane thread.
 AccountMediaRequestResult account_media_worker_initialize(AccountMediaWorker* worker) noexcept;
 // Whether account stop was requested. The poll for decode loops that ask once per MP3 frame, Ogg page or file
-// block: the stop event is read with a kernel call at most once per clock tick (a set event is never cached, so
-// every later call reports it), where a per-call wait costs several times the work between two polls.
+// block, and for each animation frame: a load of the flag that account_media_worker_stop stores before it sets
+// the stop event, so a thread the event woke always finds it set.
 bool account_media_worker_stop_requested(AccountMediaWorker* worker) noexcept;
 // Lossy WebP decodes on the CPU into RGBA8 from the lanes' next decode on (the renderer's GPU has no VP8 path).
 void account_media_worker_set_vp8_cpu(AccountMediaWorker* worker, bool on_cpu) noexcept;
@@ -154,6 +143,12 @@ void account_media_worker_set_vp8_cpu(AccountMediaWorker* worker, bool on_cpu) n
 // asset (its pipeline retains the container parse), else an idle lane holding
 // no other animation (started ones first), else kAccountMediaDecodeLaneCount.
 u32 account_media_worker_animation_lane(const AccountMediaWorker* worker, MediaAssetKey key) noexcept;
+// The Discord CDN host a request for `work` goes to (cdn.discordapp.com, media.discordapp.net or images-ext-N),
+// else CdnHost::none.
+CdnHost account_media_work_host(const AccountMediaWorkItem& work) noexcept;
+// Lane for a request to `host`: the idle lane (from lane 1 for still work) whose CDN keep-alive connection is open
+// to that host, else kAccountMediaDecodeLaneCount (the first idle lane takes it).
+u32 account_media_worker_host_lane(const AccountMediaWorker* worker, CdnHost host, bool animation) noexcept;
 AccountMediaRequestResult account_media_worker_request_static_asset(AccountMediaWorker* worker,
                                                                     MediaAssetKey key, u64 monotonic_now_ms,
                                                                     u64 unix_now_seconds) noexcept;
@@ -188,6 +183,9 @@ bool account_media_worker_take_frame(AccountMediaWorker* worker, AccountMediaFra
 bool account_media_worker_healthy(const AccountMediaWorker* worker) noexcept;
 HANDLE account_media_worker_notification_handle(const AccountMediaWorker* worker) noexcept;
 void account_media_worker_expire_retries(AccountMediaWorker* worker, u64 now_ms) noexcept;
+// The window is hidden: each idle lane lets the decoder of its looping video go. A video shown again starts from its
+// cached bytes, as after a lane took another video.
+void account_media_worker_release_videos(AccountMediaWorker* worker) noexcept;
 u64 account_media_worker_next_wake_at_ms(const AccountMediaWorker* worker) noexcept;
 bool account_media_worker_stop(AccountMediaWorker* worker, u32 timeout_ms) noexcept;
 AccountVideoResult account_media_worker_video_select(AccountMediaWorker*,
@@ -200,4 +198,4 @@ bool account_media_worker_video_acknowledge(AccountMediaWorker*, const AccountVi
 
 static_assert(sizeof(AccountMediaWorkItem) == kAccountMediaWorkerTextCapacity + 176);
 
-} // namespace maicord
+}

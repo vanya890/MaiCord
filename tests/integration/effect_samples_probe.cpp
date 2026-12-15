@@ -1,0 +1,629 @@
+// The effect authors' preview tool (samples/effects/README.md), opt-in: -TestNames maicord_background_theme_probe
+// [-ProbeCaptureDirectory <dir>]. Every shipped sample renders at 1440p (its time in the frame log) and at the
+// catalog's 640x360 preview size, where it must draw and move; day-night under its eased hours and a theme turning
+// dark; every sample on the Light theme and a light custom theme with the light row Off and Auto. The pass graph
+// of tests/shaders/background_effect_graph.hlsl draws its known pixels: the SDK's graph contract. Captures are
+// effect-<name>-<kind>[-NN].bmp.
+#include "probe_capture.hpp"
+#include "maicord_effect_ascii_rain.hpp"
+#include "maicord_effect_aurora.hpp"
+#include "maicord_effect_bokeh.hpp"
+#include "maicord_effect_day_night.hpp"
+#include "maicord_effect_film_grain.hpp"
+#include "maicord_effect_graph_count.hpp"
+#include "maicord_effect_graph_fill.hpp"
+#include "maicord_effect_graph_grid.hpp"
+#include "maicord_effect_graph_half.hpp"
+#include "maicord_effect_graph_quad.hpp"
+#include "maicord_effect_graph_solid.hpp"
+#include "maicord_effect_plasma.hpp"
+#include "maicord_effect_reference.hpp"
+#include "maicord_effect_spark_ribbon_compose.hpp"
+#include "maicord_effect_spark_ribbon_ribbon.hpp"
+#include "maicord_effect_spark_ribbon_ribbon_vs.hpp"
+#include "maicord_effect_spark_ribbon_simulate.hpp"
+#include "maicord_effect_spark_ribbon_spark.hpp"
+#include "maicord_effect_spark_ribbon_spark_vs.hpp"
+#include "maicord_effect_starfield.hpp"
+#include "maicord_effect_wave_lines.hpp"
+#include "maicord/core/log.hpp"
+#include "maicord/render/d3d11/renderer.hpp"
+#include "../../src/render/d3d11/renderer_draw.hpp"
+#include "maicord/render/effects/background_effect.hpp"
+#include "maicord/ui/theme/background_surface.hpp"
+#include "maicord/app/settings/client_preferences.hpp"
+#include "maicord/app/settings/client_theme.hpp"
+#include "maicord/ui/core/paint.hpp"
+#include "maicord/core/hash.hpp"
+#include "maicord/core/win32_kernel.hpp"
+
+namespace maicord {
+namespace effect_samples_detail {
+namespace {
+
+// ---- Packages ----------------------------------------------------------------------------------------
+struct Package {
+    const char* name;
+    const u8* code;
+    u32 bytes;
+    u32 uses;
+    EffectBlend blend;
+    u8 resolution, frame_rate; // step + 1, as the package requests them
+    float knobs[12];
+    const EffectGraph* graph;      // a pass graph (interface 3), with its shaders
+    const ConstSlice<u8>* shaders;
+};
+
+#define MC_SHADER(array) ConstSlice<u8>{array, static_cast<u32>(sizeof(array))}
+// spark-ribbon's graph, as its @target and @pass lines declare it: shaders simulate, ribbon_vs, ribbon, compose,
+// spark_vs, spark.
+const ConstSlice<u8> kSparkShaders[]{MC_SHADER(g_maicord_effect_spark_ribbon_simulate),
+                                     MC_SHADER(g_maicord_effect_spark_ribbon_ribbon_vs),
+                                     MC_SHADER(g_maicord_effect_spark_ribbon_ribbon),
+                                     MC_SHADER(g_maicord_effect_spark_ribbon_compose),
+                                     MC_SHADER(g_maicord_effect_spark_ribbon_spark_vs),
+                                     MC_SHADER(g_maicord_effect_spark_ribbon_spark)};
+const EffectGraph kSparkGraph{
+    4, 2, 6, 1u << 1 | 1u << 4,
+    {{32, 32, 0, EffectTargetFormat::rgba32f, true}, {0, 0, 50, EffectTargetFormat::rgba16f, false}},
+    {{0, 0, 0, 1, EffectPassBlend::opaque, EffectPassDraw::screen, false, {}},
+     {1, 2, 1, 0, EffectPassBlend::add, EffectPassDraw::grid, true, {96, 24}},
+     {0, 3, kEffectGraphOutput, 2, EffectPassBlend::opaque, EffectPassDraw::screen, false, {}},
+     {4, 5, kEffectGraphOutput, 1, EffectPassBlend::add, EffectPassDraw::quads, false, {1024, 1}}}};
+// tests/shaders/background_effect_graph.hlsl: see its header for what it draws.
+const ConstSlice<u8> kGraphShaders[]{MC_SHADER(g_maicord_effect_graph_count), MC_SHADER(g_maicord_effect_graph_half),
+                                     MC_SHADER(g_maicord_effect_graph_fill),  MC_SHADER(g_maicord_effect_graph_grid),
+                                     MC_SHADER(g_maicord_effect_graph_solid), MC_SHADER(g_maicord_effect_graph_quad)};
+const EffectGraph kGraph{
+    5, 2, 6, 1u << 3 | 1u << 5,
+    {{4, 4, 0, EffectTargetFormat::rgba32f, true}, {0, 0, 50, EffectTargetFormat::rgba16f, false}},
+    {{0, 0, 0, 1, EffectPassBlend::opaque, EffectPassDraw::screen, false, {}},
+     {0, 1, 1, 0, EffectPassBlend::opaque, EffectPassDraw::screen, false, {}},
+     {0, 2, kEffectGraphOutput, 3, EffectPassBlend::opaque, EffectPassDraw::screen, false, {}},
+     {3, 4, kEffectGraphOutput, 0, EffectPassBlend::add, EffectPassDraw::grid, false, {3, 2}},
+     {5, 4, kEffectGraphOutput, 0, EffectPassBlend::alpha, EffectPassDraw::quads, false, {2, 1}}}};
+#undef MC_SHADER
+
+#define MC_PACKAGE(array) array, static_cast<u32>(sizeof(array))
+// The shipped samples, as their .effect sidecars describe them.
+const Package kSamples[]{
+    {"ascii-rain", MC_PACKAGE(g_maicord_effect_ascii_rain), effect_use_glyphs, EffectBlend::screen, 4, 4,
+     {14, 1, 18, 1, .15f, 1, .4f, 0}},
+    {"aurora", MC_PACKAGE(g_maicord_effect_aurora), effect_use_blue_noise, EffectBlend::normal, 3, 3,
+     {.35f, .7f, .75f, 3}},
+    {"starfield", MC_PACKAGE(g_maicord_effect_starfield), 0, EffectBlend::add, 3, 3, {.14f, .5f, 1.2f, .6f}},
+    {"plasma", MC_PACKAGE(g_maicord_effect_plasma), effect_use_blue_noise, EffectBlend::normal, 3, 3,
+     {.8f, 1.6f, .5f, .6f}},
+    {"bokeh", MC_PACKAGE(g_maicord_effect_bokeh), 0, EffectBlend::screen, 2, 3, {.42f, .5f, 1, .8f}},
+    {"wave-lines", MC_PACKAGE(g_maicord_effect_wave_lines), 0, EffectBlend::screen, 3, 3, {11, .45f, .55f, 1.1f}},
+    {"film-grain", MC_PACKAGE(g_maicord_effect_film_grain), effect_use_noise, EffectBlend::normal, 5, 2,
+     {.1f, 1, 12}},
+    {"day-night", MC_PACKAGE(g_maicord_effect_day_night), effect_use_blue_noise | effect_use_clock | effect_use_appearance,
+     EffectBlend::normal, 3, 2, {2, 6.5f, 19, .6f, .5f}},
+    {"spark-ribbon", MC_PACKAGE(g_maicord_effect_spark_ribbon_simulate), effect_use_blue_noise, EffectBlend::normal, 3, 3,
+     {.6f, .6f, 0, 0, 140 / 255.f, 184 / 255.f, 1}, &kSparkGraph, kSparkShaders},
+};
+constexpr u32 kStarfield = 2, kDayNight = 7;
+#undef MC_PACKAGE
+
+u64 identity_of(const u8* code, u32 bytes) noexcept { return hash64_bytes(kHash64Seed, code, bytes) | 1; }
+
+BackgroundEffectSpec spec_of(const Package& package) noexcept {
+    BackgroundEffectSpec spec{};
+    spec.bytecode = {package.code, package.bytes};
+    spec.identity = identity_of(package.code, package.bytes);
+    spec.uses = package.uses;
+    spec.blend = package.blend;
+    spec.requested_resolution = package.resolution;
+    spec.requested_frame_rate = package.frame_rate;
+    for (u32 i = 0; i < 12; ++i) spec.knobs[i / 4][i % 4] = package.knobs[i];
+    spec.graph = package.graph;
+    spec.shaders = package.shaders;
+    return spec;
+}
+
+BackgroundEffectSpec reference_spec(float coverage) noexcept {
+    BackgroundEffectSpec spec{};
+    spec.bytecode = {g_maicord_effect_reference, sizeof(g_maicord_effect_reference)};
+    spec.identity = identity_of(g_maicord_effect_reference, sizeof(g_maicord_effect_reference));
+    spec.blend = EffectBlend::normal;
+    spec.knobs[0][0] = coverage;
+    return spec;
+}
+
+// A graph spec: shader 0 is its first; the identity differs from a single pass of the same shader.
+BackgroundEffectSpec graph_spec(const EffectGraph& graph, const ConstSlice<u8>* shaders) noexcept {
+    BackgroundEffectSpec spec{};
+    spec.bytecode = shaders[0];
+    spec.identity = identity_of(shaders[0].data, shaders[0].count) ^ 2;
+    spec.blend = EffectBlend::normal;
+    spec.knobs[0][0] = 1;
+    spec.graph = &graph;
+    spec.shaders = shaders;
+    return spec;
+}
+
+EffectSettings settings_of(u32 resolution_step, EffectBlend blend = EffectBlend::normal, float opacity = 1,
+                           EffectBudget budget = EffectBudget::high) noexcept {
+    return {1.f, opacity, blend, static_cast<u8>(resolution_step), 2, budget, false};
+}
+
+// The moment a sample with ambient inputs is shown at: 19:15 on 21 June, at dusk, in the default theme's dark
+// appearance. The pass resets the inputs when it selects another package, so this follows each selection.
+void sample_moment(D3D11Renderer& r, u32 uses) noexcept {
+    if (!(uses & kEffectAmbientUses)) return;
+    const float moment[4]{19.25f / 24, (171 + 19.25f / 24) / 365, 6, 1};
+    renderer_set_effect_ambient(&r, moment);
+}
+
+bool frame(D3D11Renderer& r, const Theme& theme, float phase) noexcept {
+    return renderer_set_background_phase(&r, phase) && d3d11_renderer_draw_stream(&r, theme, true, true, nullptr);
+}
+
+// One window-sized stream: the flat base, then a canvas the effect draws over, in DIPs.
+struct Scene {
+    PaintStream stream{};
+    RendererTextStorage empty{};
+    bool built;
+    Scene(D3D11Renderer& r, const Theme& theme, const UiRect& canvas) noexcept {
+        const float width = r.width * 96.f / r.dpi, height = r.height * 96.f / r.dpi;
+        built = paint_stream_initialize(&stream) && paint_stream_reset(&stream, width, height) &&
+                paint_stream_push(&stream, 0, 0, width, height, theme.base_lowest) &&
+                ui_background_paint_canvas(&stream, canvas, theme, theme.base_low);
+    }
+};
+
+void install(D3D11Renderer& r, Scene& scene) noexcept {
+    r.paint_stream = scene.stream;
+    r.content_text = &scene.empty;
+    r.media_quad_count = r.media_batch_count = 0;
+}
+
+// The drawn target, mapped for reads.
+struct PixelReadback : ProbeTargetReadback {
+    bool readable{};
+    explicit PixelReadback(D3D11Renderer& r) noexcept {
+        readable = !read_target(r) && rgba8();
+        width = minimum(width, r.width);
+        height = minimum(height, r.height);
+    }
+    bool color(float x, float y, const float* expected) const noexcept {
+        if (!readable || !width || !height || x < 0 || x >= 1 || y < 0 || y >= 1) return false;
+        u8 shown[3];
+        rgb(minimum(width - 1, static_cast<u32>(width * x)), minimum(height - 1, static_cast<u32>(height * y)), shown);
+        for (u32 i = 0; i < 3; ++i) {
+            const i32 delta = static_cast<i32>(shown[i]) - static_cast<i32>(expected[i] * 255 + .5f);
+            if (delta < -3 || delta > 3) return false;
+        }
+        return true;
+    }
+    u64 hash() const noexcept {
+        if (!readable || !width || !height) return 0;
+        u64 value = 0xcbf29ce484222325ull;
+        for (u32 y = 0; y < height; ++y) {
+            const u8* row = pixel(0, y);
+            for (u32 x = 0; x < width * 4; ++x) value = (value ^ row[x]) * 0x100000001b3ull;
+        }
+        return value;
+    }
+};
+
+// Draws an isolated stream; restores the renderer's stream, text and media counts and clears the effect when it goes
+// out of scope.
+struct StreamSwap {
+    D3D11Renderer& r;
+    PaintStream saved;
+    RendererTextStorage* text;
+    u32 quads, batches;
+    PaintStream& isolated;
+    StreamSwap(D3D11Renderer& renderer, PaintStream& stream) noexcept
+        : r(renderer), saved(renderer.paint_stream), text(renderer.content_text),
+          quads(renderer.media_quad_count), batches(renderer.media_batch_count), isolated(stream) {}
+    ~StreamSwap() noexcept {
+        renderer_clear_effect(&r);
+        r.paint_stream = saved;
+        r.content_text = text;
+        r.media_quad_count = quads;
+        r.media_batch_count = batches;
+        paint_stream_release(&isolated);
+    }
+};
+
+bool failure(u32 stage) noexcept {
+    log_u64(LogLevel::error, "probe", "effect_samples_failure_stage", stage);
+    return false;
+}
+
+// The pixels of a frame that moved off the base colour by more than `tolerance` levels.
+u32 pixels_off_base(const PixelReadback& pixels, const Color& base, i32 tolerance) noexcept {
+    if (!pixels.readable) return 0;
+    const i32 want[3]{static_cast<i32>(base.red * 255 + .5f), static_cast<i32>(base.green * 255 + .5f),
+                      static_cast<i32>(base.blue * 255 + .5f)};
+    u32 off = 0;
+    for (u32 y = 0; y < pixels.height; ++y)
+        for (u32 x = 0; x < pixels.width; ++x) {
+            u8 channel[3];
+            pixels.rgb(x, y, channel);
+            bool moved = false;
+            for (u32 c = 0; c < 3; ++c) {
+                const i32 delta = channel[c] - want[c];
+                moved = moved || delta > tolerance || delta < -tolerance;
+            }
+            off += moved;
+        }
+    return off;
+}
+
+// ---- The samples: renders and captures ----------------------------------------------------------
+bool capture_wanted() noexcept {
+    return GetEnvironmentVariableW(L"MAICORD_UI_PROBE_CAPTURE_DIR", nullptr, 0) != 0;
+}
+
+// "effect-<name>-<kind>[-NN].bmp"
+u32 capture_name(wchar_t (&buffer)[96], const char* name, const wchar_t* kind, i32 index) noexcept {
+    u32 at = 0;
+    const auto put = [&](const wchar_t* text) noexcept {
+        for (u32 i = 0; text[i] && at < 90; ++i) buffer[at++] = text[i];
+    };
+    put(L"effect-");
+    for (u32 i = 0; name[i] && at < 90; ++i) buffer[at++] = static_cast<wchar_t>(name[i]);
+    buffer[at++] = L'-';
+    put(kind);
+    if (index >= 0) {
+        buffer[at++] = L'-';
+        buffer[at++] = static_cast<wchar_t>(L'0' + index / 10);
+        buffer[at++] = static_cast<wchar_t>(L'0' + index % 10);
+    }
+    put(L".bmp");
+    buffer[at] = 0;
+    return at;
+}
+
+bool write_frame(D3D11Renderer& r, const char* name, const wchar_t* kind, i32 index) noexcept {
+    ProbeTargetReadback readback;
+    if (probe_target_readback(r, &readback) != 0) return false;
+    wchar_t file[96];
+    capture_name(file, name, kind, index);
+    return probe_write_capture(readback, file);
+}
+
+// Draws the package for two UI frames, then four more, at one resolution step with the controller held. False when
+// the package is not selected, a frame fails, or the four frames redraw nothing.
+bool render_step(D3D11Renderer& r, const Theme& theme, const BackgroundEffectSpec& spec, u32 step) noexcept {
+    const auto selected = renderer_select_effect(&r, spec, settings_of(step, spec.blend, 1, EffectBudget::high));
+    if (selected.state == EffectSelect::rejected || !r.effect.selected) return false;
+    sample_moment(r, spec.uses);
+    // The controller is held: this renders a step, not the controller.
+    r.effect.step = step;
+    r.effect.budget.step = static_cast<u8>(step);
+    r.effect.budget.ceiling = static_cast<u8>(step);
+    r.effect.budget.warmup = 0x7fffffff;
+    r.effect.dirty = true;
+    for (u32 i = 0; i < 2; ++i)
+        if (!frame(r, theme, i * .05f)) return false;
+    bool rendered = false;
+    for (u32 i = 0; i < 4; ++i) {
+        if (!frame(r, theme, .3f + i * .05f)) return false;
+        rendered = rendered || r.effect.rendered;
+    }
+    return r.effect.selected && rendered;
+}
+
+bool samples_pixels(D3D11Renderer& r, const Theme& theme) noexcept {
+    const u32 width = r.width, height = r.height;
+    struct Restore {
+        D3D11Renderer& r;
+        u32 width, height;
+        ~Restore() noexcept { renderer_resize(&r, width, height); }
+    } restore_size{r, width, height};
+    const bool capture = capture_wanted();
+    for (const auto& package : kSamples) {
+        const BackgroundEffectSpec spec = spec_of(package);
+        // 1440p: the full target and the package's own resolution each redraw.
+        if (!renderer_resize(&r, 2560, 1440) || r.width != 2560) return failure(170);
+        {
+            const float w = r.width * 96.f / r.dpi, h = r.height * 96.f / r.dpi;
+            const UiRect canvas{0, 0, w, h};
+            Scene scene(r, theme, canvas);
+            if (!scene.built) return failure(171);
+            StreamSwap restore{r, scene.stream};
+            install(r, scene);
+            const u32 own_step = package.resolution ? package.resolution - 1u : kEffectDefaultResolutionStep;
+            if (!render_step(r, theme, spec, 4) || !render_step(r, theme, spec, own_step))
+                return failure(172);
+            renderer_clear_effect(&r);
+        }
+        // The picture: a still and a short loop at the catalog's preview size, and proof it is drawn and moves.
+        if (!renderer_resize(&r, 640, 360) || r.width != 640) return failure(173);
+        const float w = r.width * 96.f / r.dpi, h = r.height * 96.f / r.dpi;
+        const UiRect canvas{0, 0, w, h};
+        Scene scene(r, theme, canvas);
+        if (!scene.built) return failure(174);
+        StreamSwap restore{r, scene.stream};
+        install(r, scene);
+        // The probe renders at the preview's own resolution; the package's knobs stay as shipped.
+        if (renderer_select_effect(&r, spec, settings_of(4, spec.blend)).state == EffectSelect::rejected)
+            return failure(175);
+        sample_moment(r, spec.uses);
+        r.effect.step = 4;
+        r.effect.budget.step = r.effect.budget.ceiling = 4;
+        r.effect.budget.warmup = 0x7fffffff;
+        r.effect.dirty = true;
+        u64 first = 0, second = 0;
+        u32 moved = 0;
+        if (!frame(r, theme, 2.0f)) return failure(176);
+        {
+            PixelReadback pixels{r};
+            first = pixels.hash();
+            moved = pixels_off_base(pixels, theme.base_low, 3);
+        }
+        if (capture && !write_frame(r, package.name, L"still", -1)) return failure(177);
+        if (!frame(r, theme, 2.6f)) return failure(178);
+        {
+            PixelReadback pixels{r};
+            second = pixels.hash();
+        }
+        // Every sample draws something, and draws something different later.
+        if (moved < 64 || first == second) return failure(179);
+        if (capture)
+            for (i32 i = 0; i < 48; ++i)
+                if (!frame(r, theme, 2.0f + static_cast<float>(i) * .05f) || !write_frame(r, package.name, L"loop", i))
+                    return failure(180);
+        renderer_clear_effect(&r);
+    }
+    return true;
+}
+
+// ---- Pass graph ---------------------------------------------------------------------------------------
+// The test graph (tests/shaders/background_effect_graph.hlsl) `frames` frames after its state was cleared, which takes
+// every pass: the persistent count, the half-size float target read back, the grid added, the quads alpha-blended.
+bool graph_shows(D3D11Renderer& r, float frames) noexcept {
+    PixelReadback pixels{r};
+    const float red = frames / 16;
+    const float base[]{red, 0, .5f}, right[]{red, .5f, .5f}, bar[]{.5f + red * .5f, .5f, .75f};
+    return pixels.color(.25f, .7f, base) && pixels.color(.75f, .7f, right) && pixels.color(.15f, .25f, bar) &&
+           pixels.color(.35f, .25f, bar) && pixels.color(.25f, .25f, base);
+}
+
+// Selects a graph at the full resolution with the controller held.
+bool select_graph(D3D11Renderer& r, const BackgroundEffectSpec& spec) noexcept {
+    if (renderer_select_effect(&r, spec, settings_of(4)).state == EffectSelect::rejected || !r.effect.selected)
+        return false;
+    r.effect.step = 4;
+    r.effect.budget.step = r.effect.budget.ceiling = 4;
+    r.effect.budget.warmup = 0x7fffffff;
+    r.effect.dirty = true;
+    return true;
+}
+
+bool graph_pixels(D3D11Renderer& r, const Theme& theme) noexcept {
+    const float width = r.width * 96.f / r.dpi, height = r.height * 96.f / r.dpi;
+    const UiRect canvas{0, 0, width, height};
+    Scene scene(r, theme, canvas);
+    if (!scene.built) return failure(220);
+    StreamSwap restore{r, scene.stream};
+    install(r, scene);
+    const BackgroundEffectSpec spec = graph_spec(kGraph, kGraphShaders);
+    // 1. The first frame after the selection draws one of each pass; the probe's frames left no state behind.
+    if (!select_graph(r, spec) || r.effect.graph.pass_count != 5 || !frame(r, theme, 0) || !graph_shows(r, 1))
+        return failure(221);
+    // The fixed persistent target has two planes; the scaled one is half the output, one plane.
+    const D3D11EffectGraphTarget& counter = r.effect.graph_targets[0];
+    const D3D11EffectGraphTarget& scaled = r.effect.graph_targets[1];
+    if (counter.width != 4 || counter.height != 4 || !counter.views[1] || scaled.views[1] ||
+        scaled.width != effect_target_extent(kGraph.targets[1], r.effect.used_width, false) ||
+        scaled.height != effect_target_extent(kGraph.targets[1], r.effect.used_height, true) ||
+        scaled.width * 2 < r.effect.used_width)
+        return failure(222);
+    // 2. The state survives frames: each redraw counts one more, and a frame at the same clock draws nothing.
+    if (!frame(r, theme, .05f) || !r.effect.rendered || !frame(r, theme, .1f) || !r.effect.rendered ||
+        !frame(r, theme, .1f) || r.effect.rendered || !graph_shows(r, 3))
+        return failure(223);
+    if (capture_wanted() && !write_frame(r, "graph-test", L"frame", 3)) return failure(224);
+    // 3. Selecting it again after another effect starts the state over.
+    if (renderer_select_effect(&r, reference_spec(.6f), settings_of(4)).state == EffectSelect::rejected ||
+        !frame(r, theme, .15f) || !select_graph(r, spec) || !frame(r, theme, .2f) || !graph_shows(r, 1))
+        return failure(225);
+    // 4. So does a device reset: the objects go with the device, and the host's next selection rebuilds them.
+    if (!renderer_recover_device(&r) || r.effect.shader || r.effect.graph_targets[0].views[0] ||
+        r.effect.graph_shaders[3].vertex || !select_graph(r, spec))
+        return failure(226);
+    install(r, scene);
+    r.retained_presentation.valid = false;
+    if (!frame(r, theme, .25f) || !frame(r, theme, .3f) || !graph_shows(r, 2)) return failure(227);
+    // 5. Clearing it releases the graph's shaders and targets.
+    renderer_clear_effect(&r);
+    if (r.effect.graph.pass_count || r.effect.graph_targets[0].views[0] || r.effect.graph_targets[1].views[0] ||
+        r.effect.graph_shaders[5].vertex)
+        return failure(228);
+    return true;
+}
+
+// ---- Ambient inputs ---------------------------------------------------------------------------------
+// Mean of r + g + b over the frame, in levels (0..765).
+u32 mean_level(const PixelReadback& pixels) noexcept {
+    if (!pixels.readable || !pixels.width || !pixels.height) return 0;
+    u64 sum = 0;
+    for (u32 y = 0; y < pixels.height; ++y)
+        for (u32 x = 0; x < pixels.width; ++x)
+            sum += u32{pixels.pixel(x, y)[0]} + pixels.pixel(x, y)[1] + pixels.pixel(x, y)[2];
+    return static_cast<u32>(sum / (u64{pixels.width} * pixels.height));
+}
+
+// The day-night sample under eased inputs, as the host feeds them, with the effect's clock standing still: a sweep
+// of the hours (light appearance) brightens at noon and darkens at night, and Windows turning dark glides the sky from
+// day to night, every eased step redrawing the target once and nothing redrawing once it settles. Captured as
+// effect-day-night-hour-NN.bmp and effect-day-night-transition-NN.bmp.
+bool ambient_pixels(D3D11Renderer& r, const Theme& theme) noexcept {
+    const u32 width = r.width, height = r.height;
+    struct Restore {
+        D3D11Renderer& r;
+        u32 width, height;
+        ~Restore() noexcept { renderer_resize(&r, width, height); }
+    } restore_size{r, width, height};
+    if (!renderer_resize(&r, 640, 360) || r.width != 640) return failure(200);
+    const float w = r.width * 96.f / r.dpi, h = r.height * 96.f / r.dpi;
+    const UiRect canvas{0, 0, w, h};
+    Scene scene(r, theme, canvas);
+    if (!scene.built) return failure(201);
+    StreamSwap restore{r, scene.stream};
+    install(r, scene);
+    const Package& package = kSamples[kDayNight];
+    const BackgroundEffectSpec spec = spec_of(package);
+    if (renderer_select_effect(&r, spec, settings_of(4, spec.blend)).state == EffectSelect::rejected)
+        return failure(202);
+    r.effect.step = 4;
+    r.effect.budget.step = r.effect.budget.ceiling = 4;
+    r.effect.budget.warmup = 0x7fffffff;
+    r.effect.dirty = true;
+    const bool capture = capture_wanted();
+    constexpr float kPhase = 2.f;
+    EffectAmbientSources sources{{2026, 6, 21, 0, 0}, false, false};
+    float values[4]{};
+    // The hours of 21 June, light: each settles at once (a new selection), so the sky follows the clock.
+    u32 levels[24]{};
+    for (u16 hour = 0; hour < 24; ++hour) {
+        EffectAmbient fresh{};
+        sources.local.hour = hour;
+        effect_ambient_sample(&fresh, spec.uses, sources, 1000, true, false, values);
+        renderer_set_effect_ambient(&r, values);
+        if (!frame(r, theme, kPhase)) return failure(203);
+        {
+            PixelReadback pixels{r};
+            levels[hour] = mean_level(pixels);
+        }
+        if (capture && !write_frame(r, package.name, L"hour", hour)) return failure(204);
+    }
+    if (!(levels[12] > levels[0] * 3 && levels[12] > levels[22] * 3 && levels[9] > levels[3]))
+        return failure(205);
+    // Noon, light; then Windows turns dark. Frames every 50 ms with the effect clock held.
+    EffectAmbient ambient{};
+    sources.local.hour = 12;
+    u64 now = 100000;
+    effect_ambient_sample(&ambient, spec.uses, sources, now, true, false, values);
+    renderer_set_effect_ambient(&r, values);
+    if (!frame(r, theme, kPhase)) return failure(206);
+    sources.system_dark = true;
+    constexpr u32 kStep = 50, kSteps = kEffectAmbientEaseMs / kStep;
+    u32 redraws = 0, easing = 0, previous = 765, first = 0, last = 0; // 765: the brightest mean level
+    bool darkening = true;
+    for (u32 i = 0; i <= kSteps + 10; ++i, now += kStep) {
+        effect_ambient_sample(&ambient, spec.uses, sources, now, true, false, values);
+        easing += effect_ambient_easing(ambient, now) ? 1u : 0u;
+        renderer_set_effect_ambient(&r, values);
+        if (!frame(r, theme, kPhase)) return failure(207);
+        redraws += r.effect.rendered ? 1u : 0u;
+        {
+            PixelReadback pixels{r};
+            const u32 level = mean_level(pixels);
+            darkening = darkening && level <= previous + 1;
+            previous = level;
+            first = i == 0 ? level : first;
+            last = level;
+        }
+        if (capture && !write_frame(r, package.name, L"transition", static_cast<i32>(i)))
+            return failure(208);
+    }
+    // The first sample is still the old value: kSteps steps move it, and each redraws once; the rest redraw nothing.
+    if (redraws != kSteps || easing != kSteps || !darkening || !(first > last * 3) || values[effect_ambient_dark] != 1)
+        return failure(209);
+    renderer_clear_effect(&r);
+    return true;
+}
+
+// ---- Light themes ------------------------------------------------------------------------------------
+// The host's settled sample on a light appearance (a light theme under light Windows): mc_ambient and the light
+// adaptation's amount, `adapt` being the user's Auto. Returns the amount.
+float light_sample(D3D11Renderer& r, u32 uses, bool adapt) noexcept {
+    EffectAmbient fresh{};
+    float values[4]{};
+    const float light = effect_ambient_sample(&fresh, uses, {{2026, 6, 21, 12, 0}, false, false}, 1000, true, adapt, values);
+    renderer_set_effect_ambient(&r, values);
+    renderer_set_effect_light(&r, light);
+    return light;
+}
+
+// Pixels darker than `base` by at least `levels` on every channel: shade an effect left on a light background.
+u32 pixels_below_base(const PixelReadback& pixels, const Color& base, i32 levels) noexcept {
+    if (!pixels.readable) return 0;
+    const i32 want[3]{static_cast<i32>(base.red * 255 + .5f), static_cast<i32>(base.green * 255 + .5f),
+                      static_cast<i32>(base.blue * 255 + .5f)};
+    u32 below = 0;
+    for (u32 y = 0; y < pixels.height; ++y)
+        for (u32 x = 0; x < pixels.width; ++x) {
+            u8 channel[3];
+            pixels.rgb(x, y, channel);
+            below += channel[0] <= want[0] - levels && channel[1] <= want[1] - levels && channel[2] <= want[2] - levels;
+        }
+    return below;
+}
+
+// Every sample on the Light theme and on a light custom theme, as the host draws it with the light row Off (before)
+// and Auto (after); captured as effect-<name>-light-before/after.bmp and effect-<name>-custom-before/after.bmp.
+// Starfield's stars vanish on Light before and are dark specks after; day-night declares appearance and is drawn
+// the same either way. Without a capture directory only these checked samples draw.
+bool light_samples_pixels(D3D11Renderer& r, const Theme& light, const Theme& custom) noexcept {
+    const u32 width = r.width, height = r.height;
+    struct Restore {
+        D3D11Renderer& r;
+        u32 width, height;
+        ~Restore() noexcept { renderer_resize(&r, width, height); }
+    } restore_size{r, width, height};
+    if (!renderer_resize(&r, 640, 360) || r.width != 640) return failure(234);
+    const bool capture = capture_wanted();
+    const float w = r.width * 96.f / r.dpi, h = r.height * 96.f / r.dpi;
+    const UiRect canvas{0, 0, w, h};
+    for (u32 sample = 0; sample < sizeof(kSamples) / sizeof(kSamples[0]); ++sample) {
+        const Package& package = kSamples[sample];
+        const BackgroundEffectSpec spec = spec_of(package);
+        for (u32 which = 0; which < 2; ++which) {
+            if (!capture && sample != kDayNight && (sample != kStarfield || which)) continue;
+            const Theme& theme = which ? custom : light;
+            Scene scene(r, theme, canvas);
+            if (!scene.built) return failure(235);
+            StreamSwap restore{r, scene.stream};
+            install(r, scene);
+            if (renderer_select_effect(&r, spec, settings_of(4, spec.blend)).state == EffectSelect::rejected)
+                return failure(236);
+            r.effect.step = 4;
+            r.effect.budget.step = r.effect.budget.ceiling = 4;
+            r.effect.budget.warmup = 0x7fffffff;
+            u32 below[2]{};
+            u64 hashes[2]{};
+            for (u32 adapt = 0; adapt < 2; ++adapt) {
+                const float amount = light_sample(r, spec.uses, adapt != 0);
+                if (amount != ((adapt && !(spec.uses & effect_use_appearance)) ? 1.f : 0.f) || !frame(r, theme, 2.f))
+                    return failure(237);
+                {
+                    PixelReadback pixels{r};
+                    below[adapt] = pixels_below_base(pixels, theme.base_low, 24);
+                    hashes[adapt] = pixels.hash();
+                }
+                const wchar_t* kinds[2][2]{{L"light-before", L"light-after"}, {L"custom-before", L"custom-after"}};
+                if (capture && !write_frame(r, package.name, kinds[which][adapt], -1)) return failure(238);
+            }
+            if (sample == kStarfield && which == 0) {
+                if (!(below[1] >= 100 && below[1] > below[0] * 10)) return failure(239);
+            }
+            if (sample == kDayNight && hashes[0] != hashes[1]) return failure(240);
+            renderer_clear_effect(&r);
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+bool effect_samples_probe(D3D11Renderer& r) noexcept {
+    // Idle: with no effect selected the pass owns no device objects and draws nothing.
+    if (r.effect.selected || r.effect.target || r.effect.shader || r.effect.draws_last_frame) return failure(139);
+    auto preferences = client_preferences_defaults();
+    preferences.theme = ClientTheme::custom_light_gradient;
+    preferences.gradient = {{0xfde8d8, 0xdce8fb, 0, 0, 0}, 135, 2, 65, BackgroundEffect::none, 50, 25, 35};
+    const Theme custom = client_theme_projection(preferences);
+    return graph_pixels(r, kDefaultTheme) && samples_pixels(r, kDefaultTheme) && ambient_pixels(r, kDefaultTheme) &&
+           custom.appearance == ThemeAppearance::light && light_samples_pixels(r, kLightTheme, custom);
+}
+
+} // namespace effect_samples_detail
+} // namespace maicord

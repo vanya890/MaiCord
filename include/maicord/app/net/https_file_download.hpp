@@ -25,12 +25,11 @@ struct HttpsFileDownloadRequest {
     bool destination_exists, overwrite_authorized;
 };
 struct HttpsFileDownloadResult {
-    u64 committed_bytes, file_bytes, elapsed_us;
+    u64 committed_bytes, file_bytes;
     u32 native_error;
     u16 status_code;
     HttpsFileDownloadError error;
     HttpsFileDownloadPhase phase;
-    u32 cleanup_native_error;
     bool cleanup_pending;
     bool ok() const noexcept { return phase == HttpsFileDownloadPhase::complete && error == HttpsFileDownloadError::none; }
 };
@@ -45,26 +44,8 @@ struct HttpsFileDownload {
 // UI-owned start/status/cancel/release. URL and absolute path are copied before
 // return. source_channel_id is the signed attachment's CDN owner (the original
 // channel for a forwarded snapshot). expected_bytes==0 is an empty file.
-// The owning account must fence its scope before start and cancel on account replacement.
-// Retry only transient TLS/idle-timeout failures and malformed/truncated successful or server-error responses.
-// Redirects, credentials, decoding and automatic execution remain unsupported.
-namespace https_file_download_detail {
-inline constexpr u32 kMaximumRetries = 2;
-inline constexpr u32 kRetryBaseDelayMs = 250;
-inline constexpr u32 kRetryJitterMs = 150;
-// timeout is retryable only for the worker's idle watchdog; the overall deadline is checked separately.
-constexpr bool retryable_failure(HttpsFileDownloadError error, u16 status_code) noexcept {
-    return error == HttpsFileDownloadError::tls || error == HttpsFileDownloadError::timeout ||
-           (error == HttpsFileDownloadError::http &&
-            (status_code == 0 || status_code == 200 || (status_code >= 500 && status_code < 600)));
-}
-constexpr u32 retry_delay_ms(u32 attempt, u64 jitter_seed) noexcept {
-    if (attempt == 0 || attempt > kMaximumRetries) return 0;
-    return (kRetryBaseDelayMs << (attempt - 1)) +
-           static_cast<u32>(jitter_seed % kRetryJitterMs);
-}
-} // namespace https_file_download_detail
-
+// No credentials, redirect/retry, decoding or automatic execution. The owning
+// account must fence its scope before start and cancel on account replacement.
 // Existing destinations require explicit overwrite consent and a matching
 // chooser snapshot, checked before staging and again immediately before commit.
 HttpsFileDownloadError https_file_download_start(HttpsFileDownload* download,
@@ -74,10 +55,9 @@ bool https_file_download_cancel(HttpsFileDownload* download) noexcept;
 // Nonblocking with timeout==0. False retains all buffers/handles, including
 // cancelled file/TLS operations, until a later successful reap.
 bool https_file_download_release(HttpsFileDownload* download, u32 timeout_ms = 0) noexcept;
-u32 https_file_download_runtime_bytes() noexcept;
 struct HttpResponseStream;
 // True once the response is complete and every byte of the expected length
 // has been written: the transfer no longer depends on the connection, so a
 // connection error after this point still commits the file.
 bool https_file_download_body_settled(const HttpResponseStream& response, u64 expected_bytes) noexcept;
-} // namespace maicord
+}

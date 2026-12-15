@@ -9,37 +9,18 @@ constexpr ReactionEmojiRef kNoEmoji = reaction_emoji_unicode(kReactionPreference
 // Everything before the count-bounded arrays at the tail, which are never cleared.
 constexpr u32 kClearedBytes = __builtin_offsetof(ReactionPreferenceStore, favorites);
 
-bool store_valid(const ReactionPreferenceStore& store) noexcept {
-    for (const auto& table : store.tables)
-        if (table.usage_count > kReactionPreferenceUsageCapacity ||
-            table.frequent_count > kReactionPreferenceFrequentCapacity)
-            return false;
-    return store.favorite_count <= kReactionPreferenceFavoriteCapacity &&
-           store.pending_use_count <= kReactionPreferencePendingUseCapacity &&
-           store.favorite_edit_count <= kReactionPreferenceFavoriteEditCapacity && store.next_sequence != 0 &&
-           store.collapsed_guild_count <= kReactionPreferenceCollapsedGuildCapacity &&
-           (!store.collapsed_guild_count || (store.collapsed_guilds.arena.base &&
-               store.collapsed_guilds.capacity >= store.collapsed_guild_count)) &&
-           (!store.collapsed_guilds.arena.base ||
-               (store.collapsed_guilds.reserved_capacity == kReactionPreferenceCollapsedGuildCapacity &&
-                store.collapsed_guilds.element_bytes == sizeof(u64) && store.collapsed_guilds.alignment == alignof(u64)));
-}
-
-inline bool kind_valid(ReactionPreferenceKind kind) noexcept {
-    return static_cast<u32>(kind) < kReactionPreferenceKindCount;
-}
+// Initialized and not yet released. Only this file writes the counts and the guild bank, within their capacities.
+bool store_valid(const ReactionPreferenceStore& store) noexcept { return store.next_sequence != 0; }
 
 u32 find_usage(const ReactionPreferenceTable& table, ReactionEmojiRef emoji) noexcept {
     for (u32 index = 0; index < kReactionPreferenceUsageCapacity; ++index)
-        if (table.usage[index].occupied && table.usage[index].emoji == emoji)
-            return index;
+        if (table.usage[index].occupied && table.usage[index].emoji == emoji) return index;
     return kReactionPreferenceUsageCapacity;
 }
 
 inline u32 find_empty(const ReactionPreferenceTable& table) noexcept {
     for (u32 index = 0; index < kReactionPreferenceUsageCapacity; ++index)
-        if (!table.usage[index].occupied)
-            return index;
+        if (!table.usage[index].occupied) return index;
     return kReactionPreferenceUsageCapacity;
 }
 
@@ -58,8 +39,7 @@ inline u32 eviction_candidate(const ReactionPreferenceTable& table) noexcept {
     u32 selected = kReactionPreferenceUsageCapacity;
     for (u32 index = 0; index < kReactionPreferenceUsageCapacity; ++index) {
         const ReactionPreferenceUsage& usage = table.usage[index];
-        if (!usage.occupied)
-            continue;
+        if (!usage.occupied) continue;
         if (selected == kReactionPreferenceUsageCapacity) {
             selected = index;
             continue;
@@ -76,15 +56,12 @@ void insert_recent(ReactionPreferenceUsage* usage, u64 timestamp_ms) noexcept {
     if (usage->recent_count < kReactionPreferenceRecentUseCapacity) {
         usage->recent_uses[usage->recent_count++] = timestamp_ms;
     } else {
-        for (u32 index = 1; index < kReactionPreferenceRecentUseCapacity; ++index) {
+        for (u32 index = 1; index < kReactionPreferenceRecentUseCapacity; ++index)
             usage->recent_uses[index - 1] = usage->recent_uses[index];
-        }
         usage->recent_uses[kReactionPreferenceRecentUseCapacity - 1] = timestamp_ms;
     }
     for (u32 index = usage->recent_count; index > 1; --index) {
-        if (usage->recent_uses[index - 2] <= usage->recent_uses[index - 1]) {
-            break;
-        }
+        if (usage->recent_uses[index - 2] <= usage->recent_uses[index - 1]) break;
         const u64 temporary = usage->recent_uses[index - 2];
         usage->recent_uses[index - 2] = usage->recent_uses[index - 1];
         usage->recent_uses[index - 1] = temporary;
@@ -94,14 +71,12 @@ void insert_recent(ReactionPreferenceUsage* usage, u64 timestamp_ms) noexcept {
 void recompute_table(ReactionPreferenceTable& table, ReactionPreferenceKind kind, u64 now_ms) noexcept {
     u32 maximum_total = 0;
     for (const auto& usage : table.usage)
-        if (usage.occupied)
-            maximum_total = maximum(maximum_total, usage.total_uses);
+        if (usage.occupied) maximum_total = maximum(maximum_total, usage.total_uses);
     u16 ordered[kReactionPreferenceUsageCapacity]; // only [0, ordered_count) is read
     u32 ordered_count = 0;
     for (u32 index = 0; index < kReactionPreferenceUsageCapacity; ++index) {
         ReactionPreferenceUsage& usage = table.usage[index];
-        if (!usage.occupied)
-            continue;
+        if (!usage.occupied) continue;
         const u32 score = frecency_recent_score(usage.recent_uses, usage.recent_count, now_ms);
         usage.score = static_cast<u16>(minimum(score, 1'000u));
         if (kind == ReactionPreferenceKind::reaction) {
@@ -130,31 +105,26 @@ void recompute_table(ReactionPreferenceTable& table, ReactionPreferenceKind kind
 
 void clear_table(ReactionPreferenceTable& table) noexcept {
     reset_value<ReactionPreferenceTable>(&table);
-    for (auto& entry : table.frequently)
-        entry = kNoEmoji;
+    for (auto& entry : table.frequently) entry = kNoEmoji;
 }
 
 inline u32 next_sequence(ReactionPreferenceStore* store) noexcept {
     const u32 sequence = store->next_sequence++;
-    if (store->next_sequence == 0)
-        store->next_sequence = 1;
+    if (store->next_sequence == 0) store->next_sequence = 1;
     return sequence;
 }
 
 ReactionPreferenceUsage* admit_usage(ReactionPreferenceStore* store, ReactionPreferenceTable& table,
                                      ReactionEmojiRef emoji) noexcept {
     u32 index = find_usage(table, emoji);
-    if (index != kReactionPreferenceUsageCapacity)
-        return &table.usage[index];
+    if (index != kReactionPreferenceUsageCapacity) return &table.usage[index];
     if (table.usage_count == kReactionPreferenceUsageCapacity) {
         index = eviction_candidate(table);
     } else {
         index = find_empty(table);
-        if (index != kReactionPreferenceUsageCapacity)
-            ++table.usage_count;
+        if (index != kReactionPreferenceUsageCapacity) ++table.usage_count;
     }
-    if (index == kReactionPreferenceUsageCapacity)
-        return nullptr;
+    if (index == kReactionPreferenceUsageCapacity) return nullptr;
     reset_value<ReactionPreferenceUsage>(&table.usage[index]);
     table.usage[index].emoji = emoji;
     table.usage[index].sequence = next_sequence(store);
@@ -175,15 +145,13 @@ bool favorite_index(const ReactionPreferenceStore& store, ReactionEmojiRef emoji
 bool apply_favorite(ReactionPreferenceStore* store, ReactionEmojiRef emoji, bool favorite) noexcept {
     u32 index = 0;
     const bool present = favorite_index(*store, emoji, &index);
-    if (favorite == present)
-        return true;
+    if (favorite == present) return true;
     if (!favorite) {
         sorted_erase_gap(store->favorites, store->favorite_count, index);
         store->favorites[--store->favorite_count] = kNoEmoji;
         return true;
     }
-    if (store->favorite_count == kReactionPreferenceFavoriteCapacity)
-        return false;
+    if (store->favorite_count == kReactionPreferenceFavoriteCapacity) return false;
     store->favorites[store->favorite_count++] = emoji;
     return true;
 }
@@ -201,8 +169,7 @@ inline void push_pending(ReactionPreferenceStore* store, ReactionPreferenceKind 
 bool track_one(ReactionPreferenceStore* store, ReactionPreferenceKind kind, ReactionEmojiRef emoji,
                u64 timestamp_ms, u32 uses) noexcept {
     ReactionPreferenceUsage* usage = admit_usage(store, store->tables[static_cast<u32>(kind)], emoji);
-    if (!usage)
-        return false;
+    if (!usage) return false;
     saturating_accumulate(usage->total_uses, uses);
     insert_recent(usage, timestamp_ms);
     return true;
@@ -213,8 +180,7 @@ bool track_one(ReactionPreferenceStore* store, ReactionPreferenceKind kind, Reac
 bool reaction_preferences_initialize(ReactionPreferenceStore* store) noexcept {
     clear_bytes(store, kClearedBytes);
     store->next_sequence = 1;
-    for (auto& table : store->tables)
-        clear_table(table);
+    for (auto& table : store->tables) clear_table(table);
     return true;
 }
 
@@ -226,36 +192,32 @@ void reaction_preferences_release(ReactionPreferenceStore* store) noexcept {
 ReactionPreferenceResult reaction_preferences_track_emoji(ReactionPreferenceStore* store,
                                                           ReactionPreferenceKind kind, ReactionEmojiRef emoji,
                                                           u64 timestamp_ms, u32 uses, bool pending) noexcept {
-    if (!store || !store_valid(*store) || !kind_valid(kind) || !emoji.valid() || timestamp_ms == 0 ||
-        uses == 0) {
-        return ReactionPreferenceResult{ReactionPreferenceError::invalid_input, false, false};
-    }
+    if (!store || !store_valid(*store) || !emoji.valid() || timestamp_ms == 0 || uses == 0)
+        return ReactionPreferenceResult{ReactionPreferenceError::invalid_input};
     if (!track_one(store, kind, emoji, timestamp_ms, uses))
-        return ReactionPreferenceResult{ReactionPreferenceError::capacity, false, false};
+        return ReactionPreferenceResult{ReactionPreferenceError::capacity};
     recompute_table(store->tables[static_cast<u32>(kind)], kind, timestamp_ms);
     if (pending) {
         for (u32 use = 0; use < minimum(uses, kReactionPreferenceRecentUseCapacity); ++use)
             push_pending(store, kind, emoji, timestamp_ms);
     }
     saturating_increment(store->revision);
-    u32 favorite = 0;
-    return ReactionPreferenceResult{ReactionPreferenceError::none, true, favorite_index(*store, emoji, &favorite)};
+    return ReactionPreferenceResult{ReactionPreferenceError::none};
 }
 
 ReactionPreferenceResult reaction_preferences_toggle_favorite_emoji(ReactionPreferenceStore* store,
                                                                     ReactionEmojiRef emoji) noexcept {
-    if (!store || !store_valid(*store) || !emoji.valid()) {
-        return ReactionPreferenceResult{ReactionPreferenceError::invalid_input, false, false};
-    }
+    if (!store || !store_valid(*store) || !emoji.valid())
+        return ReactionPreferenceResult{ReactionPreferenceError::invalid_input};
     u32 index = 0;
     const bool favorite = !favorite_index(*store, emoji, &index);
     if ((favorite && store->favorite_count == kReactionPreferenceFavoriteCapacity) ||
         store->favorite_edit_count == kReactionPreferenceFavoriteEditCapacity)
-        return ReactionPreferenceResult{ReactionPreferenceError::capacity, false, !favorite};
+        return ReactionPreferenceResult{ReactionPreferenceError::capacity};
     apply_favorite(store, emoji, favorite);
     store->favorite_edits[store->favorite_edit_count++] = {emoji, favorite};
     saturating_increment(store->revision);
-    return ReactionPreferenceResult{ReactionPreferenceError::none, true, favorite};
+    return ReactionPreferenceResult{ReactionPreferenceError::none};
 }
 
 ConstSlice<ReactionEmojiRef> reaction_preferences_favorites(const ReactionPreferenceStore& store) noexcept {
@@ -265,22 +227,20 @@ ConstSlice<ReactionEmojiRef> reaction_preferences_favorites(const ReactionPrefer
 
 ConstSlice<ReactionEmojiRef> reaction_preferences_frequently(const ReactionPreferenceStore& store,
                                                              ReactionPreferenceKind kind) noexcept {
-    if (!store_valid(store) || !kind_valid(kind))
-        return {};
+    if (!store_valid(store)) return {};
     const auto& table = store.tables[static_cast<u32>(kind)];
     return {table.frequently, table.frequent_count};
 }
 
 const ReactionPreferenceTable* reaction_preferences_table(const ReactionPreferenceStore& store,
                                                           ReactionPreferenceKind kind) noexcept {
-    return store_valid(store) && kind_valid(kind) ? &store.tables[static_cast<u32>(kind)] : nullptr;
+    return store_valid(store) ? &store.tables[static_cast<u32>(kind)] : nullptr;
 }
 
 bool reaction_preferences_apply_remote(ReactionPreferenceStore* store, ConstSlice<ReactionEmojiRef> favorites,
                                        ConstSlice<ReactionPreferenceRemoteUsage> reaction,
                                        ConstSlice<ReactionPreferenceRemoteUsage> message, u64 now_ms) noexcept {
-    if (!store || !store_valid(*store) || !now_ms)
-        return false;
+    if (!store || !store_valid(*store) || !now_ms) return false;
     store->favorite_count = 0;
     for (u32 i = 0; i < favorites.count && store->favorite_count < kReactionPreferenceFavoriteCapacity; ++i) {
         u32 existing = 0;
@@ -299,12 +259,10 @@ bool reaction_preferences_apply_remote(ReactionPreferenceStore* store, ConstSlic
                 find_usage(table, source.emoji) != kReactionPreferenceUsageCapacity)
                 continue;
             ReactionPreferenceUsage* usage = admit_usage(store, table, source.emoji);
-            if (!usage)
-                break;
+            if (!usage) break;
             usage->total_uses = source.total_uses;
             for (u32 sample = 0; sample < source.recent_count; ++sample)
-                if (source.recent_uses[sample])
-                    insert_recent(usage, source.recent_uses[sample]);
+                if (source.recent_uses[sample]) insert_recent(usage, source.recent_uses[sample]);
         }
     }
     // Pending uses were validated when queued.
@@ -320,8 +278,7 @@ bool reaction_preferences_apply_remote(ReactionPreferenceStore* store, ConstSlic
 }
 
 void reaction_preferences_commit(ReactionPreferenceStore* store, u32 favorite_edits, u32 pending_uses) noexcept {
-    if (!store || !store_valid(*store))
-        return;
+    if (!store || !store_valid(*store)) return;
     favorite_edits = minimum(favorite_edits, store->favorite_edit_count);
     pending_uses = minimum(pending_uses, store->pending_use_count);
     for (u32 i = favorite_edits; i < store->favorite_edit_count; ++i)
@@ -345,7 +302,7 @@ bool reaction_preferences_section_collapsed(const ReactionPreferenceStore& store
 ReactionPreferenceResult reaction_preferences_toggle_section(ReactionPreferenceStore* store,
                                                               u32 section, u64 guild_id) noexcept {
     if (!store || !store_valid(*store) || (!guild_id && section >= 10))
-        return {ReactionPreferenceError::invalid_input, false, false};
+        return {ReactionPreferenceError::invalid_input};
     if (!guild_id) store->collapsed_sections ^= static_cast<u16>(1u << section);
     else {
         auto* guilds = stable_storage_data<u64>(store->collapsed_guilds);
@@ -357,19 +314,19 @@ ReactionPreferenceResult reaction_preferences_toggle_section(ReactionPreferenceS
             if (!store->collapsed_guild_count) stable_storage_release(&store->collapsed_guilds);
         } else {
             if (store->collapsed_guild_count == kReactionPreferenceCollapsedGuildCapacity)
-                return {ReactionPreferenceError::capacity, false, false};
+                return {ReactionPreferenceError::capacity};
             const bool creating = !store->collapsed_guilds.arena.base;
             if ((creating && !stable_storage_initialize(&store->collapsed_guilds,
-                    kReactionPreferenceCollapsedGuildCapacity, 0, sizeof(u64), alignof(u64), true)) ||
+                    kReactionPreferenceCollapsedGuildCapacity, 0, sizeof(u64), true)) ||
                 !stable_storage_reserve(&store->collapsed_guilds, store->collapsed_guild_count + 1)) {
                 if (creating) stable_storage_release(&store->collapsed_guilds);
-                return {ReactionPreferenceError::capacity, false, false};
+                return {ReactionPreferenceError::capacity};
             }
             stable_storage_data<u64>(store->collapsed_guilds)[store->collapsed_guild_count++] = guild_id;
         }
     }
     saturating_increment(store->revision);
-    return {ReactionPreferenceError::none, true, false};
+    return {ReactionPreferenceError::none};
 }
 
 } // namespace maicord

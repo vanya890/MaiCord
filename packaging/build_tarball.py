@@ -6,11 +6,11 @@
     python3 packaging/build_tarball.py --binary PATH --libc musl ...  maicord-<version>-linux-x86_64-musl.tar.gz
 
 A real program is audited first (tools/audit_image.py --no-test-hooks: a client built with --test, which carries test-only
-switches, is refused); --libc musl first retargets the glibc image to musl's loader (tools/retarget_libc.py) and audits
-that. The archive holds one directory, maicord-<version>-linux-x86_64[-musl]/:
+switches, is refused); --libc musl then retargets it to musl's loader (tools/retarget_libc.py: only the interpreter
+changes). The archive holds one directory, maicord-<version>-linux-x86_64[-musl]/:
 
     MaiCord                    the program (PATH, or the stub)
-    fonts/  licenses/          the bundled fonts and license notices, as next to MaiCord.exe (cmake/client.cmake)
+    fonts/  licenses/          the bundled fonts and license notices, as beside the client (rules/client.txt)
     share/applications/        io.github.maj113.MaiCord.desktop      (assets/desktop/applications)
     share/icons/hicolor/       the application icon PNGs             (assets/desktop/icons)
     share/metainfo/            io.github.maj113.MaiCord.metainfo.xml (packaging/metainfo, with this version's release)
@@ -43,18 +43,6 @@ APPLICATION_ID = 'io.github.maj113.MaiCord'
 MARKER = '.maicord-portable'
 MARKER_TEXT = 'maicord-portable 1\n'
 EXECUTABLES = ('MaiCord', 'install.sh', 'uninstall.sh')
-LICENSE_SOURCES = (
-    ('LICENSE', 'MaiCord-MPL-2.0.txt'),
-    ('assets/licenses/Opus-BSD.txt', None),
-    ('assets/licenses/Twemoji-graphics.txt', None),
-    ('assets/licenses/Unicode-3.0.txt', None),
-    ('assets/licenses/ICU-Thai-dictionary.txt', None),
-    ('assets/licenses/PyThaiNLP-corpus.txt', None),
-    ('assets/licenses/gemoji-MIT.txt', None),
-    ('assets/licenses/emojibase-MIT.txt', None),
-    ('assets/licenses/MaiCord-sounds.txt', None),
-    ('assets/licenses/Lucide-ISC.txt', None),
-)
 STUB = """#!/bin/sh
 # A stand-in for the MaiCord program (packaging/build_tarball.py --stub): the packaging is built and tested before the
 # Linux client links. It answers --version and does nothing else.
@@ -66,10 +54,10 @@ esac
 
 
 def project_version() -> str:
-    text = (ROOT / 'CMakeLists.txt').read_text(encoding='utf-8')
-    match = re.search(r'project\(MaiCord VERSION (\d+\.\d+\.\d+)', text)
+    text = (ROOT / 'rules' / 'build.txt').read_text(encoding='utf-8')
+    match = re.search(r'^set project_version (\d+\.\d+\.\d+)$', text, re.M)
     if not match:
-        raise SystemExit('error: no project(MaiCord VERSION x.y.z) in CMakeLists.txt')
+        raise SystemExit('error: no set project_version x.y.z in rules/build.txt')
     return match.group(1)
 
 
@@ -112,8 +100,9 @@ def stage(arguments, directory: Path, version: str, date: str) -> None:
             shutil.copyfile(source, fonts / source.name)
     licenses = directory / 'licenses'
     licenses.mkdir()
-    for source, name in LICENSE_SOURCES:
-        shutil.copyfile(ROOT / source, licenses / (name or Path(source).name))
+    shutil.copyfile(ROOT / 'LICENSE', licenses / 'MaiCord-MPL-2.0.txt')
+    for source in (ROOT / 'assets' / 'licenses').glob('*.txt'):
+        shutil.copyfile(source, licenses / source.name)
 
     shutil.copytree(ROOT / 'assets' / 'desktop', directory / 'share')
     write_metainfo(directory / 'share' / 'metainfo' / f'{APPLICATION_ID}.metainfo.xml', version, date)
@@ -156,13 +145,17 @@ def archive(directory: Path, output: Path, mtime: int) -> None:
 
 
 def prepared_binary(binary: Path, libc: str, scratch: Path) -> Path:
-    """The program to ship, audited: no test hooks compiled in, and for musl the retargeted copy (tools/retarget_libc.py)."""
-    tools = ROOT / 'tools'
+    """The program to ship, audited: no test hooks compiled in, and for musl the retargeted copy (tools/retarget_libc.py).
+    Both tools run in this process; a stub run imports neither."""
+    sys.path.insert(0, str(ROOT / 'tools'))
+    import audit_image
+    import retarget_libc
+    if audit_image.main(['--no-test-hooks', str(binary)]):
+        raise SystemExit(1)
     if libc == 'musl':
         retargeted = scratch / 'MaiCord-musl'
-        subprocess.run([sys.executable, '-B', str(tools / 'retarget_libc.py'), '--libc', 'musl', str(binary), str(retargeted)], check=True)
+        retarget_libc.retarget(binary, retargeted, 'musl')
         binary = retargeted
-    subprocess.run([sys.executable, '-B', str(tools / 'audit_image.py'), '--libc', libc, '--no-test-hooks', str(binary)], check=True)
     return binary
 
 
@@ -175,7 +168,7 @@ def main() -> int:
     parser.add_argument('--skip-audit-for-synthetic-image', action='store_true',
                         help='tools/release/test_release_tools.py only: package a synthetic ELF without the ELF audit '
                              '(and, with --libc musl, without the retarget); never for a program that ships')
-    parser.add_argument('--version', help='X.Y.Z, or X.Y.Z-dev.N for a master build (default: the project version of CMakeLists.txt)')
+    parser.add_argument('--version', help='X.Y.Z, or X.Y.Z-dev.N for a master build (default: the project version of rules/build.txt)')
     parser.add_argument('--output-dir', type=Path, required=True)
     arguments = parser.parse_args()
     if bool(arguments.binary) == arguments.stub:

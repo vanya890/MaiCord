@@ -3,7 +3,6 @@ namespace {
 bool directional_scripts(NativeTextContext& owner,Utf8View text,u8* scripts,u8* levels) noexcept {
     arena_reset(&owner.scratch);auto scalars=take<u32>(owner.scratch,text.bytes);auto classes=take<NativeScriptClass>(owner.scratch,text.bytes);
     if(!scalars.data||!classes.data)return false;u32 count=0;bool tabs=false,plain_ltr=true;
-    // One property look-up for each scalar gives its bidi class and its script class.
     for(u32 at=0;at<text.bytes;){const auto cp=utf8_decode_one(text.data+at,text.bytes-at);if(!cp.valid)return false;tabs|=cp.codepoint==9;
         const auto* properties=unicode_properties(cp.codepoint);const auto type=properties->bidi_class();plain_ltr=plain_ltr&&native_text_ltr_class(type);
         // Borrow the level output for initial classes until bidi resolution.
@@ -19,14 +18,14 @@ bool directional_scripts(NativeTextContext& owner,Utf8View text,u8* scripts,u8* 
     // pairs, so pairs stay intact. S is restored before the standard L1 reset.
     if(tabs)for(u32 i=0;i<count;++i)if(scalars[i]==9)cells[i].original=UnicodeBidiClass::l;
     for(u32 first=0;first<count;){const u32 end=unicode_bidi_paragraph_end({cells.data,count},first);
-        bidi_resolve_tailored({cells.data+first,end-first},UnicodeParagraphDirection::ltr,order.data);
+        bidi_resolve_tailored({cells.data+first,end-first},order.data);
         if(tabs)for(u32 i=first;i<end;++i)if(scalars[i]==9)cells[i].original=UnicodeBidiClass::s;
         // Windows keeps explicit embedding/override source controls in its
         // whitespace-boundary scan, although those controls draw no glyphs.
         u8 preceding=0;for(u32 i=first;i<end;++i){auto& cell=cells[i];
             if(cell.level==unicode_bidi_removed){if(scalars[i]>=0x202a&&scalars[i]<=0x202e)cell.level=preceding;}
             else preceding=cell.level;}
-        unicode_bidi_line_levels({cells.data+first,end-first},0,levels+first);first=end;}
+        unicode_bidi_line_levels({cells.data+first,end-first},levels+first);first=end;}
     u8 previous=0;for(u32 i=0;i<count;++i){if(levels[i]==unicode_bidi_removed)levels[i]=previous;else previous=levels[i];}
     }
     // Expand scalar metadata backward into UTF-8 bytes without another array.
@@ -132,8 +131,7 @@ SfntStatus publish_rtl_line(void* context,ConstSlice<NativeParagraphRun> runs,u3
                     else {
                         const auto* profile =
                             alphabetic_profile(owner, *item.binding(), script, owner.last_independent);
-                        if (!profile)
-                            return SfntStatus::unsupported_sequence;
+                        if (!profile) return SfntStatus::unsupported_sequence;
                         status = native_alphabetic_run(owner.store, *profile, input, item.em, s.work.run,
                                                        &result, {},
                                                        profile->script_tag != 0 && !profile->allow_missing,
@@ -149,10 +147,8 @@ SfntStatus publish_rtl_line(void* context,ConstSlice<NativeParagraphRun> runs,u3
                             spacing, 1000000, shaping_rtl);
                     break;
                 }
-            if (status != SfntStatus::ok)
-                return status;
-            if (result.source_units != end_source - first_source)
-                return SfntStatus::unsupported_sequence;
+            if (status != SfntStatus::ok) return status;
+            if (result.source_units != end_source - first_source) return SfntStatus::unsupported_sequence;
         }
         for(u32 part=run;part<last;++part){const auto& r=runs[part];
             while(state.span+1<owner.styled_spans.count&&owner.styled_spans[state.span].end_unit<=r.source_first)++state.span;
@@ -163,7 +159,7 @@ SfntStatus publish_rtl_line(void* context,ConstSlice<NativeParagraphRun> runs,u3
             if(count>output.glyph_capacity-state.written||state.written+count>65535||end_source>output.cluster_capacity){output_capacity_failure(owner);return SfntStatus::output_too_small;}
             float width=r.glyph_count?0:r.width;
             for(u32 g=0;g<count;++g){const auto& placement=reshape?s.work.run.placements[glyph_first+g]:s.placements[r.glyph_first+g];const u16 glyph=reshape?s.work.run.glyphs[glyph_first+g]:s.glyphs[r.glyph_first+g];
-                const float advance=placement.advance;width=decoration_add(width,advance);
+                const float advance=placement.advance;width+=advance;
                 output.glyphs[state.written+g]={advance,placement.advance_offset,placement.ascender_offset,glyph,0};}
             for(u32 u=0;u<r.source_count;++u){const u32 glyph=reshape?s.work.run.character_glyphs[source+u]:s.source_glyphs[r.source_first+u];
                 output.clusters[r.source_first+u]=glyph==0xffffffffu?0xffffu:static_cast<u16>(state.written+glyph-glyph_first);}
@@ -183,12 +179,12 @@ SfntStatus publish_rtl_line(void* context,ConstSlice<NativeParagraphRun> runs,u3
             for(u32 a=begin,b=i-1;a<b;++a,--b){const u32 value=order[a];order[a]=order[b];order[b]=value;}}
         // The unpublished Y field carries the visual left edge for decorations.
         // Subtracting width from an RTL right origin can lose one float step.
-        float pen=0;u32 visual=0;for(u32 i=0;i<count;++i){if(order[i]>=runs.count){if(order[i]==runs.count){state.omission_x=pen;state.omission_visual=visual;pen=decoration_add(pen,state.omission_width);}else state.zeroes[order[i]-runs.count-1].x=pen;continue;}auto& target=output.runs[first+order[i]];const float width=target.baseline_x;target.baseline_y=pen;target.text_position=visual++;
-            if(target.bidi_level&1){pen=decoration_add(pen,width);target.baseline_x=pen;}else{target.baseline_x=pen;pen=decoration_add(pen,width);}}
+        float pen=0;u32 visual=0;for(u32 i=0;i<count;++i){if(order[i]>=runs.count){if(order[i]==runs.count){state.omission_x=pen;state.omission_visual=visual;pen+=state.omission_width;}else state.zeroes[order[i]-runs.count-1].x=pen;continue;}auto& target=output.runs[first+order[i]];const float width=target.baseline_x;target.baseline_y=pen;target.text_position=visual++;
+            if(target.bidi_level&1){pen+=width;target.baseline_x=pen;}else{target.baseline_x=pen;pen+=width;}}
         arena_rewind(&owner.scratch,mark);return SfntStatus::ok;
     }
-    float pen=0;for(u32 i=trailing;i;){--i;auto& target=output.runs[first+i];target.baseline_y=pen;target.text_position=trailing-1-i;pen=decoration_add(pen,target.baseline_x);target.baseline_x=pen;target.bidi_level=1;}
-    for(u32 i=trailing;i<runs.count;++i){auto& target=output.runs[first+i];const float width=target.baseline_x;target.baseline_y=pen;target.text_position=i;target.baseline_x=pen;target.bidi_level=0;pen=decoration_add(pen,width);}
+    float pen=0;for(u32 i=trailing;i;){--i;auto& target=output.runs[first+i];target.baseline_y=pen;target.text_position=trailing-1-i;pen+=target.baseline_x;target.baseline_x=pen;target.bidi_level=1;}
+    for(u32 i=trailing;i<runs.count;++i){auto& target=output.runs[first+i];const float width=target.baseline_x;target.baseline_y=pen;target.text_position=i;target.baseline_x=pen;target.bidi_level=0;pen+=width;}
     return SfntStatus::ok;
 }
 #include "native_text_directional_hits.inc"
@@ -196,13 +192,11 @@ bool alphabetic_scripts(NativeTextContext& owner, Utf8View text, u8* bytes) noex
     arena_reset(&owner.scratch);
     auto scalars = take<u32>(owner.scratch, text.bytes);
     auto classes = take<NativeScriptClass>(owner.scratch, text.bytes);
-    if (!scalars.data || !classes.data)
-        return false;
+    if (!scalars.data || !classes.data) return false;
     u32 count = 0;
     for (u32 at = 0; at < text.bytes;) {
         const auto cp = utf8_decode_one(text.data + at, text.bytes - at);
-        if (!cp.valid)
-            return false;
+        if (!cp.valid) return false;
         classes[count] = native_script_class(cp.codepoint);
         scalars[count++] = cp.codepoint;
         at += cp.width;
@@ -220,8 +214,7 @@ bool alphabetic_scripts(NativeTextContext& owner, Utf8View text, u8* bytes) noex
         const u8 script = value.script == UnicodeScript::grek   ? 16u
                           : value.script == UnicodeScript::cyrl ? 32u
                                                                 : 0u;
-        for (u32 i = 0; i < width; ++i)
-            bytes[at + i] = static_cast<u8>(script >> 3);
+        for (u32 i = 0; i < width; ++i) bytes[at + i] = static_cast<u8>(script >> 3);
         at += width;
     }
     return true;
@@ -286,6 +279,9 @@ u32 presentation_spans(Utf8View text,ConstSlice<TextStyleSpan> styles,u8 present
         Binding* font=nullptr;
         if(system){const u32 requested=requested_font(*system,flags);
             auto* base=binding(*system->native_text,format,selected?emoji_font_flag:requested);font=base;
+#if defined(MAICORD_TOUCH_SHELL)
+            if(selected&&base)font=emoji_item_binding(*system->native_text,format,*base,{text.data+at,item_end-at},!spans);
+#endif
             if(fallback&&!selected){if(!base)return 0;
                 if(at>=mapped_end){
                     mapped_script=script;
@@ -469,7 +465,13 @@ __declspec(noinline) bool prepare_styled_shape(NativeTextContext& owner,const Te
     for(u32 i=0;i<count;++i){auto& span=resolved[i];span.first_unit=static_cast<u16>(units);
         u32 requested=span.flags&font_flags;if(text_system_fixed_weight(system,span.flags))requested&=~text_style_bold;
         const bool selected=(continuity[i]&4)!=0;
-        if(!span.binding())span.set_binding(binding(owner,format,selected?emoji_font_flag:requested));if(!span.binding()||(selected&&!emoji_profile(owner,*span.binding())))return false;
+#if defined(MAICORD_TOUCH_SHELL)
+        if(!span.binding()){auto* base=binding(owner,format,selected?emoji_font_flag:requested);
+            span.set_binding(selected&&base?emoji_item_binding(owner,format,*base,{text.data+span.first_byte,static_cast<u32>(span.end_byte)-span.first_byte},false):base);}
+#else
+        if(!span.binding())span.set_binding(binding(owner,format,selected?emoji_font_flag:requested));
+#endif
+        if(!span.binding()||(selected&&!emoji_profile(owner,*span.binding())))return false;
         if(emoji&&!mixed&&!selected&&!latin_text({text.data+span.first_byte,static_cast<u32>(span.end_byte)-span.first_byte},nullptr,false,alphabetic))return false;
         const float size=text_system_font_size(system,span.flags);span.em=size!=system.em_size?size:em;
         const auto plan=classify&&!selected?native_run_plan_nominal(owner.store,span.binding()->plan):NativeNominalPlan{};
@@ -617,8 +619,8 @@ __declspec(noinline) bool prepare_styled_shape(NativeTextContext& owner,const Te
                 default:
                     if (r.binding()->font_flags == emoji_font_flag)
                         status = native_emoji_paragraph_shape(
-                            owner.store, *r.binding()->emoji, input, r.em, segment, group_boundaries, &part,
-                            false, group_rtl, (continuity[first] & ~7u) == arabic_script, begins_paragraph(text, r.first_byte));
+                            owner.store, *r.binding()->emoji, input, r.em, segment, group_boundaries, &part, group_rtl,
+                            (continuity[first] & ~7u) == arabic_script, begins_paragraph(text, r.first_byte));
                     else if (shaping_script == arabic_script)
                         status = native_arabic_paragraph_shape(
                             owner.arabic_store, resolved[shaping_first].binding()->arabic, input,
@@ -719,8 +721,6 @@ bool native_text_styled_plan_or_output(const TextSystem& system,const NativeText
     constexpr u32 paint_flags=text_style_link|kTextStyleSyntaxMask|text_style_timestamp|text_style_interactive_hover|text_style_inline_role_color|text_style_custom_emoji;
     const u32 supported=font_flags|size_flags|paint_flags|native_decoration_flags|text_style_list|kTextStyleListDepthMask;
     u32 style_flags=0;
-    // Vectorizing this short, strided reduction would gather eight style
-    // records plus a scalar remainder; the scalar loop is smaller.
 #pragma clang loop vectorize(disable)
     // Spans arrive folded (text_fold_style_sizes): sizes are heading-bit codes.
     for(u32 i=0;i<styles.count;++i){if((styles[i].flags&~supported)||styles[i].size)return false;style_flags|=styles[i].flags;}
@@ -804,7 +804,7 @@ bool native_text_styled_plan_or_output(const TextSystem& system,const NativeText
                 if(lo==groups.count||!groups[lo].binding)return 0xffffffffu;*first=groups[lo].first_unit;*end=groups[lo].end_unit;return lo;},
             [](void* context,u32 key) noexcept {const auto& o=*static_cast<const NativeTextContext*>(context);const auto& group=o.styled_groups[key];return cut_font(o.store,group.binding->plan,o.last_independent,group.em);},
             [](void* context,u32 key,Utf8View piece,bool start,const NativeAsciiLineStorage& work,NativeAsciiLineResult* line) noexcept {const auto& o=*static_cast<const NativeTextContext*>(context);const auto& group=o.styled_groups[key];
-                return native_latin_line(o.store,group.binding->plan,piece,o.last_independent,group.em,work,line,{},o.styled_spans[0].em*o.last_tracking,group.profile,group.force,false,true,start);}});
+                return native_latin_line(o.store,group.binding->plan,piece,o.last_independent,group.em,work,line,o.styled_spans[0].em*o.last_tracking,group.profile,group.force,false,true,start);}});
         const u32 published_glyphs=directional?rtl_output.written:visible_glyphs;
         u32 decoration_count=0;if(decorations&&!native_styled_decorations(owner,layout,width,tab_stop,{output->decorations,output->decoration_capacity},&decoration_count,directional?output:nullptr))return false;
         u32 hit_count=0;
@@ -817,10 +817,10 @@ bool native_text_styled_plan_or_output(const TextSystem& system,const NativeText
         for(u32 i=0;i<layout.run_count;++i){const auto& run=owner.paragraph_runs[i];while(span+1<owner.styled_spans.count&&owner.styled_spans[span].end_unit<=run.source_first)++span;const auto& style=owner.styled_spans[span];
             const float x=directional?output->runs[i].baseline_x:run.x;const u8 level=directional?output->runs[i].bidi_level:0;
             const u32 first_glyph=directional?output->runs[i].first_glyph:run.glyph_first,glyphs=directional?output->runs[i].glyph_count:run.glyph_count;
-            output->runs[i]={style.binding()->font,x,run.baseline,style.em,first_glyph,glyphs,run.source_first,run.source_count,style.flags,level,false,true};}
+            output->runs[i]={style.binding()->font,x,run.baseline,style.em,first_glyph,glyphs,run.source_first,run.source_count,style.flags,level,true};}
         if(!retain_fonts(owner.fonts,output,layout.run_count))return false;
         output->glyph_count=published_glyphs;output->run_count=layout.run_count;output->cluster_count=shape.source_units;output->decoration_count=decoration_count;output->hit_region_count=hit_count;output->width=layout.width;output->width_including_trailing_whitespace=layout.extent;output->height=layout.height;output->line_count=layout.line_count;++owner.shaped;++owner.paragraphs_shaped;
-    }else{*measure={layout.width,layout.extent,layout.height,shape.source_units,layout.line_count,TextShapeError::none};++owner.measured;++owner.paragraphs_measured;}
+    }else{*measure={layout.width,layout.extent,layout.height,shape.source_units,layout.line_count,TextShapeError::none,layout.reuse_limit};++owner.measured;++owner.paragraphs_measured;}
     return true;
 }
 #pragma clang attribute push(__attribute__((minsize)), apply_to = function)

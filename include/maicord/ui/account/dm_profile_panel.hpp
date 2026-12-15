@@ -18,13 +18,18 @@ struct UiSidePanelInput {
     bool home, friends, members_visible, profile_visible;
     // The member pane width (the host gives the theme's width for a pane never resized) and the window's width.
     float member_width, window_width;
+#if defined(MAICORD_TOUCH_SHELL)
+    // The touch shell's details page holds the slot as a page of its own: a DM shows the profile and any other channel
+    // its members, whatever the window's width and the desktop pane toggles.
+    bool page;
+#endif
 };
 struct UiSidePanelPlan {
+    // Slot width; nonzero exactly when the header offers the toggle.
+    float width;
     // The slot's content (the shell still drops a slot that would leave the
     // chat narrower than kUiShellMinimumMessageWidthDips).
     UiSidePanel panel;
-    // Slot width; nonzero exactly when the header offers the toggle.
-    float width;
     // The profile cannot show at this window width: the toggle is disabled.
     bool unavailable;
 };

@@ -13,8 +13,11 @@
 
 namespace maicord::dbus {
 
-// An icon in one size: straight-alpha 0xAARRGGBB, top-down, width * height pixels (what tray_icon_render produces).
-// Several sizes let the host pick (16, 22, 24, 32, 48, 64).
+// The icon sizes the item keeps: further ones are dropped.
+inline constexpr u32 kTrayMaximumPixmaps = 4;
+
+// An icon in one size: straight-alpha 0xAARRGGBB, top-down, width * height pixels (what tray_icon_render produces),
+// at most 64 x 64. Several sizes let the host pick (16, 22, 24, 32, 48).
 struct TrayPixmap {
     u32 width;
     u32 height;
@@ -51,7 +54,6 @@ inline constexpr u32 kTrayTokenCapacity = 128;
 
 struct TrayEvent {
     TrayEventKind kind;
-    i32 x, y;     // screen position the host gave, 0 when none
     u32 command;  // TrayEventKind::command
     // The xdg-activation token the host gave with ProvideXdgActivationToken before this event, "" when none. Plasma
     // gives one before it activates the item or a menu entry. With it the compositor may give the window the focus.
@@ -59,11 +61,11 @@ struct TrayEvent {
     const char* activation_token;
 };
 
-using TrayHandler = void (*)(void* context, const TrayEvent& event) noexcept;
+using TrayHandler = void (*)(const TrayEvent& event) noexcept;
 
 // Starts the item: owns its bus name, exports /StatusNotifierItem and /MenuBar, watches for the watcher. False without
 // a session bus (the item then starts when one appears).
-bool tray_start(TrayHandler handler, void* context) noexcept;
+bool tray_start(TrayHandler handler) noexcept;
 // The item is registered with a watcher.
 bool tray_available() noexcept;
 // Replaces what the item shows; cheap when nothing changed. May be called before tray_start's registration finishes.

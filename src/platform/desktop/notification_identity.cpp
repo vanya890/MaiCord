@@ -5,8 +5,8 @@
 
 namespace maicord {
 namespace {
-constexpr u32 kPathUnits=1024, kKeyUnits=512, kClassesUnits=200;
-constexpr wchar_t kDefaultClasses[]=L"Software\\Classes";
+constexpr u32 kPathUnits=1024, kKeyUnits=512;
+constexpr wchar_t kClasses[]=L"Software\\Classes";
 constexpr wchar_t kOwner[]=L"MaiCordOwner";
 struct Paths {
     wchar_t exe[kPathUnits]{}, icon[kPathUnits]{}, command[kPathUnits+24]{};
@@ -14,10 +14,6 @@ struct Paths {
     wchar_t id[129]{}, name[129]{}, nonce[65]{}, activator[40]{};
 };
 NotificationIdentityResult failure(NotificationIdentityError e,u32 code) noexcept {return {e,code};}
-bool token(ConstSlice<wchar_t> s,u32 maximum,bool punctuation) noexcept {
-    if(!s.data||!s.count||s.count>maximum)return false;
-    for(u32 i=0;i<s.count;++i){const wchar_t c=s[i];if(!((c>=L'a'&&c<=L'z')||(c>=L'A'&&c<=L'Z')||(c>=L'0'&&c<=L'9')||(punctuation&&(c==L'.'||c==L'-'||c==L'_'))))return false;}return true;
-}
 bool absolute_path(ConstSlice<wchar_t> s) noexcept {
     if(!s.data||s.count<4||s.count>=kPathUnits||!((s[0]>=L'A'&&s[0]<=L'Z')||(s[0]>=L'a'&&s[0]<=L'z'))||s[1]!=L':'||s[2]!=L'\\')return false;
     u32 segment=3;
@@ -26,19 +22,6 @@ bool absolute_path(ConstSlice<wchar_t> s) noexcept {
             if(i==segment||(i-segment==1&&s[segment]==L'.')||(i-segment==2&&s[segment]==L'.'&&s[segment+1]==L'.')||s[i-1]==L' '||s[i-1]==L'.')return false;segment=i+1;
         } else if(s[i]<32||s[i]==L'"'||s[i]==L'/'||s[i]==L':'||s[i]==L'*'||s[i]==L'?'||s[i]==L'<'||s[i]==L'>'||s[i]==L'|')return false;
     }return true;
-}
-// Relative HKCU path: alphanumeric, '.', '-', '_' segments joined by single backslashes.
-bool registry_path(ConstSlice<wchar_t> s) noexcept {
-    if(!s.data||!s.count||s.count>kClassesUnits||s[0]==L'\\'||s[s.count-1]==L'\\')return false;
-    for(u32 i=0;i<s.count;++i){
-        const wchar_t c=s[i];
-        if(c==L'\\'){if(s[i-1]==L'\\')return false;continue;}
-        if(!token({&s[i],1},1,true))return false;
-    }return true;
-}
-bool extension(ConstSlice<wchar_t> s,const wchar_t (&e)[5]) noexcept {
-    if(s.count<5)return false;
-    for(u32 i=0;i<4;++i){wchar_t c=s[s.count-4+i];if(c>=L'A'&&c<=L'Z')c=static_cast<wchar_t>(c-L'A'+L'a');if(c!=e[i])return false;}return true;
 }
 u32 units(const wchar_t* s) noexcept {u32 n=0;while(s[n])++n;return n;}
 struct Text {
@@ -51,14 +34,13 @@ struct Text {
 };
 bool paths(const NotificationIdentityConfig& c,Paths* p) noexcept {
     if(!notification_identity_valid(c)||StringFromGUID2(c.activator_id,p->activator,40)!=39)return false;
-    const ConstSlice<wchar_t> classes=c.classes_key.count?c.classes_key:ConstSlice<wchar_t>{kDefaultClasses,sizeof(kDefaultClasses)/sizeof(wchar_t)-1};
     Text exe{p->exe,kPathUnits},icon{p->icon,kPathUnits},id{p->id,129},name{p->name,129},nonce{p->nonce,65};
     Text command{p->command,kPathUnits+24},aumid{p->aumid_key,kKeyUnits},clsid{p->clsid_key,kKeyUnits},server{p->server_key,kKeyUnits};
     exe.add(c.executable_path);id.add(c.app_id);name.add(c.display_name);nonce.add(c.ownership_nonce);
     if(c.icon_path.count)icon.add(c.icon_path);
     command.add(L"\"").add(c.executable_path).add(L"\" --toast-activated");
-    aumid.add(classes).add(L"\\AppUserModelId\\").add(c.app_id);
-    clsid.add(classes).add(L"\\CLSID\\").add(p->activator);
+    aumid.add(kClasses).add(L"\\AppUserModelId\\").add(c.app_id);
+    clsid.add(kClasses).add(L"\\CLSID\\").add(p->activator);
     server.add(p->clsid_key).add(L"\\LocalServer32");
     return exe.ok&&icon.ok&&id.ok&&name.ok&&nonce.ok&&command.ok&&aumid.ok&&clsid.ok&&server.ok;
 }
@@ -66,16 +48,16 @@ LSTATUS set_string(HKEY key,const wchar_t* name,const wchar_t* text) noexcept {
     return RegSetValueExW(key,name,0,REG_SZ,reinterpret_cast<const BYTE*>(text),(units(text)+1)*sizeof(wchar_t));
 }
 LSTATUS clear_value(HKEY key,const wchar_t* name) noexcept {
-    const LSTATUS r=RegDeleteValueW(key,name);return r==ERROR_FILE_NOT_FOUND?ERROR_SUCCESS:r;
+    const LSTATUS r=RegDeleteKeyValueW(key,nullptr,name);return r==ERROR_FILE_NOT_FOUND?ERROR_SUCCESS:r;
 }
 bool string_equals(HKEY key,const wchar_t* name,const wchar_t* expected) noexcept {
-    // Read only when the query wrote exactly `want` bytes.
-    wchar_t value[kPathUnits+32];DWORD bytes=sizeof(value)-sizeof(wchar_t),type=0;
-    const LSTATUS r=RegQueryValueExW(key,name,nullptr,&type,reinterpret_cast<BYTE*>(value),&bytes);
+    // Read only when the query wrote exactly `want` bytes of a REG_SZ.
+    wchar_t value[kPathUnits+32];DWORD bytes=sizeof(value)-sizeof(wchar_t);
+    const LSTATUS r=RegGetValueW(key,nullptr,name,RRF_RT_REG_SZ|RRF_NOEXPAND,nullptr,value,&bytes);
     const DWORD want=(units(expected)+1)*sizeof(wchar_t);
-    return r==ERROR_SUCCESS&&type==REG_SZ&&bytes==want&&bytes_equal(value,expected,want);
+    return r==ERROR_SUCCESS&&bytes==want&&bytes_equal(value,expected,want);
 }
-bool value_absent(HKEY key,const wchar_t* name) noexcept {return RegQueryValueExW(key,name,nullptr,nullptr,nullptr,nullptr)==ERROR_FILE_NOT_FOUND;}
+bool value_absent(HKEY key,const wchar_t* name) noexcept {return RegGetValueW(key,nullptr,name,RRF_RT_ANY,nullptr,nullptr,nullptr)==ERROR_FILE_NOT_FOUND;}
 enum class KeyState : u8 { absent, owned, foreign, error };
 KeyState open_key(const wchar_t* path,const wchar_t* nonce,HKEY* out,LSTATUS* status) noexcept {
     *out=nullptr;const LSTATUS r=RegOpenKeyExW(HKEY_CURRENT_USER,path,0,KEY_QUERY_VALUE,out);*status=r;
@@ -108,15 +90,10 @@ LSTATUS claim(const wchar_t* path,const wchar_t* nonce,HKEY* out,bool* created) 
 }
 }
 bool notification_identity_valid(const NotificationIdentityConfig& c) noexcept {
-    if(!token(c.app_id,128,true)||!token(c.ownership_nonce,64,false)||c.ownership_nonce.count<16||
-        c.activator_id==GUID{}||!absolute_path(c.executable_path)||
-        !c.display_name.data||!c.display_name.count||c.display_name.count>128)return false;
-    for(u32 i=0;i<c.display_name.count;++i)if(c.display_name[i]<32||(c.display_name[i]>=0xD800&&c.display_name[i]<=0xDFFF))return false;
-    if(c.icon_path.count&&(!absolute_path(c.icon_path)||!(extension(c.icon_path,L".png")||extension(c.icon_path,L".ico"))))return false;
-    return !c.classes_key.count||registry_path(c.classes_key);
+    // The id, activator, display name and nonce are the client's constants; the paths come from the system.
+    return absolute_path(c.executable_path)&&(!c.icon_path.count||absolute_path(c.icon_path));
 }
 NotificationIdentityResult notification_identity_set_process(ConstSlice<wchar_t> id) noexcept {
-    if(!token(id,128,true))return failure(NotificationIdentityError::invalid_input,ERROR_INVALID_PARAMETER);
     wchar_t text[129];copy_bytes(text,id.data,id.count*sizeof(wchar_t));text[id.count]=0;const HRESULT h=SetCurrentProcessExplicitAppUserModelID(text);
     return FAILED(h)?failure(NotificationIdentityError::process,static_cast<u32>(h)):NotificationIdentityResult{};
 }

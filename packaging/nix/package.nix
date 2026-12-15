@@ -12,8 +12,6 @@
   # nixpkgs: fetchFromGitHub instead of these two; the flake passes its checkout and the project version.
   src,
   version,
-  cmake,
-  ninja,
   python3,
   llvmPackages_23,
   autoPatchelfHook,
@@ -33,13 +31,13 @@
   openh264,
   libfido2,
   speechd-minimal,
-  hunspell,
+  enchant,
 }:
 
 let
   # The freestanding contract (-nostdinc, its own headers, its own _start, no libc beyond a generated stub) builds with a
-  # stock clang and lld 23; upstream builds with LLVM 24 of maj113/llvm-pe, whose extra code generation options the contract
-  # adds only when the compiler takes them, so this build is the same program without them, somewhat bigger.
+  # stock clang and lld 23; upstream builds with LLVM 24 of maj113/llvm-pe, whose extra code generation options the build
+  # tool adds only for that release, so this build is the same program without them, somewhat bigger.
   llvm = llvmPackages_23;
 in
 stdenv.mkDerivation (finalAttrs: {
@@ -52,8 +50,6 @@ stdenv.mkDerivation (finalAttrs: {
   __structuredAttrs = true;
 
   nativeBuildInputs = [
-    cmake
-    ninja
     python3
     # The unwrapped compilers: the build is freestanding and the nixpkgs wrappers (libc paths, hardening flags and
     # a program interpreter of their own at link time) would only fight its contract.
@@ -80,18 +76,9 @@ stdenv.mkDerivation (finalAttrs: {
     openh264
     libfido2
     speechd-minimal
-    hunspell
+    enchant
   ];
   appendRunpaths = [ "${addDriverRunpath.driverLink}/lib" ];
-
-  cmakeFlags = [
-    (lib.cmakeFeature "CMAKE_C_COMPILER" "${llvm.clang-unwrapped}/bin/clang")
-    (lib.cmakeFeature "CMAKE_CXX_COMPILER" "${llvm.clang-unwrapped}/bin/clang++")
-    (lib.cmakeFeature "CMAKE_AR" "${llvm.llvm}/bin/llvm-ar")
-    (lib.cmakeFeature "CMAKE_RANLIB" "${llvm.llvm}/bin/llvm-ranlib")
-    # The unwrapped clang cannot link a hosted program: the compiler check only needs to compile.
-    (lib.cmakeFeature "CMAKE_TRY_COMPILE_TARGET_TYPE" "STATIC_LIBRARY")
-  ];
 
   env = {
     # Numbers the build (there is no git checkout to take it from). MAICORD_LINUX_RELEASES is not set, so this build
@@ -99,17 +86,21 @@ stdenv.mkDerivation (finalAttrs: {
     MAICORD_UPDATE_VERSION = finalAttrs.version;
   };
 
-  preConfigure = ''
-    # The generated sources must not land inside the source tree, so the build directory is beside it.
-    cmakeDir=$PWD
-    cmakeBuildDir=$NIX_BUILD_TOP/build
+  dontConfigure = true;
+  # The build tool (tools/build.sh, which compiles it): MAICORD_LLVM_BIN names one directory with the programs of this
+  # LLVM (clang, clang++, ld.lld, llvm-ar), so nothing is fetched; the tool's cache and the build directory are outside
+  # the source tree.
+  preBuild = ''
+    mkdir -p $NIX_BUILD_TOP/llvm
+    ln -s ${llvm.clang-unwrapped}/bin/clang ${llvm.clang-unwrapped}/bin/clang++ ${llvm.lld}/bin/ld.lld \
+      ${llvm.llvm}/bin/llvm-ar $NIX_BUILD_TOP/llvm/
+    export MAICORD_LLVM_BIN=$NIX_BUILD_TOP/llvm MAICORD_TOOLCHAIN_CACHE=$NIX_BUILD_TOP/cache
+    export MAICORD_LINUX_BUILD=$NIX_BUILD_TOP/build
   '';
-
-  # The project's audit of the image (no GLIBC_ symbol above 2.34, libc.so.6 the only DT_NEEDED entry, no run path, no
-  # test hooks): it forbids what autoPatchelfHook adds below, so it runs before the fixup. The script is the one in the
-  # source being built (tools/audit_elf.py up to 0.6.6).
-  postBuild = ''
-    python3 -B $cmakeDir/tools/audit_image.py --no-test-hooks MaiCord
+  buildPhase = ''
+    runHook preBuild
+    sh tools/build.sh ''${buildFlags[@]+"''${buildFlags[@]}"}
+    runHook postBuild
   '';
 
   installPhase = ''
@@ -117,15 +108,15 @@ stdenv.mkDerivation (finalAttrs: {
 
     # The program finds fonts/ and licenses/ next to its real executable (/proc/self/exe), so the store keeps them
     # together, and bin/maicord is a link to it.
-    install -Dm755 MaiCord $out/lib/maicord/MaiCord
-    cp -r fonts licenses $out/lib/maicord/
+    install -Dm755 $MAICORD_LINUX_BUILD/MaiCord $out/lib/maicord/MaiCord
+    cp -r $MAICORD_LINUX_BUILD/fonts $MAICORD_LINUX_BUILD/licenses $out/lib/maicord/
     mkdir -p $out/bin
     ln -s $out/lib/maicord/MaiCord $out/bin/maicord
 
     # The desktop entry (discord:// and maicord:// links), the icons and the AppStream metadata.
+    cp -r assets/desktop $out/share
     mkdir -p $out/share/metainfo
-    cp -r packaging/applications packaging/icons $out/share/
-    substitute $cmakeDir/packaging/metainfo/io.github.maj113.MaiCord.metainfo.xml.in \
+    substitute packaging/metainfo/io.github.maj113.MaiCord.metainfo.xml.in \
       $out/share/metainfo/io.github.maj113.MaiCord.metainfo.xml --replace-fail '@RELEASES@' ""
 
     runHook postInstall

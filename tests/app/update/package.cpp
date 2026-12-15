@@ -1,3 +1,4 @@
+#include "maicord/app/update/acceptance.hpp"
 #include "maicord/app/update/package.hpp"
 #include "signed_fixture_helpers.hpp"
 #include "maicord/core/scratch_pages.hpp"
@@ -22,7 +23,7 @@ constexpr u32 kImageBytes = signed_update_fixture::kNativeImageBytes;
 constexpr u32 kNameBytes = 11, kNotesBytes = 64;
 // MaiCord.exe (an image with `overlay` trailing bytes) and, for the refused
 // two-member layout, a data member after it.
-struct ZipLayout { u32 bytes, local, data, central, size, end; };
+struct ZipLayout { u32 bytes, data, central, size; };
 ZipLayout fixture(u8* out, u32 overlay = 0, bool second = false) noexcept {
     const u32 capacity = 4096 + overlay;
     SecureZeroMemory(out, capacity);
@@ -55,14 +56,13 @@ ZipLayout fixture(u8* out, u32 overlay = 0, bool second = false) noexcept {
         copy_bytes(h + 46, "notes.txt", 9); offset += 46 + 9;
     }
     const u16 members = second ? 2 : 1;
-    z.end = offset; h = out + offset; put32(h, 0x06054b50); put16(h + 8, members); put16(h + 10, members);
+    h = out + offset; put32(h, 0x06054b50); put16(h + 8, members); put16(h + 10, members);
     put32(h + 12, offset - central_start); put32(h + 16, central_start); z.bytes = offset + 22; return z;
 }
 void repair_crc(u8* bytes, const ZipLayout& z) noexcept {
     const u32 crc = crc32(bytes + z.data, z.size);
     put32(bytes + 14, crc); put32(bytes + z.central + 16, crc);
 }
-// Renames the member in both its local and central headers.
 void rename(u8* bytes, const ZipLayout& z, const char* name) noexcept {
     copy_bytes(bytes + 30, name, kNameBytes);
     copy_bytes(bytes + z.central + 46, name, kNameBytes);
@@ -114,40 +114,43 @@ void test_update_package(void (*check)(bool, const char*) noexcept) noexcept {
     append(missing_parent, missing_directory, L"MaiCord.exe.update");
     u32 lock_count = characters(acceptance_path); copy_bytes(lock_path, acceptance_path, lock_count * sizeof(wchar_t));
     copy_bytes(lock_path + lock_count, L".lock", 6 * sizeof(wchar_t));
-    KdfSha256Workspace workspace{}; P256Key signer{}, key{}; UpdatePreparationContext preparation{};
+    KdfSha256Workspace workspace{}; P256Key signer{}, key{}; UpdateAcceptanceTransaction acceptance{}; UpdateArtifact source{};
     UpdatePackage package{}; UpdatePackageResult extracted{};
     struct Cleanup {
-        KdfSha256Workspace& workspace; P256Key& signer; P256Key& key; UpdatePreparationContext& preparation; UpdatePackage& package;
-        const wchar_t* directory; const wchar_t* artifact; const wchar_t* acceptance; const wchar_t* lock; const wchar_t* staged;
+        KdfSha256Workspace& workspace; P256Key& signer; P256Key& key; UpdateAcceptanceTransaction& acceptance; UpdateArtifact& source;
+        UpdatePackage& package;
+        const wchar_t* directory; const wchar_t* artifact; const wchar_t* acceptance_path; const wchar_t* lock; const wchar_t* staged;
         ~Cleanup() noexcept {
-            update_package_release(&package, true); update_preparation_release(&preparation);
+            update_package_release(&package, true); update_artifact_release(&source); update_acceptance_release(&acceptance);
             p256_release(&key); p256_release(&signer); kdf_sha256_release(&workspace);
-            DeleteFileW(staged); DeleteFileW(artifact); DeleteFileW(acceptance); DeleteFileW(lock); RemoveDirectoryW(directory);
+            DeleteFileW(staged); DeleteFileW(artifact); DeleteFileW(acceptance_path); DeleteFileW(lock); RemoveDirectoryW(directory);
         }
-    } cleanup{workspace, signer, key, preparation, package, directory, artifact, acceptance_path, lock_path, staged};
+    } cleanup{workspace, signer, key, acceptance, source, package, directory, artifact, acceptance_path, lock_path, staged};
     u8 scalar[32]{}; scalar[31] = 1; u8 point[65]{}, signature[64]{}, digest[32]{};
     const bool crypto = kdf_sha256_initialize(&workspace).ok() && p256_import_private(&signer, P256Kind::ecdsa, {scalar, 32}).ok() &&
         p256_export_public(signer, {point, 65}).ok() && p256_import_public(&key, P256Kind::ecdsa, {point, 65}).ok();
     check(crypto, "package: independent fixture signing/trusted key initializes"); if (!crypto) return;
-    u8 storage[4096]{}; u8* bytes = storage; char text[512]{}; u32 scratch[256]{}; u64 version = 6;
-    UpdatePackageOffer offer{}; UpdateManifestPolicy policy{4, 0, 100, 65536, 1000, UpdateChannel::stable};
+    u8 storage[4096]{}; u8* bytes = storage; char text[512]{}; u32 scratch[256]{}; u64 version = 6, maximum = 65536;
+    UpdateManifestPolicy policy{4, 0, 100, UpdateChannel::stable};
     ConstSlice<wchar_t> destination{staged, characters(staged)};
-    // Signs the next version over bytes[0, count) and admits it: durable
-    // acceptance plus the verified artifact, as the service does.
+    // Signs the next version over bytes[0, count), authenticates it and admits
+    // it: durable acceptance under the held lock plus the verified artifact, as the service does.
     auto admit = [&](u32 count) noexcept {
-        if (!update_package_release(&package, true).ok() || !update_preparation_release(&preparation).ok()) return false;
+        if (!update_package_release(&package, true).ok() || !update_artifact_release(&source).ok() ||
+            !update_acceptance_release(&acceptance).ok())
+            return false;
         const ConstSlice<u8> package_parts[]{{bytes, count}};
         if (!sha256(workspace, {package_parts, 1}, {digest, 32}).ok()) return false;
-        offer.document = signed_update_fixture::manifest(text, count, digest, version++);
-        offer.signature = {signature, 64};
-        if (!signed_update_fixture::sign(offer.document, signer, workspace, signature) || !write(artifact, bytes, count)) return false;
-        const UpdatePreparationRequest request{{acceptance_path, characters(acceptance_path)}, {artifact, characters(artifact)},
-            offer.document, offer.signature, true};
-        return update_prepare_artifact(&preparation, request, key, workspace, &policy, {scratch, 256}).ok();
+        const Utf8View document = signed_update_fixture::manifest(text, count, digest, version++);
+        UpdateManifest manifest{};
+        return signed_update_fixture::sign(document, signer, workspace, signature) && write(artifact, bytes, count) &&
+            update_manifest_authenticate(document, {signature, 64}, key, workspace, maximum, 1000, {scratch, 256}, &manifest).ok() &&
+            update_acceptance_begin({acceptance_path, characters(acceptance_path)}, &acceptance, true).ok() &&
+            update_acceptance_commit(&acceptance, manifest, &policy).ok() &&
+            update_artifact_verify({artifact, characters(artifact)}, manifest, &source).ok();
     };
     auto extract = [&]() noexcept {
-        extracted = update_package_extract(&preparation.artifact, offer, key, workspace, policy, preparation.acceptance,
-            {scratch, 256}, destination, &package);
+        extracted = update_package_extract(source, destination, &package);
         return extracted.ok();
     };
     const auto z = fixture(bytes);
@@ -174,39 +177,6 @@ void test_update_package(void (*check)(bool, const char*) noexcept) noexcept {
     check(DeleteFileW(staged) && extract() && package.file, "package: the same admitted offer extracts again once the path is free");
     check(update_package_release(&package, true).ok() && !package.file && !present(staged),
         "package: a discarding release deletes the stage through its handle");
-    // No handle or hash supplied by a caller can authenticate different bytes.
-    wchar_t damaged_path[MAX_PATH]{}; append(damaged_path, directory, L"damaged.zip");
-    bytes[z.data + 600] ^= 1;
-    HANDLE damaged = file_open(damaged_path, {FileAccess::read_write, FileCreate::create_new, kFileShareRead,
-                                              kFileDeletable});
-    if (damaged != INVALID_HANDLE_VALUE) {
-        u32 wrote = 0;
-        const bool written_ok = file_write(damaged, bytes, z.bytes, &wrote) && wrote == z.bytes;
-        UpdateArtifact forged = preparation.artifact; forged.file = damaged;
-        const auto refused = update_package_extract(&forged, offer, key, workspace, policy, preparation.acceptance,
-            {scratch, 256}, destination, &package);
-        check(written_ok && refused.error == UpdatePackageError::digest && !package.file && !present(staged),
-            "package: copied caller hashes and a foreign handle cannot authenticate modified package bytes");
-        file_mark_delete_on_close(damaged);
-        file_close(damaged);
-    } else check(false, "package: damaged source fixture CREATE_NEW");
-    fixture(bytes);
-    UpdateArtifact short_source = preparation.artifact; --short_source.bytes;
-    const auto short_result = update_package_extract(&short_source, offer, key, workspace, policy, preparation.acceptance,
-        {scratch, 256}, destination, &package);
-    UpdateArtifact other_version = preparation.artifact; ++other_version.version;
-    const auto version_result = update_package_extract(&other_version, offer, key, workspace, policy, preparation.acceptance,
-        {scratch, 256}, destination, &package);
-    check(short_result.error == UpdatePackageError::source && version_result.error == UpdatePackageError::source && !present(staged),
-        "package: artifact metadata that differs from the signed offer is refused");
-    signature[0] ^= 1;
-    check(!extract() && extracted.error == UpdatePackageError::offer && !present(staged),
-        "package: a changed signature refuses before creating the stage"); signature[0] ^= 1;
-    UpdateManifestPolicy stale_policy = policy; stale_policy.now_unix_seconds = 200;
-    const auto stale = update_package_extract(&preparation.artifact, offer, key, workspace, stale_policy, preparation.acceptance,
-        {scratch, 256}, destination, &package);
-    check(stale.error == UpdatePackageError::offer && stale.manifest_error == UpdateManifestError::time && !present(staged),
-        "package: an expired offer is refused at extraction");
     destination = {missing_parent, characters(missing_parent)};
     check(!extract() && extracted.error == UpdatePackageError::create && !package.file,
         "package: a stage path that cannot be created fails without output");
@@ -240,20 +210,20 @@ void test_update_package(void (*check)(bool, const char*) noexcept) noexcept {
         case 21: break; // a second member
         }
         check(admit(count) && !extract() && extracted.error == expected && !package.file && !present(staged),
-            "package: signed malformed metadata/name/member count/CRC/PE refuses before creating the stage");
+            "package: signed malformed metadata/name/member count/CRC/PE refuses and leaves no stage");
     }
     // An executable longer than one read chunk: reads continue across chunks
     // without reseeking, the final chunk is short and a fault in it is caught.
     constexpr u32 kOverlay = 2 * kUpdatePackageReadBufferBytes + 5000;
     u8* const long_bytes = commit_pages<u8>(u64{kOverlay} + 4096);
     if (!long_bytes) { check(false, "package: multi-chunk fixture memory"); return; }
-    bytes = long_bytes; policy.maximum_artifact_bytes = u64{kOverlay} + 4096;
+    bytes = long_bytes; maximum = u64{kOverlay} + 4096;
     const auto lz = fixture(bytes, kOverlay);
     check(admit(lz.bytes) && extract() && package.bytes == kImageBytes + kOverlay && holds(staged, bytes + lz.data, lz.size),
         "package: an executable spanning several read chunks extracts and reads back");
     bytes[lz.data + lz.size - 1] ^= 1;
     check(admit(lz.bytes) && !extract() && extracted.error == UpdatePackageError::crc && !package.file && !present(staged),
-        "package: a fault in the last read chunk fails the CRC before the stage is created");
-    bytes = storage; policy.maximum_artifact_bytes = 65536; pages_release(long_bytes);
+        "package: a fault in the last read chunk fails the CRC and leaves no stage");
+    bytes = storage; maximum = 65536; pages_release(long_bytes);
 }
 } // namespace maicord

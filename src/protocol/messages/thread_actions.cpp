@@ -35,18 +35,13 @@ bool visit_member(void* opaque, JsonString name, JsonValue value) noexcept {
         valid = json_value_to_u64(value, &flags) && flags <= 0xffffffffull;
         if (valid) parse.value.flags = static_cast<u32>(flags);
     }
-    if (!valid && parse.error == ThreadActionError::none)
-        parse.error = ThreadActionError::field;
+    if (!valid && parse.error == ThreadActionError::none) parse.error = ThreadActionError::field;
     return valid;
 }
 } // namespace
 
 bool thread_action_request_valid(const ThreadActionRequest& request) noexcept {
-    if (!request.thread_id || !request.self_user_id ||
-        static_cast<u8>(request.operation) > static_cast<u8>(ThreadActionOperation::unarchive))
-        return false;
-    for (u8 byte : request.reserved) if (byte) return false;
-    return true;
+    return request.thread_id && request.self_user_id;
 }
 
 ThreadActionResult thread_action_write_target(

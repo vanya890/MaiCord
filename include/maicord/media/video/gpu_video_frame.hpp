@@ -30,9 +30,9 @@ struct GpuVideoFrame {
 
 static_assert(sizeof(GpuVideoFrame) == 48);
 
-// Live streams reach 4K (3840x2160, 4096x2160); attachment decoders keep
-// their own smaller limits. Crop arithmetic stays checked before subtraction
-// or GPU dispatch.
+// Live streams and movies reach 4K (3840x2160, 4096x2160); the hardware
+// decoder refuses a size it does not decode. Crop arithmetic stays checked
+// before subtraction or GPU dispatch.
 inline constexpr u64 kGpuVideoVisiblePixels = u64{4096} * 2304;
 // Coded surfaces may add macroblock/driver padding below the visible area.
 inline constexpr u64 kGpuVideoCodedPixels = u64{4096} * 2368;
@@ -65,7 +65,6 @@ constexpr u32 gpu_video_frame_reduced(u32 extent, u32 step) noexcept {
 constexpr bool gpu_video_frame_transposed(const GpuVideoFrame& frame) noexcept {
     return (frame.rotation & 1u) != 0;
 }
-// Converted (displayed) extent of a step-reduced frame.
 constexpr u32 gpu_video_frame_output_width(const GpuVideoFrame& frame, u32 step) noexcept {
     return gpu_video_frame_reduced(gpu_video_frame_transposed(frame) ? frame.height : frame.width, step);
 }

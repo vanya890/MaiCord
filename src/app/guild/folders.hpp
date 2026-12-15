@@ -5,8 +5,7 @@
 namespace maicord {
 struct GatewayClientEvent;
 struct GuildViewRow;
-struct RestClientResponse;
-} // namespace maicord
+}
 
 namespace maicord::app_detail {
 // Observes guild_folders dispatches before the timeline consumes the mailbox.
@@ -33,21 +32,17 @@ struct ApplicationGuildFolder {
 };
 bool application_guild_folders_folder(u64 folder_id, ApplicationGuildFolder* output) noexcept;
 // Optimistic rail edits (drag-and-drop moves and folder settings). The rail
-// changes at once; the canonical layout is written back through settings-
-// proto/1 (group 14) on the PRIMARY lane and rolled back when the server refuses.
+// changes at once; the canonical layout is written back as a whole-group edit
+// of the synced settings store (settings-proto/1 group 14) and rolled back when the server refuses.
 GuildFolderEditError application_guild_folders_move(GuildFolderItem source, GuildFolderItem target,
                                                     GuildFolderDrop drop) noexcept;
 GuildFolderEditError application_guild_folders_edit(u64 folder_id, Utf8View name, u32 color,
                                                     bool has_color) noexcept;
-bool application_guild_folders_pending(u64 now_ms) noexcept;
-bool application_guild_folders_submit(u64 request_id, u64 now_ms) noexcept;
-bool application_guild_folders_owns_response(u64 request_id) noexcept;
-bool application_guild_folders_response(const RestClientResponse&, Utf8View body) noexcept;
-u64 application_guild_folders_request_wake() noexcept;
+// The save of the last layout settled: the server holds it, or the rail shows the server's layout again.
+void application_guild_folders_saved(bool saved) noexcept;
 // Startup shell: the shown layout as an encoded GuildFolders message (0
 // without one) and the open folders; restore shows them until READY's layout
 // replaces the layout (false for a malformed message).
 u32 application_guild_folders_capture(Slice<u8> group, Slice<u64> expanded, u32* expanded_count) noexcept;
 bool application_guild_folders_restore(ConstSlice<u8> group, ConstSlice<u64> expanded) noexcept;
-void application_guild_folders_release() noexcept;
-} // namespace maicord::app_detail
+}

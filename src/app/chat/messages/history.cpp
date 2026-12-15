@@ -1,11 +1,10 @@
 #include "../../account/dm_profile.hpp"
 #include "../game_lookup.hpp"
 #include "../../settings/test_mode.hpp"
-#include "../../account/activity.hpp"
 #include "../../guild/invite_cards.hpp"
 #include "components.hpp"
 #include "../../account/login/action_captcha.hpp"
-#include "../../settings/emoji_preferences.hpp"
+#include "../../settings/frecency_settings.hpp"
 #include "../../guild/invite.hpp"
 #include "../composer/commands.hpp"
 #include "history.hpp"
@@ -39,17 +38,19 @@
 #include "send.hpp"
 #include "forward.hpp"
 #include "../application_private_conversation.hpp"
+#if defined(MAICORD_TOUCH_SHELL)
+#include "../private_preview.hpp"
+#include "../for_later.hpp"
+#endif
 #include "../../shell/state.hpp"
 #include "../channel_authority.hpp"
 #include "../channel_snapshots.hpp"
 #include "../../shell/load_trace.hpp"
-#include "../../account/self_status.hpp"
 #include "../../settings/user_settings.hpp"
-#include "../../guild/folders.hpp"
 #include "../../settings/account_settings.hpp"
 #include "../private_channel.hpp"
+#include "../channel_follow.hpp"
 #include "../../notifications/controls.hpp"
-#include "../../account/custom_status.hpp"
 #include "../inbox.hpp"
 #include "../../guild/channel_overview.hpp"
 #include "../../voice/stream.hpp"
@@ -59,7 +60,6 @@
 
 #include "maicord/core/trace_record.hpp"
 #include "maicord/core/log.hpp"
-#include "maicord/protocol/encoding/writer.hpp"
 #include "maicord/protocol/messages/typing.hpp"
 #include "maicord/core/deadline.hpp"
 #include "maicord/core/time.hpp"
@@ -67,18 +67,17 @@
 
 #include "maicord/core/memory.hpp"
 #include "maicord/core/scratch_pages.hpp"
-#include "maicord/core/win32_kernel.hpp"
 
 namespace maicord::app_detail {
 
-// The selected channel needs a latest-page catch-up and none is running.
 inline static bool catchup_wanted() noexcept {
     const auto& catchup = g_app.message_catchup;
     const bool inactive =
         catchup.state == MessageHistoryCatchupState::idle || message_history_browsing_ready(catchup.state) ||
         (g_app.message_pump.resync_required && catchup.state == MessageHistoryCatchupState::failed);
-    return g_app.account_ui->active_channel_id != 0 && g_app.pending_message_jump_message_id == 0 &&
-           inactive &&
+    const AccountUiRuntime& ui = *g_app.account_ui;
+    return ui.active_channel_id != 0 && !application_shown_channel_restoring(ui) &&
+           g_app.pending_message_jump_message_id == 0 && inactive &&
            (g_app.message_pump.resync_required ||
             ((g_app.message_view.timeline.follow_bottom ||
               message_history_newer_prefetch_needed(g_app.message_view.timeline)) &&
@@ -93,37 +92,20 @@ struct LargeResponseBank {
     u32 bytes = 0;
 
     bool allocate(u32 size) noexcept {
-        if (data || !size || size > kRestClientMaximumLargeResponseBytes)
-            return false;
+        if (data || !size || size > kRestClientMaximumLargeResponseBytes) return false;
         data = static_cast<u8*>(commit_pages(size));
         bytes = data ? size : 0;
         return data != nullptr;
     }
     ~LargeResponseBank() noexcept {
-        if (data)
-            pages_release(data);
+        if (data) pages_release(data);
     }
 };
 
 // A long page decodes in the large index and text of the decode storage until the drain returns.
 struct LargeDecodeRelease {
     ~LargeDecodeRelease() noexcept {
-        if (g_app.account_ui)
-            application_message_decode_release_large(*g_app.account_ui);
-    }
-};
-
-struct MessageHistoryResponseErase {
-    u8* data;
-    u32 bytes;
-    bool favorites = false;
-
-    ~MessageHistoryResponseErase() noexcept {
-        secure_clear_bytes(data, bytes);
-        if (favorites) {
-            application_gif_favorites_response_drained();
-            application_emoji_preferences_response_drained();
-        }
+        if (g_app.account_ui) application_message_decode_release_large(*g_app.account_ui);
     }
 };
 
@@ -132,12 +114,9 @@ static u64 typing_request_channel_id;
 static u64 next_message_history_request_id() noexcept {
     u64& request_id = g_app.account_ui->message_history_request_id;
     ++request_id;
-    if (request_id == 0) {
-        ++request_id;
-    }
+    if (request_id == 0) ++request_id;
     return request_id;
 }
-// A message-jump history request is over: the search navigation takes its outcome and the jump target clears.
 static void end_message_jump(const RestClientResponse& response, const MessageHistoryRestResult& result) noexcept {
     application_search_navigation_history_response(response, result);
     g_app.pending_message_jump_channel_id = 0;
@@ -149,31 +128,26 @@ static void fail_message_jump(const RestClientResponse& response, MessageHistory
     end_message_jump(response, failed);
 }
 
-// The reply refresh gave up on its message: the lane moves on without retrying it.
 static void give_up_reply_refresh() noexcept {
     g_app.reply_refresh.completed_through_id = g_app.reply_refresh.message_id;
     g_app.reply_refresh.state = AttachmentRefreshState::idle;
 }
 
 inline static bool begin_required_catchup() noexcept {
-    if (application_thread_browser_read_blocked())
-        return true;
-    if (g_app.message_history_request_owner != MessageHistoryRequestOwner::none)
-        return true;
+    if (application_thread_browser_read_blocked()) return true;
+    if (g_app.message_history_request_owner != MessageHistoryRequestOwner::none) return true;
     if (catchup_wanted()) {
         if (g_app.message_pump.resync_required) {
             if (!message_timeline_reset(&g_app.message_view.timeline) ||
-                !message_timeline_set_scroll(&g_app.message_view.timeline, 0, true)) {
+                !message_timeline_set_scroll(&g_app.message_view.timeline, 0, true))
                 return false;
-            }
             g_app.message_pump.catchup_required = true;
             g_app.message_pump.resync_required = false;
         }
         if (!message_history_catchup_begin(&g_app.message_catchup, &g_app.message_pump,
                                            g_app.account_ui->active_channel_id,
-                                           kMessageHistoryRequestLimit)) {
+                                           kMessageHistoryRequestLimit))
             return false;
-        }
         if (g_app.message_older.state == MessageHistoryOlderState::request_required ||
             g_app.message_older.state == MessageHistoryOlderState::waiting_retry) {
             g_app.message_older.state = MessageHistoryOlderState::idle;
@@ -198,42 +172,29 @@ struct DetailsRequestTurn {
 };
 static DetailsRequestTurn details_request_turn{};
 
-// A request lane: `pending` reports work and `submit` sends it, tagged with `owner`.
 struct RequestLane {
     bool (*pending)(u64 now) noexcept;
     bool (*submit)(u64 request_id, u64 now) noexcept;
     MessageHistoryRequestOwner owner;
 };
 
-// Short settings-style requests on the primary lane. Search yields to a pending message jump.
 static constexpr RequestLane kPrimaryLanes[] = {
-    {application_self_status_pending, application_self_status_submit, MessageHistoryRequestOwner::self_status},
-    {application_custom_status_pending, application_custom_status_submit,
-     MessageHistoryRequestOwner::custom_status},
-    {application_activity_sharing_pending, application_activity_sharing_submit,
-     MessageHistoryRequestOwner::activity_sharing},
     {application_user_settings_pending, application_user_settings_submit,
-     MessageHistoryRequestOwner::user_settings},
-    // Guild folder layout edits share the settings-proto lane and owner.
-    {application_guild_folders_pending, application_guild_folders_submit,
      MessageHistoryRequestOwner::user_settings},
     {application_search_pending, application_search_submit, MessageHistoryRequestOwner::message_search},
     {application_media_picker_pending, application_media_picker_submit,
      MessageHistoryRequestOwner::media_catalog},
-    // The emoji/sticker popout's sticker, pack list and retired pack.
     {application_expression_card_pending, application_expression_card_submit,
      MessageHistoryRequestOwner::expression_card},
-    {application_gif_favorites_pending, application_gif_favorites_submit,
-     MessageHistoryRequestOwner::gif_favorites},
-    // The command chip popout's interaction data.
+    // settings-proto/2: GIF favorites, emoji preferences and command frecency.
+    {application_frecency_settings_pending, application_frecency_settings_submit,
+     MessageHistoryRequestOwner::frecency_settings},
     {application_interaction_card_pending, application_interaction_card_submit,
      MessageHistoryRequestOwner::interaction_data},
-    {application_emoji_preferences_pending, application_emoji_preferences_submit,
-     MessageHistoryRequestOwner::emoji_preferences},
     {application_friends_pending, application_friends_submit, MessageHistoryRequestOwner::friends},
 };
-static constexpr u32 kPrimaryLaneSearch = 5, kPrimaryLaneMedia = 6, kPrimaryLaneFriends = 11,
-                     kPrimaryLaneEnd = 12;
+static constexpr u32 kPrimaryLaneSearch = 1, kPrimaryLaneMedia = 2, kPrimaryLaneFriends = 6,
+                     kPrimaryLaneEnd = 7;
 static_assert(sizeof(kPrimaryLanes) / sizeof(kPrimaryLanes[0]) == kPrimaryLaneEnd);
 
 // The first pending lane in [first, last) takes the pump's turn, whether or not its submit was
@@ -241,8 +202,7 @@ static_assert(sizeof(kPrimaryLanes) / sizeof(kPrimaryLanes[0]) == kPrimaryLaneEn
 static bool admit_primary_lanes(u32 first, u32 last, u64 now) noexcept {
     for (; first < last; ++first) {
         const RequestLane& lane = kPrimaryLanes[first];
-        if (!lane.pending(now))
-            continue;
+        if (!lane.pending(now)) continue;
         if (lane.submit(next_message_history_request_id(), now))
             g_app.message_history_request_owner = lane.owner;
         return true;
@@ -290,16 +250,19 @@ static constexpr RequestLane kDetailsLanes[] = {
     {application_dm_profile_pending, application_dm_profile_submit, MessageHistoryRequestOwner::dm_profile},
     {application_game_lookup_pending, application_game_lookup_submit, MessageHistoryRequestOwner::game_lookup},
     {application_test_mode_pending, application_test_mode_submit, MessageHistoryRequestOwner::test_mode},
+    {application_channel_follow_pending, application_channel_follow_submit, MessageHistoryRequestOwner::channel_follow},
+#if defined(MAICORD_TOUCH_SHELL)
+    {application_private_preview_pending, application_private_preview_submit,
+     MessageHistoryRequestOwner::private_preview},
+    {application_for_later_pending, application_for_later_submit, MessageHistoryRequestOwner::saved_messages},
+#endif
 };
 
 static bool admit_details_lane(const RequestLane& lane, u64 now) noexcept {
-    if (!lane.submit)
-        return lane.pending(now);
-    if (!lane.pending(now))
-        return false;
+    if (!lane.submit) return lane.pending(now);
+    if (!lane.pending(now)) return false;
     const u64 request_id = next_message_history_request_id();
-    if (!lane.submit(request_id, now))
-        return false;
+    if (!lane.submit(request_id, now)) return false;
     g_app.details_request_owner = lane.owner;
     g_app.details_request_id = request_id;
     return true;
@@ -320,24 +283,19 @@ static void admit_details_request(u64 now) noexcept {
     }
 }
 
-void application_message_history_reset_reaction_turn() noexcept {
-    reset_value(&reaction_primary_turn);
-}
+void application_message_history_reset_reaction_turn() noexcept { reset_value(&reaction_primary_turn); }
 inline static bool reaction_primary_yield() noexcept {
     auto& turn = reaction_primary_turn;
     const u64 self = g_app.account_ui ? g_app.account_ui->chat_state.self_user_id : 0;
     if (turn.account_scope != g_app.plugin_account_scope_serial ||
-        turn.profile_id != g_app.account.status.profile_id || turn.self_user_id != self) {
+        turn.profile_id != g_app.account.status.profile_id || turn.self_user_id != self)
         turn = {g_app.plugin_account_scope_serial, g_app.account.status.profile_id, self, false};
-    }
     return turn.yield;
 }
 static bool admit_message_reaction(u64 now_ms) noexcept {
-    if (!application_message_reaction_pending(now_ms))
-        return false;
+    if (!application_message_reaction_pending(now_ms)) return false;
     const u64 request_id = next_message_history_request_id();
-    if (!application_message_reaction_submit(request_id, now_ms))
-        return false;
+    if (!application_message_reaction_submit(request_id, now_ms)) return false;
     g_app.message_history_request_owner = MessageHistoryRequestOwner::message_reaction;
     g_app.primary_request_id = request_id;
     reaction_primary_turn = {g_app.plugin_account_scope_serial, g_app.account.status.profile_id,
@@ -382,9 +340,7 @@ static bool pump_message_history_lower(u64 now_ms) noexcept {
             account_module_message_edit(host.instance, message_edit.channel_id, message_edit.message_id,
                                   Utf8View{message_edit.content, message_edit.content_bytes},
                                   next_message_history_request_id());
-        if (submitted.error == RestClientSubmitError::busy) {
-            return true;
-        }
+        if (submitted.error == RestClientSubmitError::busy) return true;
         if (!submitted.ok()) {
             notice_mutation_refused(ApplicationMessageMutationKind::edit, message_edit.channel_id,
                                     message_edit.message_id, "message_edit_submit_error", submitted.error);
@@ -406,9 +362,7 @@ static bool pump_message_history_lower(u64 now_ms) noexcept {
         }
         const RestClientSubmitResult submitted = account_module_message_delete(
             host.instance, channel_id, message_id, next_message_history_request_id());
-        if (submitted.error == RestClientSubmitError::busy) {
-            return true;
-        }
+        if (submitted.error == RestClientSubmitError::busy) return true;
         if (!submitted.ok()) {
             notice_mutation_refused(ApplicationMessageMutationKind::erase, channel_id, message_id,
                                     "message_delete_submit_error", submitted.error);
@@ -419,8 +373,7 @@ static bool pump_message_history_lower(u64 now_ms) noexcept {
         return true;
     }
 
-    if (!application_message_forward_synchronize())
-        return false;
+    if (!application_message_forward_synchronize()) return false;
     application_message_send_captcha_resume();
     MessageComposerSubmit message_submit;
     const MessageComposerControllerResult prepared = message_composer_controller_prepare_submit(
@@ -460,9 +413,7 @@ static bool pump_message_history_lower(u64 now_ms) noexcept {
                                                        attachment_upload_is_voice(message_submit.attachments[0])
                                                    ? kMessageFlagVoiceMessage
                                                    : 0u));
-        if (submitted.error == RestClientSubmitError::busy) {
-            return true;
-        }
+        if (submitted.error == RestClientSubmitError::busy) return true;
         if (!submitted.ok()) {
             const MessageComposerControllerResult failed = message_composer_controller_submit_failed(
                 &g_app.account_ui->message_composer_controller, message_submit.nonce, now_ms);
@@ -498,9 +449,7 @@ static bool pump_message_history_lower(u64 now_ms) noexcept {
     }
     const TypingPost typing_post =
         typing_store_take_local_post(&g_app.account_ui->typing_store, now_ms);
-    if (typing_post.ready && typing_post.suppressed) {
-        log_write(LogLevel::info, "typing", "post_suppressed_busy_channel");
-    } else if (typing_post.ready && typing_post.channel_id != 0) {
+    if (typing_post.ready && !typing_post.suppressed && typing_post.channel_id != 0) {
         const u64 request_id = next_message_history_request_id();
         const RestClientSubmitResult submitted =
             account_module_message_typing(host.instance, typing_post.channel_id, request_id);
@@ -520,8 +469,7 @@ static bool pump_message_history_lower(u64 now_ms) noexcept {
          admit_primary_lanes(kPrimaryLaneSearch, kPrimaryLaneMedia, now_ms)) ||
         admit_primary_lanes(kPrimaryLaneMedia, kPrimaryLaneFriends, now_ms))
         return true;
-    if (application_thread_browser_read_blocked())
-        return true;
+    if (application_thread_browser_read_blocked()) return true;
     MessageHistoryQuery query{};
     u64 channel_id = 0;
     MessageHistoryRequestOwner owner = MessageHistoryRequestOwner::none;
@@ -533,9 +481,7 @@ static bool pump_message_history_lower(u64 now_ms) noexcept {
         channel_id = g_app.pending_message_jump_channel_id;
         owner = MessageHistoryRequestOwner::message_jump;
     } else if (catchup.state == MessageHistoryCatchupState::request_required) {
-        if (!message_history_catchup_take_query(&catchup, &query)) {
-            return false;
-        }
+        if (!message_history_catchup_take_query(&catchup, &query)) return false;
         channel_id = catchup.channel_id;
         owner = MessageHistoryRequestOwner::catchup;
     } else if (message_history_browsing_ready(catchup.state) &&
@@ -551,9 +497,7 @@ static bool pump_message_history_lower(u64 now_ms) noexcept {
         owner = MessageHistoryRequestOwner::reply_refresh;
     } else if (message_history_browsing_ready(catchup.state) &&
                older.state == MessageHistoryOlderState::request_required) {
-        if (!message_history_older_take_query(&older, &query)) {
-            return false;
-        }
+        if (!message_history_older_take_query(&older, &query)) return false;
         channel_id = older.channel_id;
         owner = MessageHistoryRequestOwner::older;
     }
@@ -561,8 +505,7 @@ static bool pump_message_history_lower(u64 now_ms) noexcept {
         if (!application_channel_readable(g_app, channel_id)) {
             if (owner == MessageHistoryRequestOwner::attachment_refresh)
                 message_history_attachment_reset(&g_app.attachment_refresh);
-            if (owner == MessageHistoryRequestOwner::reply_refresh)
-                reset_value(&g_app.reply_refresh);
+            if (owner == MessageHistoryRequestOwner::reply_refresh) reset_value(&g_app.reply_refresh);
             return true;
         }
         const u64 request_id = next_message_history_request_id();
@@ -601,7 +544,6 @@ static bool pump_message_history_lower(u64 now_ms) noexcept {
             reset_value(entry);
             return true;
         }
-        // Resolving media must not starve sends, interactions, or channel history.
         const u64 request_id = next_message_history_request_id();
         const auto submitted = account_module_media_url_refresh(host.instance, original, request_id);
         if (submitted.ok()) {
@@ -614,7 +556,6 @@ static bool pump_message_history_lower(u64 now_ms) noexcept {
             entry->state = MediaUrlState::failed;
         }
     } else if (const u64 prefetch_channel = application_channel_prefetch_take(now_ms)) {
-        // Speculative press preload: only when the lane has no other work.
         const u64 request_id = next_message_history_request_id();
         const MessageHistoryQuery prefetch_query{0, kMessageHistoryRequestLimit,
                                                  MessageHistoryPosition::latest};
@@ -651,11 +592,6 @@ struct ResponseRoute {
     }
 };
 
-static bool route_activity_sharing(const RestClientResponse& response, Utf8View body, u64) noexcept {
-    application_activity_sharing_response(response, body);
-    return true;
-}
-
 static bool route_read_state(const RestClientResponse& response, Utf8View body, u64 now_ms) noexcept {
     return application_read_state_response(response, reinterpret_cast<const u8*>(body.data), body.bytes,
                                            now_ms);
@@ -663,6 +599,104 @@ static bool route_read_state(const RestClientResponse& response, Utf8View body, 
 
 static bool route_message_reaction(const RestClientResponse& response, Utf8View, u64) noexcept {
     return application_message_reaction_response(response);
+}
+
+// The pump's own owners: a failed take gives them a body without data (a taken body lies in its output).
+static bool take_failed() noexcept {
+    log_write(LogLevel::error, "rest", "message_history_take_failed");
+    return false;
+}
+static bool route_attachment_upload(const RestClientResponse& response, Utf8View body) noexcept {
+    return body.data ? application_attachment_accept_url(response, body)
+                     : (application_attachment_fail_url(), refresh_message_composer_ui());
+}
+static bool route_private_conversation(const RestClientResponse& response, Utf8View body) noexcept {
+    return body.data ? accept_private_conversation(response, body)
+                     : (fail_private_conversation(), take_failed());
+}
+static bool route_media_url(const RestClientResponse& response, Utf8View body, u64 now_ms) noexcept {
+    const u32 slot = g_app.media_urls.pending_slot;
+    media_url_complete(&g_app.media_urls, response, body, now_ms, clock_unix_milliseconds() / 1000);
+    if (!body.data) return true;
+    // One record per bounded REST attempt, never the URL/signature or body.
+    if (slot != 0 && slot <= 32) {
+        const auto state = g_app.media_urls.entries[slot - 1].state;
+        log_write(state == MediaUrlState::failed ? LogLevel::warning : LogLevel::info, "media",
+                  state == MediaUrlState::ready    ? "attachment_url_refreshed"
+                  : state == MediaUrlState::queued ? "attachment_url_refresh_deferred"
+                                                   : "attachment_url_refresh_failed");
+        if (state != MediaUrlState::ready)
+            log_u64(LogLevel::warning, "media", "attachment_url_refresh_status", response.status_code);
+    }
+    message_media_controller_defer_scan(&g_app.message_media);
+    return true;
+}
+static bool route_typing(const RestClientResponse& response, Utf8View body) noexcept {
+    if (!body.data) {
+        log_write(LogLevel::warning, "typing", "response_take_failed");
+    } else if (!response.transport_ok()) {
+        log_u64(LogLevel::warning, "typing", "transport_error", static_cast<u64>(response.error));
+    } else if (response.status_code != 200 && response.status_code != 204) {
+        log_u64(LogLevel::warning, "typing", "http_status", response.status_code);
+    } else if (response.status_code == 200) {
+        // The official client adopts the server's remaining cooldowns from this response.
+        MessageTypingCooldowns cooldowns{};
+        if (decode_message_typing_cooldowns(body, {g_app.account_ui->message_history_object_structurals,
+                                                   kMessageHistoryObjectStructuralCount}, &cooldowns))
+            application_composer_slowmode_cooldown(typing_request_channel_id, cooldowns.message_send_ms,
+                                                   cooldowns.thread_create_ms);
+    }
+    return true;
+}
+static bool route_message_send(const RestClientResponse& response, Utf8View body) noexcept {
+    if (body.data) return accept_message_send_response(response, body);
+    MessageComposerController& controller = g_app.account_ui->message_composer_controller;
+    if (controller.inflight_nonce != 0)
+        message_composer_controller_submit_failed(&controller, controller.inflight_nonce,
+                                                  clock_monotonic_milliseconds());
+    refresh_account_text(true);
+    return take_failed();
+}
+static bool route_message_delete(const RestClientResponse& response, Utf8View body) noexcept {
+    return body.data ? accept_message_delete_response(response) : (reset_message_delete(), take_failed());
+}
+static bool route_message_edit(const RestClientResponse& response, Utf8View body) noexcept {
+    return body.data ? accept_message_edit_response(response)
+                     : (end_message_edit_request(), refresh_message_composer_ui(), take_failed());
+}
+static bool route_reaction_users(const RestClientResponse& response, Utf8View body) noexcept {
+    if (!body.data) {
+        const ReactionViewerControllerResult failed = reaction_viewer_controller_submit_failed(
+            &g_app.reaction_viewer_controller, clock_monotonic_milliseconds());
+        log_u64(LogLevel::warning, "reaction_viewer", "response_take_error",
+                static_cast<u64>(failed.error));
+        refresh_account_text(true);
+        return take_failed();
+    }
+    const ReactionViewerControllerResult accepted = reaction_viewer_controller_accept_response(
+        &g_app.reaction_viewer_controller, response,
+        ConstSlice<u8>{reinterpret_cast<const u8*>(body.data), body.bytes},
+        Slice<u32>{g_app.account_ui->message_history_page_structurals, kMessageHistoryPageStructuralCount});
+    if (!accepted.ok()) {
+        const ReactionViewerController& controller = g_app.reaction_viewer_controller;
+        const u64 failed[] = {static_cast<u64>(accepted.error), controller.last_http_status,
+                              static_cast<u64>(controller.last_transport_error),
+                              static_cast<u64>(controller.last_decode_error),
+                              controller.last_decode_offset};
+        LogEvent("response_failed")
+            .fields("error\0http_status\0transport_error\0decode_error\0decode_error_offset", failed)
+            .write(LogLevel::warning, "reaction_viewer");
+    } else if (accepted.stale) {
+        log_write(LogLevel::info, "reaction_viewer", "stale_response_discarded");
+    }
+    return refresh_account_text(true) && (!g_app.window || application_request_frame());
+}
+static bool route_reaction_tooltip(const RestClientResponse& response, Utf8View body) noexcept {
+    if (!body.data) return application_reaction_tooltip_failed(), take_failed();
+    application_reaction_tooltip_response(
+        response, ConstSlice<u8>{reinterpret_cast<const u8*>(body.data), body.bytes},
+        Slice<u32>{g_app.account_ui->message_history_page_structurals, kMessageHistoryPageStructuralCount});
+    return !g_app.window || application_request_frame();
 }
 
 static constexpr ResponseRoute kResponseRoutes[] = {
@@ -677,11 +711,8 @@ static constexpr ResponseRoute kResponseRoutes[] = {
     {MessageHistoryRequestOwner::search_navigation, application_search_navigation_response},
     {MessageHistoryRequestOwner::channel_overview, application_channel_overview_response},
     {MessageHistoryRequestOwner::pinned_messages, application_pinned_messages_response},
-    {MessageHistoryRequestOwner::self_status, application_self_status_response},
     {MessageHistoryRequestOwner::user_settings, application_user_settings_response},
     {MessageHistoryRequestOwner::guild_notification_settings, application_notification_controls_response},
-    {MessageHistoryRequestOwner::custom_status, application_custom_status_response},
-    {MessageHistoryRequestOwner::activity_sharing, route_activity_sharing},
     {MessageHistoryRequestOwner::inbox_mentions, application_inbox_response},
     {MessageHistoryRequestOwner::stream_preview, application_stream_preview_response},
     {MessageHistoryRequestOwner::stage, application_stage_response},
@@ -693,8 +724,7 @@ static constexpr ResponseRoute kResponseRoutes[] = {
     {MessageHistoryRequestOwner::media_catalog, application_media_picker_response},
     {MessageHistoryRequestOwner::expression_card, application_expression_card_response},
     {MessageHistoryRequestOwner::interaction_data, application_interaction_card_response},
-    {MessageHistoryRequestOwner::gif_favorites, application_gif_favorites_response},
-    {MessageHistoryRequestOwner::emoji_preferences, application_emoji_preferences_response},
+    {MessageHistoryRequestOwner::frecency_settings, application_frecency_settings_response},
     {MessageHistoryRequestOwner::message_search, application_search_response},
     {MessageHistoryRequestOwner::read_state_ack, route_read_state},
     {MessageHistoryRequestOwner::scoped_read, application_scoped_read_response},
@@ -704,13 +734,26 @@ static constexpr ResponseRoute kResponseRoutes[] = {
     {MessageHistoryRequestOwner::dm_profile, application_dm_profile_response, true},
     {MessageHistoryRequestOwner::game_lookup, application_game_lookup_response, true},
     {MessageHistoryRequestOwner::test_mode, application_test_mode_response, true},
+    {MessageHistoryRequestOwner::channel_follow, application_channel_follow_response, true},
+#if defined(MAICORD_TOUCH_SHELL)
+    {MessageHistoryRequestOwner::private_preview, application_private_preview_response, true},
+    {MessageHistoryRequestOwner::saved_messages, application_for_later_response, true},
+#endif
     {MessageHistoryRequestOwner::message_reaction, route_message_reaction},
+    {MessageHistoryRequestOwner::attachment_upload, route_attachment_upload},
+    {MessageHistoryRequestOwner::private_conversation, route_private_conversation},
+    {MessageHistoryRequestOwner::media_url_refresh, route_media_url},
+    {MessageHistoryRequestOwner::typing, route_typing},
+    {MessageHistoryRequestOwner::message_send, route_message_send},
+    {MessageHistoryRequestOwner::message_delete, route_message_delete},
+    {MessageHistoryRequestOwner::message_edit, route_message_edit},
+    {MessageHistoryRequestOwner::reaction_users, route_reaction_users},
+    {MessageHistoryRequestOwner::reaction_tooltip, route_reaction_tooltip},
 };
 
 static const ResponseRoute* find_response_route(MessageHistoryRequestOwner owner) noexcept {
     for (const auto& entry : kResponseRoutes)
-        if (entry.owner == owner)
-            return &entry;
+        if (entry.owner == owner) return &entry;
     return nullptr;
 }
 
@@ -722,29 +765,20 @@ static bool pump_message_history_main(bool admit) noexcept {
     const bool early = !host.status.running;
     if (!g_app.account_ui || !host.instance ||
         (early && (!g_app.startup_shell_provisional ||
-                   g_app.message_history_request_owner != MessageHistoryRequestOwner::startup_history))) {
+                   g_app.message_history_request_owner != MessageHistoryRequestOwner::startup_history)))
         return true;
-    }
     const u64 now_ms = clock_monotonic_milliseconds();
     if (!early) {
-        if (!application_commands_tick(now_ms))
-            return false;
+        if (!application_commands_tick(now_ms)) return false;
         application_message_components_tick(now_ms);
         bool send_changed = false;
         if (!message_composer_controller_tick(&g_app.account_ui->message_composer_controller, now_ms,
                                               &send_changed) ||
-            !consume_message_send_completions()) {
+            !consume_message_send_completions())
             return false;
-        }
-        if (send_changed && g_app.window) {
-            application_request_frame();
-        }
-        if (catchup.state == MessageHistoryCatchupState::waiting_retry) {
-            message_history_catchup_tick(&catchup, now_ms);
-        }
-        if (older.state == MessageHistoryOlderState::waiting_retry) {
-            message_history_older_tick(&older, now_ms);
-        }
+        if (send_changed && g_app.window) application_request_frame();
+        message_history_catchup_tick(&catchup, now_ms);
+        message_history_older_tick(&older, now_ms);
         message_history_attachment_tick(&g_app.attachment_refresh, now_ms);
         const auto* reply_channel = chat_state_store_find_channel(g_app.account_ui->chat_state,
                                                                      g_app.account_ui->active_channel_id);
@@ -760,19 +794,9 @@ static bool pump_message_history_main(bool admit) noexcept {
                                 application_startup_history_replay_due();
     if (g_app.message_history_request_owner != MessageHistoryRequestOwner::none ||
         g_app.details_request_owner != MessageHistoryRequestOwner::none || startup_replay) {
-        const bool emoji_buffer =
-            g_app.message_history_request_owner == MessageHistoryRequestOwner::emoji_preferences;
-        const bool favorites_buffer =
-            emoji_buffer || g_app.message_history_request_owner == MessageHistoryRequestOwner::gif_favorites;
-        Slice<u8> body_output = emoji_buffer ? application_emoji_preferences_response_buffer()
-                                : favorites_buffer
-                                    ? application_gif_favorites_response_buffer()
-                                    : Slice<u8>{g_app.account_ui->response_shape_scratch.response,
-                                                kAccountHistoryResponseBytes};
-        if (!body_output.data || !body_output.count)
-            return false;
+        Slice<u8> body_output{g_app.account_ui->response_shape_scratch.response, kAccountHistoryResponseBytes};
+        if (!body_output.data || !body_output.count) return false;
         RestClientResponse response{};
-        // Declared before the erase guard so the bank is erased, then released.
         LargeResponseBank large{};
         const LargeDecodeRelease decode_release{};
         // A held startup page can be as long as the history cap. It is replayed once a session.
@@ -786,12 +810,9 @@ static bool pump_message_history_main(bool admit) noexcept {
             taken = account_module_rest_take(host.instance, &response, body_output);
         }
         if (taken.error == RestClientTakeError::empty) {
-            if (g_app.message_history_request_owner != MessageHistoryRequestOwner::none)
-                return true;
+            if (g_app.message_history_request_owner != MessageHistoryRequestOwner::none) return true;
         }
         if (taken.error != RestClientTakeError::empty) {
-            const MessageHistoryResponseErase erase{
-                body_output.data, minimum(taken.body_bytes, body_output.count), favorites_buffer};
             const bool details =
                 response.request_id != 0 && response.request_id == g_app.details_request_id;
             if (!details && response.request_id != g_app.primary_request_id) {
@@ -808,15 +829,15 @@ static bool pump_message_history_main(bool admit) noexcept {
                 g_app.message_history_request_owner = MessageHistoryRequestOwner::none;
                 g_app.primary_request_id = 0;
             }
-            // The restored channel's startup page is its latest-page catch-up.
             if (owner == MessageHistoryRequestOwner::startup_history) {
+                // READY drops the catch-up its channel began: begin it again, so the page can answer it.
+                if (!early && !begin_required_catchup()) return false;
                 const bool usable = taken.ok() && response.request_id == expected_id &&
                                     response.body_bytes == taken.body_bytes;
                 const Utf8View startup_body =
                     usable ? Utf8View{reinterpret_cast<const char*>(body_output.data), taken.body_bytes}
                            : Utf8View{};
-                if (!application_startup_history_take(response, startup_body))
-                    return true;
+                if (!application_startup_history_take(response, startup_body)) return true;
                 owner = MessageHistoryRequestOwner::catchup;
             }
             // A pressed channel that was selected meanwhile takes its prefetch as
@@ -826,169 +847,41 @@ static bool pump_message_history_main(bool admit) noexcept {
                 owner = MessageHistoryRequestOwner::catchup;
             if (!taken.ok() || response.request_id != expected_id ||
                 response.body_bytes != taken.body_bytes) {
-                if (owner == MessageHistoryRequestOwner::channel_prefetch)
-                    return application_channel_prefetch_response(response, {});
                 if (const ResponseRoute* handler = find_response_route(owner)) {
                     response.error = RestClientError::response;
                     return handler->consume(response, {}, now_ms) || handler->lenient;
                 }
-                if (owner == MessageHistoryRequestOwner::private_conversation) {
-                    fail_private_conversation();
-                } else if (owner == MessageHistoryRequestOwner::media_url_refresh) {
-                    response.error = RestClientError::response;
-                    media_url_complete(&g_app.media_urls, response, {}, now_ms,
-                                       clock_unix_milliseconds() / 1000);
-                    return true;
-                }
-                if (owner == MessageHistoryRequestOwner::attachment_upload) {
-                    application_attachment_fail_url();
-                    return refresh_message_composer_ui();
-                }
-                if (owner == MessageHistoryRequestOwner::typing) {
-                    log_write(LogLevel::warning, "typing", "response_take_failed");
-                    return true;
-                } else if (owner == MessageHistoryRequestOwner::message_send) {
-                    MessageComposerController& controller = g_app.account_ui->message_composer_controller;
-                    if (controller.inflight_nonce != 0) {
-                        message_composer_controller_submit_failed(&controller, controller.inflight_nonce,
-                                                                  clock_monotonic_milliseconds());
-                    }
-                    refresh_account_text(true);
-                } else if (owner == MessageHistoryRequestOwner::message_delete) {
-                    reset_message_delete();
-                } else if (owner == MessageHistoryRequestOwner::message_edit) {
-                    end_message_edit_request();
-                    refresh_message_composer_ui();
-                } else if (owner == MessageHistoryRequestOwner::reaction_users) {
-                    const ReactionViewerControllerResult failed = reaction_viewer_controller_submit_failed(
-                        &g_app.reaction_viewer_controller, clock_monotonic_milliseconds());
-                    log_u64(LogLevel::warning, "reaction_viewer", "response_take_error",
-                            static_cast<u64>(failed.error));
-                    refresh_account_text(true);
-                } else if (owner == MessageHistoryRequestOwner::reaction_tooltip) {
-                    application_reaction_tooltip_failed();
-                } else if (owner == MessageHistoryRequestOwner::message_jump) {
+                if (owner == MessageHistoryRequestOwner::message_jump) {
                     response.error = RestClientError::response;
                     fail_message_jump(response, MessageHistoryRestError::transport);
-                } else if (owner == MessageHistoryRequestOwner::catchup &&
-                           catchup.state == MessageHistoryCatchupState::awaiting_page) {
+                } else if (owner == MessageHistoryRequestOwner::catchup) {
                     message_history_catchup_fail(&catchup, MessageHistoryCatchupFailure::transport);
-                } else if (owner == MessageHistoryRequestOwner::older &&
-                           older.state == MessageHistoryOlderState::awaiting_page) {
+                } else if (owner == MessageHistoryRequestOwner::older) {
                     message_history_older_fail(&older, MessageHistoryCatchupFailure::transport);
                 } else if (owner == MessageHistoryRequestOwner::attachment_refresh) {
                     message_history_attachment_reset(&g_app.attachment_refresh);
                 } else if (owner == MessageHistoryRequestOwner::reply_refresh) {
                     give_up_reply_refresh();
                 }
-                log_write(LogLevel::error, "rest", "message_history_take_failed");
-                return false;
+                return take_failed();
             }
             if (response.diagnostics.completions != 0) {
-                char line[384];
-                ProtocolWriter writer{{reinterpret_cast<u8*>(line), sizeof(line) - 1}, 0};
-                const auto field = [&](const char* label, u64 value) noexcept {
-                    protocol_writer_append_c_string(&writer, label);
-                    protocol_writer_append_u64(&writer, value);
-                };
-                field("completion request=", response.request_id);
-                field(" route=", response.diagnostics.route_id);
-                field(" method=", static_cast<u64>(response.diagnostics.method));
-                field(" status=", response.status_code);
-                field(" transport=", static_cast<u64>(response.error));
-                field(" has_code=", response.rejection.has_code);
-                field(" code=", response.rejection.code);
-                field(" challenge=", response.rejection.captcha);
-                field(" attempts=", response.diagnostics.attempts);
-                field(" completions=", response.diagnostics.completions);
-                line[writer.used] = '\0';
-                log_write(response.error != RestClientError::none || response.status_code >= 400
-                              ? LogLevel::warning
-                              : LogLevel::info,
-                          "rest", line);
+                const u64 values[] = {response.request_id, response.diagnostics.route_id,
+                                      static_cast<u64>(response.diagnostics.method), response.status_code,
+                                      static_cast<u64>(response.error), response.rejection.has_code,
+                                      response.rejection.code, response.rejection.captcha,
+                                      response.diagnostics.attempts, response.diagnostics.completions};
+                LogEvent("completion")
+                    .fields("request\0route\0method\0status\0transport\0has_code\0code\0challenge\0attempts\0completions",
+                            values)
+                    .write(response.error != RestClientError::none || response.status_code >= 400 ? LogLevel::warning
+                                                                                                  : LogLevel::info,
+                           "rest");
             }
 
             const Utf8View taken_body{reinterpret_cast<const char*>(body_output.data), taken.body_bytes};
             if (const ResponseRoute* handler = find_response_route(owner)) {
-                if (!handler->consume(response, taken_body, now_ms))
-                    return false;
-            } else if (owner == MessageHistoryRequestOwner::attachment_upload) {
-                if (!application_attachment_accept_url(response, taken_body))
-                    return false;
-            } else if (owner == MessageHistoryRequestOwner::private_conversation) {
-                if (!accept_private_conversation(response, taken_body))
-                    return false;
-            } else if (owner == MessageHistoryRequestOwner::media_url_refresh) {
-                const u32 slot = g_app.media_urls.pending_slot;
-                media_url_complete(&g_app.media_urls, response, taken_body, now_ms,
-                                   clock_unix_milliseconds() / 1000);
-                // One record per bounded REST attempt, never the URL/signature or body.
-                if (slot != 0 && slot <= 32) {
-                    const auto state = g_app.media_urls.entries[slot - 1].state;
-                    log_write(state == MediaUrlState::failed ? LogLevel::warning : LogLevel::info, "media",
-                              state == MediaUrlState::ready    ? "attachment_url_refreshed"
-                              : state == MediaUrlState::queued ? "attachment_url_refresh_deferred"
-                                                               : "attachment_url_refresh_failed");
-                    if (state != MediaUrlState::ready)
-                        log_u64(LogLevel::warning, "media", "attachment_url_refresh_status",
-                                response.status_code);
-                }
-                message_media_controller_defer_scan(&g_app.message_media);
-            } else if (owner == MessageHistoryRequestOwner::typing) {
-                if (!response.transport_ok()) {
-                    log_u64(LogLevel::warning, "typing", "transport_error",
-                            static_cast<u64>(response.error));
-                } else if (response.status_code != 200 && response.status_code != 204) {
-                    log_u64(LogLevel::warning, "typing", "http_status", response.status_code);
-                } else if (response.status_code == 200) {
-                    // The official client adopts the server's remaining cooldowns from this response.
-                    MessageTypingCooldowns cooldowns{};
-                    if (decode_message_typing_cooldowns(taken_body,
-                                                        {g_app.account_ui->message_history_object_structurals,
-                                                         kMessageHistoryObjectStructuralCount},
-                                                        &cooldowns))
-                        application_composer_slowmode_cooldown(typing_request_channel_id, cooldowns.message_send_ms,
-                                                               cooldowns.thread_create_ms);
-                }
-            } else if (owner == MessageHistoryRequestOwner::message_send) {
-                if (!accept_message_send_response(response, taken_body))
-                    return false;
-            } else if (owner == MessageHistoryRequestOwner::message_delete) {
-                if (!accept_message_delete_response(response)) {
-                    return false;
-                }
-            } else if (owner == MessageHistoryRequestOwner::message_edit) {
-                if (!accept_message_edit_response(response)) {
-                    return false;
-                }
-            } else if (owner == MessageHistoryRequestOwner::reaction_users) {
-                const ReactionViewerControllerResult accepted = reaction_viewer_controller_accept_response(
-                    &g_app.reaction_viewer_controller, response,
-                    ConstSlice<u8>{body_output.data, response.body_bytes},
-                    Slice<u32>{g_app.account_ui->message_history_page_structurals,
-                               kMessageHistoryPageStructuralCount});
-                if (!accepted.ok()) {
-                    const ReactionViewerController& controller = g_app.reaction_viewer_controller;
-                    const u64 failed[] = {static_cast<u64>(accepted.error), controller.last_http_status,
-                                          static_cast<u64>(controller.last_transport_error),
-                                          static_cast<u64>(controller.last_decode_error),
-                                          controller.last_decode_offset};
-                    LogEvent("response_failed")
-                        .fields("error\0http_status\0transport_error\0decode_error\0decode_error_offset", failed)
-                        .write(LogLevel::warning, "reaction_viewer");
-                } else if (accepted.stale) {
-                    log_write(LogLevel::info, "reaction_viewer", "stale_response_discarded");
-                }
-                if (!refresh_account_text(true) || (g_app.window && !application_request_frame())) {
-                    return false;
-                }
-            } else if (owner == MessageHistoryRequestOwner::reaction_tooltip) {
-                // The tooltip shows the names at its next synchronize.
-                application_reaction_tooltip_response(
-                    response, ConstSlice<u8>{body_output.data, response.body_bytes},
-                    Slice<u32>{g_app.account_ui->message_history_page_structurals, kMessageHistoryPageStructuralCount});
-                if (g_app.window && !application_request_frame())
-                    return false;
+                if (!handler->consume(response, taken_body, now_ms)) return false;
             } else {
                 const u64 history_channel =
                     owner == MessageHistoryRequestOwner::catchup ? catchup.channel_id
@@ -1112,7 +1005,6 @@ static bool pump_message_history_main(bool admit) noexcept {
                     }
                     if (accepted.accepted() && accepted.apply.ok() &&
                         accepted.disposition == MessageHistoryRestDisposition::applied) {
-                        // Degraded but loaded: one diagnostic per affected page.
                         if (accepted.decode.degraded_messages || accepted.apply.skipped || accepted.apply.rich_skipped) {
                             const u64 degraded[] = {accepted.decode.degraded_messages, accepted.apply.skipped,
                                                     accepted.apply.rich_skipped};
@@ -1120,7 +1012,6 @@ static bool pump_message_history_main(bool admit) noexcept {
                                 .fields("rich_decode_degraded\0messages_skipped\0rich_skipped", degraded)
                                 .write(LogLevel::warning, "rest");
                         }
-                        // Counts only: a page that leaves decoded messages out of the window.
                         if (accepted.apply.inserted + accepted.apply.resident < accepted.decode.page.count) {
                             TraceRecord shortfall("history_shortfall");
                             shortfall.field("request", response.request_id);
@@ -1134,8 +1025,7 @@ static bool pump_message_history_main(bool admit) noexcept {
                         if (!application_message_history_publish_polls(
                                 *g_app.account_ui, {scratch.messages.data, accepted.decode.page.count}))
                             log_write(LogLevel::warning, "poll", "history_poll_publish_failed");
-                        if (!application_poll_synchronize())
-                            return false;
+                        application_poll_synchronize();
                         const u64 channel_id = g_app.account_ui->active_channel_id;
                         if (channel_id &&
                             channel_id == g_app.account_ui->chat_state.selected_channel_id) {
@@ -1162,8 +1052,7 @@ static bool pump_message_history_main(bool admit) noexcept {
                             log_write(LogLevel::error, "message", "message_send_history_reconcile_failed");
                             return false;
                         }
-                        if (confirmed && !consume_message_send_completions())
-                            return false;
+                        if (confirmed && !consume_message_send_completions()) return false;
                     }
                 }
                 if (!expected) {
@@ -1172,9 +1061,7 @@ static bool pump_message_history_main(bool admit) noexcept {
                     log_u64(LogLevel::info, "rest", "message_history_stale_response",
                             static_cast<u64>(owner));
                 } else if (!accepted.accepted()) {
-                    if (accepted.apply.destructive_failure) {
-                        g_app.message_pump.resync_required = true;
-                    }
+                    if (accepted.apply.destructive_failure) g_app.message_pump.resync_required = true;
                     const u64 failed[] = {static_cast<u64>(accepted.error),
                                           static_cast<u64>(accepted.apply.error),
                                           static_cast<u64>(accepted.decode.error),
@@ -1194,7 +1081,6 @@ static bool pump_message_history_main(bool admit) noexcept {
                     line.write(LogLevel::error, "rest");
                     return false;
                 } else if (accepted.disposition == MessageHistoryRestDisposition::retry_scheduled) {
-                    // One diagnostic per completed attempt, never per frame or pump.
                     const u64 retry[] = {static_cast<u64>(response.error), response.status_code,
                                          response.reused_connection};
                     LogEvent("message_history_retry")
@@ -1211,9 +1097,7 @@ static bool pump_message_history_main(bool admit) noexcept {
                     // page application can reproduce the previous mutation counters, so the
                     // stale-key test is insufficient after a channel switch. Force a scene/text
                     // rebuild before asking Windows to paint the new page.
-                    if (!refresh_account_text(true)) {
-                        return false;
-                    }
+                    if (!refresh_account_text(true)) return false;
                     // Older pages follow, without waiting for a wheel event at an edge the
                     // reader may be unable to scroll to, until the messages fill the pane
                     // and the lookahead band or the channel start is reached. An older page
@@ -1231,23 +1115,17 @@ static bool pump_message_history_main(bool admit) noexcept {
                         message_history_older_prefetch_needed(timeline) && channel &&
                         (channel->actions & channel_action_read_history) != 0 &&
                         !message_history_older_demand(&older, &timeline, channel->id,
-                                                      kMessageHistoryRequestLimit)) {
+                                                      kMessageHistoryRequestLimit))
                         return false;
-                    }
-                    if (!application_request_frame()) {
-                        log_write(LogLevel::error, "ui", "message_history_repaint_request_failed");
-                        return false;
-                    }
+                    application_request_frame();
                 }
             }
         }
     }
-    if (early || !admit || g_app.message_history_request_owner != MessageHistoryRequestOwner::none) {
+    if (early || !admit || g_app.message_history_request_owner != MessageHistoryRequestOwner::none)
         return true;
-    }
 
-    if (!begin_required_catchup())
-        return false;
+    if (!begin_required_catchup()) return false;
     auto& private_request = g_app.account_ui->private_conversation;
     if (private_conversation_due(private_request, now_ms) &&
         private_conversation_validate_target(&private_request, g_app.account_ui->chat_state)) {
@@ -1282,8 +1160,7 @@ static bool pump_message_history_main(bool admit) noexcept {
         g_app.message_history_request_owner = MessageHistoryRequestOwner::scoped_read;
         return true;
     }
-    if (admit_primary_lanes(kPrimaryLaneFriends, kPrimaryLaneEnd, now_ms))
-        return true;
+    if (admit_primary_lanes(kPrimaryLaneFriends, kPrimaryLaneEnd, now_ms)) return true;
     if (reaction_viewer_controller_prepare_request(&g_app.reaction_viewer_controller, now_ms,
                                                    &reaction_users)) {
         const u64 request_id = next_message_history_request_id();
@@ -1291,9 +1168,7 @@ static bool pump_message_history_main(bool admit) noexcept {
             account_module_reaction_users(host.instance, reaction_users.channel_id, reaction_users.message_id,
                                     reaction_users.emoji_id, reaction_users.emoji_name, reaction_users.type,
                                     reaction_users.after_user_id, reaction_users.limit, request_id);
-        if (submitted.error == RestClientSubmitError::busy) {
-            return true;
-        }
+        if (submitted.error == RestClientSubmitError::busy) return true;
         if (!submitted.ok()) {
             const ReactionViewerControllerResult failed =
                 reaction_viewer_controller_submit_failed(&g_app.reaction_viewer_controller, now_ms);
@@ -1313,15 +1188,13 @@ static bool pump_message_history_main(bool admit) noexcept {
         g_app.message_history_request_owner = MessageHistoryRequestOwner::reaction_users;
         return true;
     }
-    // The first reactors of a hovered reaction pill.
     ReactionTooltipQuery reactors{};
     if (application_reaction_tooltip_query(&reactors)) {
         const u64 request_id = next_message_history_request_id();
         const RestClientSubmitResult submitted =
             account_module_reaction_users(host.instance, reactors.channel_id, reactors.message_id, reactors.emoji_id,
                                     reactors.emoji_name, reactors.type, 0, kReactionTooltipNames, request_id);
-        if (submitted.error == RestClientSubmitError::busy)
-            return true;
+        if (submitted.error == RestClientSubmitError::busy) return true;
         if (!submitted.ok()) {
             application_reaction_tooltip_failed();
             log_u64(LogLevel::warning, "reaction_tooltip", "submit_error", static_cast<u64>(submitted.error));
@@ -1333,11 +1206,9 @@ static bool pump_message_history_main(bool admit) noexcept {
     }
 
     const bool yield_reaction = reaction_primary_yield();
-    if (!yield_reaction && admit_message_reaction(now_ms))
-        return true;
+    if (!yield_reaction && admit_message_reaction(now_ms)) return true;
     const bool lower = pump_message_history_lower(now_ms);
-    if (!lower)
-        return false;
+    if (!lower) return false;
     if (g_app.message_history_request_owner != MessageHistoryRequestOwner::none) {
         application_message_history_reset_reaction_turn();
         return true;
@@ -1353,27 +1224,20 @@ static bool pump_message_history_main(bool admit) noexcept {
 
 bool pump_message_history() noexcept {
     application_message_reaction_synchronize();
-    if (!g_app.account_ui || !g_app.account.instance)
-        return true;
-    if (!g_app.account.status.running)
-        return pump_message_history_main(false);
+    if (!g_app.account_ui || !g_app.account.instance) return true;
+    if (!g_app.account.status.running) return pump_message_history_main(false);
     application_thread_actions_synchronize();
-    if (!application_thread_browser_synchronize())
-        return false;
-    if (!application_thread_creation_synchronize())
-        return false;
-    if (!application_forum_post_synchronize())
-        return false;
-    if (!application_poll_synchronize())
-        return false;
+    if (!application_thread_browser_synchronize()) return false;
+    application_thread_creation_synchronize();
+    application_forum_post_synchronize();
+    application_poll_synchronize();
     application_search_navigation_synchronize();
     // At most two completions. Decode/model application stays ordered on the
     // UI thread and reuses one response/scratch arena, not one arena per worker.
     for (u32 pass = 0; pass < 2; ++pass) {
         const u64 before = g_app.account_ui->message_history_request_id;
         const u64 poll_serial = g_app.account_ui->poll_gateway_serial;
-        if (!pump_message_history_main(pass == 1))
-            return false;
+        if (!pump_message_history_main(pass == 1)) return false;
         if (g_app.message_history_request_owner != MessageHistoryRequestOwner::none &&
             before != g_app.account_ui->message_history_request_id) {
             g_app.primary_request_id = g_app.account_ui->message_history_request_id;
@@ -1390,29 +1254,22 @@ bool pump_message_history() noexcept {
 }
 
 bool scroll_to_resident_message(u64 message_id) noexcept {
-    if (!g_app.message_view.timeline.list) {
-        return false;
-    }
+    if (!g_app.message_view.timeline.list) return false;
     const MessageStoreResult found = message_store_find(g_app.message_view.store, message_id);
     UiVariableList* const list = g_app.message_view.timeline.list;
-    if (!found.ok() || found.order_index >= list->count) {
-        return false;
-    }
+    if (!found.ok() || found.order_index >= list->count) return false;
     const u64 item_top = ui_variable_list_prefix_units(*list, found.order_index);
     const u64 item_height = list->item_units[found.order_index];
     const u64 viewport = g_app.message_view.timeline.viewport_units;
     const u64 centered =
         item_top + item_height / 2u > viewport / 2u ? item_top + item_height / 2u - viewport / 2u : 0u;
-    // set_scroll clamps to the bottom.
-    if (!message_timeline_set_scroll(&g_app.message_view.timeline, centered, false))
-        return false;
+    if (!message_timeline_set_scroll(&g_app.message_view.timeline, centered, false)) return false;
     const MessageSceneResult updated =
         message_scene_update(&g_app.message_scene, g_app.message_scene.viewport);
-    if (!updated.ok() || !message_scene_focus_message(&g_app.message_scene, message_id))
-        return false;
+    if (!updated.ok() || !message_scene_focus_message(&g_app.message_scene, message_id)) return false;
     g_app.context_focus = &g_app.message_scene.widgets;
     application_message_highlight_begin(message_id);
     return true;
 }
 
-} // namespace maicord::app_detail
+}

@@ -72,11 +72,9 @@ inline i64 clock_now() noexcept {
     return counter;
 }
 #else
-// Nanoseconds of CLOCK_MONOTONIC, the frame and interval clock (D19): QueryPerformanceCounter's counterpart. The
+// Nanoseconds of CLOCK_MONOTONIC, the frame and interval clock: QueryPerformanceCounter's counterpart. The
 // millisecond tick below is CLOCK_BOOTTIME instead, so deadlines held in it keep running while the machine sleeps.
-inline Clock clock_initialize() noexcept {
-    return Clock{1'000'000'000};
-}
+inline Clock clock_initialize() noexcept { return Clock{1'000'000'000}; }
 
 inline i64 clock_now() noexcept {
     TimeSpec time;
@@ -86,15 +84,11 @@ inline i64 clock_now() noexcept {
 #endif
 
 __declspec(noinline) inline u64 clock_microseconds(const Clock& clock, i64 begin, i64 end) noexcept {
-    if (clock.frequency <= 0 || end <= begin) {
-        return 0;
-    }
+    if (clock.frequency <= 0 || end <= begin) return 0;
     const u64 delta = static_cast<u64>(end - begin);
     const u64 frequency = static_cast<u64>(clock.frequency);
     const u64 whole_seconds = delta / frequency;
-    if (whole_seconds > ~0ull / 1'000'000ull) {
-        return ~0ull;
-    }
+    if (whole_seconds > ~0ull / 1'000'000ull) return ~0ull;
     // Splitting off whole seconds avoids overflowing delta * 1,000,000 after
     // weeks of uptime.
     const u64 remainder = delta % frequency;
@@ -121,9 +115,7 @@ __declspec(noinline) inline u64 clock_monotonic_milliseconds() noexcept {
 // GetSystemTimeAsFileTime's x64 body: the UTC time in 100 ns units since 1601 is one 64-bit read of SystemTime
 // (LowPart, High1Time) at 0x7FFE0014 in KUSER_SHARED_DATA. The WDK fixes the offset (ntddk.h C_ASSERT), and Windows 10
 // 1809 and Windows 11 24H2 have it there too.
-inline u64 clock_system_ticks() noexcept {
-    return *reinterpret_cast<const volatile u64*>(0x7FFE0014ull);
-}
+inline u64 clock_system_ticks() noexcept { return *reinterpret_cast<const volatile u64*>(0x7FFE0014ull); }
 #else
 inline u64 clock_monotonic_milliseconds() noexcept {
     TimeSpec time;
@@ -142,6 +134,13 @@ __declspec(noinline) inline u64 clock_unix_milliseconds() noexcept {
     clock_gettime(kClockRealtime, &time);
     return static_cast<u64>(time.seconds) * 1'000 + static_cast<u64>(time.nanoseconds) / 1'000'000;
 #endif
+}
+
+// A nonce shaped as the snowflake of `unix_ms` (milliseconds above bit 22), or one more than the last nonce of
+// `serial` when that is larger: the nonces of one serial always increase.
+inline u64 snowflake_nonce(u64* serial, u64 unix_ms = clock_unix_milliseconds()) noexcept {
+    const u64 since_epoch = unix_ms > kSnowflakeEpochMilliseconds ? unix_ms - kSnowflakeEpochMilliseconds : unix_ms;
+    return *serial = maximum(*serial + 1, since_epoch << 22);
 }
 
 } // namespace maicord

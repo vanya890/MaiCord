@@ -1,6 +1,5 @@
 #pragma once
 
-
 #include "payload_writer.hpp"
 #include "maicord/core/json_reader.hpp"
 
@@ -11,7 +10,6 @@ namespace maicord {
 struct GatewayGuildDetailValues {
     JsonValue description;
     JsonValue vanity_url_code;
-    JsonValue incidents_data;
     JsonValue splash;
     JsonValue preferred_locale;
     JsonValue discovery_splash;
@@ -49,4 +47,4 @@ bool gateway_guild_details_append(const GatewayGuildDetailValues& values, JsonVa
                                   const JsonIndexedDocument& document, u32 maximum_depth,
                                   GatewayPayloadWriter* writer, u16* bytes) noexcept;
 
-} // namespace maicord
+}

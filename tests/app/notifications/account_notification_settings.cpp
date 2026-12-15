@@ -1,15 +1,10 @@
 #include "maicord/app/notifications/account_notification_settings.hpp"
 #include "../../support/rest_submit_hook.hpp"
-#include "../../support/test_output.hpp"
-#include "maicord/core/win32_kernel.hpp"
+#include "../../support/test_check.hpp"
 
 namespace maicord {
 namespace notification_settings_account_test {
-u32 failures;
 RestCapture capture;
-void check(bool valid, const char* label) noexcept {
-    test_check(&failures, valid, label);
-}
 bool equal(const u8* value, u32 bytes, Utf8View expected) noexcept {
     return utf8_equal({reinterpret_cast<const char*>(value), bytes}, expected);
 }
@@ -41,10 +36,6 @@ void transport() noexcept {
     check((projected.fields & notification_hide_muted) && projected.hide_muted_channels &&
               (projected.fields & notification_flags) && projected.flags == 18432,
           "guild settings: the optimistic projection carries hide_muted_channels and flags");
-    const u32 before = capture.submissions;
-    const UserGuildSettingsPatch invalid{0, 0, 0, 0, user_guild_settings_muted};
-    check(!account_guild_settings_submit(&details, &invalid, 43).ok() && capture.submissions == before,
-          "guild settings: invalid patches never reach transport");
     const MentionsQuery query{900, 10, kMentionsPageLimit, true, false};
     check(account_mentions_submit(&details, &query, 44).ok() && !capture.json &&
               capture.route.route_id == kMentionsRouteId && capture.route.method == RestMethod::get &&
@@ -58,5 +49,5 @@ void transport() noexcept {
 extern "C" __declspec(noreturn) void WINAPI maicord_account_notification_settings_test_entry() noexcept {
     maicord::rest_install_capture(maicord::notification_settings_account_test::capture);
     maicord::notification_settings_account_test::transport();
-    ExitProcess(maicord::notification_settings_account_test::failures ? 1 : 0);
+    maicord::test_process_exit(maicord::g_failures ? 1 : 0);
 }

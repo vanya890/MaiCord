@@ -1,4 +1,4 @@
-// twin: src/render/shaders/vp8_atlas.hlsl 22dcd2790857eb8c
+// twin: src/render/shaders/vp8_atlas.hlsl a2ceed86c96b3b79
 // vp8_to_atlas (STAGE_CS): reconstructed VP8 planes (fancy chroma upsampling, optional alpha) into the media atlas.
 layout(local_size_x = 64, local_size_y = 1) in;
 
@@ -12,16 +12,17 @@ layout(std140, binding = 0) uniform Vp8AtlasConstants {
     uint destination_x;
     uint destination_y;
     uint has_alpha;
-    uint alpha_stride;
+    uint chroma_right; // the last chroma column and row: (image extent + 1) / 2 - 1
     uint blend_over;
+    uint chroma_bottom;
 };
 
 layout(std430, binding = 0) readonly buffer Yuv { uint vp8_yuv[]; }; //! t0
 layout(std430, binding = 1) readonly buffer Alpha { uint vp8_alpha[]; }; //! t1
-// ES 3.1 images of this format are either read-only or write-only: the atlas is bound twice, and the over-blend reads
-// through the second view.
+// ES 3.1 images of this format are either read-only or write-only: the atlas (u0) is bound twice, and the over-blend
+// reads through the second view.
 layout(rgba8, binding = 0) uniform writeonly highp image2D media_atlas; //! u0
-layout(rgba8, binding = 1) uniform readonly highp image2D media_atlas_read; //! u1
+layout(rgba8, binding = 1) uniform readonly highp image2D media_atlas_read; //! u0
 
 // Chroma samples x and x + step (0 or 1) of row y, U in the low and V in the high halfword, so the upsampling filters
 // both planes at once (libwebp's LOAD_UV): no halfword of its sums exceeds 16 bits. The HLSL reads x + 1 always (a raw
@@ -49,8 +50,10 @@ void main() {
     uint luma = vp8_yuv[y * luma_stride + x];
     uint alpha = 255u;
     if (has_alpha != 0u) {
-        uint address = y * alpha_stride + x;
-        alpha = (vp8_alpha[address >> 2u] >> ((address & 3u) * 8u)) & 255u;
+        // An opaque image leaves t1 on a small zero buffer, and Mali may read here ahead of the branch (Arm erratum
+        // 3779191): the word stays inside whatever t1 holds.
+        uint address = y * image_width + x;
+        alpha = (vp8_alpha[min(address >> 2u, uint(vp8_alpha.length()) - 1u)] >> ((address & 3u) * 8u)) & 255u;
     }
     // Over-blend onto a premultiplied destination: a transparent source leaves it unchanged (and needs no other read)
     // and an opaque one replaces it, so only alpha 1..254 reads the atlas.
@@ -62,8 +65,6 @@ void main() {
     // (9 * nearest + 3 * each side + farthest + 8) >> 4 of them. Samples past the picture's edges clamp to the edge,
     // which gives the edge rows' and columns' two-tap filter and the corners' copies.
     uvec2 block = (uvec2(x, y) + 1u) >> 1u;
-    uint chroma_right = (image_width + 1u) / 2u - 1u;
-    uint chroma_bottom = (image_height + 1u) / 2u - 1u;
     uint chroma_x = max(block.x, 1u) - 1u;
     bool inner_x = block.x != 0u && block.x <= chroma_right;
     uint step_x = inner_x ? 1u : 0u;

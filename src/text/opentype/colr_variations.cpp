@@ -12,17 +12,11 @@ inline double ceil_value(double value) noexcept {return __builtin_elementwise_ce
 SfntStatus adjustment(const ColrVariationInstance& instance,VariationDeltaBlock& block,u32 base,u32 field,double* value) noexcept {
     *value=0;
     if(!instance.present)return SfntStatus::ok;
-    if(instance.mode==ColrVariationMode::standard) {
-        if(base==0xffffffff)return SfntStatus::ok;
-        if(base>0xffffffffu-field)return SfntStatus::malformed;
-    }
-    // Quantized mode forms per-field indices with uint32 wrapping before map
-    // lookup, including a base of 0xffffffff.
+    // Per-field indices wrap as uint32 before the map lookup, a base of 0xffffffff included.
     u32 index=0;const auto status=variation_index_map_get(instance.map,base+field,&index);
     if(status!=SfntStatus::ok)return status;
-    const auto computed=item_variation_delta_cached(instance.instance,index,value,&block,
-        instance.mode==ColrVariationMode::quantized?VariationArithmetic::float_32:VariationArithmetic::wide);
-    if(computed==SfntStatus::ok && instance.mode==ColrVariationMode::quantized)*value=round_value(*value);
+    const auto computed=item_variation_delta_cached(instance.instance,index,value,&block,VariationArithmetic::float_32);
+    if(computed==SfntStatus::ok)*value=round_value(*value);
     return computed;
 }
 bool before(const ColrResolvedColorStop& a,const ColrResolvedColorStop& b) noexcept {
@@ -31,7 +25,8 @@ bool before(const ColrResolvedColorStop& a,const ColrResolvedColorStop& b) noexc
 }
 
 // Once per colour face binding: compiled for size.
-__attribute__((minsize)) SfntStatus colr_variation_data_open(const ColrFont& font,ColrVariationData* output,u32 work) noexcept {
+__attribute__((minsize)) SfntStatus colr_variation_data_open(const ColrFont& font,ColrVariationData* output) noexcept {
+    constexpr u32 work=1000000;
     reset_value(output);
     if(!font.table.data)return SfntStatus::invalid_input;
     if(!font.variation_store)return SfntStatus::ok;
@@ -42,37 +37,29 @@ __attribute__((minsize)) SfntStatus colr_variation_data_open(const ColrFont& fon
     result.present=true;*output=result;return SfntStatus::ok;
 }
 __attribute__((minsize)) SfntStatus colr_variation_instance_prepare(const ColrVariationData& data,ConstSlice<double> coordinates,
-                                          Slice<double> storage,ColrVariationInstance* output,u32 work,ColrVariationMode mode) noexcept {
+                                          Slice<double> storage,ColrVariationInstance* output,u32 work) noexcept {
     reset_value(output);
-    if(!data.present){output->mode=mode;return SfntStatus::ok;}
+    if(!data.present)return SfntStatus::ok;
     ColrVariationInstance result{};
     const auto status=variation_instance_prepare(data.store,coordinates,storage,&result.instance,work,
-        mode==ColrVariationMode::quantized?VariationCoordinatePrecision::fixed_16:VariationCoordinatePrecision::full);
+        VariationCoordinatePrecision::fixed_16);
     if(status!=SfntStatus::ok)return status;
-    result.map=data.map;result.present=true;result.mode=mode;*output=result;return SfntStatus::ok;
+    result.map=data.map;result.present=true;*output=result;return SfntStatus::ok;
 }
-SfntStatus colr_resolve_paint_values(const ColrVariationInstance& instance,const ColrPaint& paint,ColrPaintValues* output) noexcept {
-    reset_value(output);
-    if(!paint.format || paint.format>32 || paint.value_count>6)return SfntStatus::invalid_input;
-    ColrPaintValues result{};result.count=paint.value_count;
+SfntStatus colr_resolve_paint_values(const ColrVariationInstance& instance,const ColrPaint& paint,double* values) noexcept {
     VariationDeltaBlock block;
-    const u32 base=paint.variable?paint.format-1:paint.format;
+    const u32 base=paint.format-1;
     u32 fractional=0;
     if(base==2)fractional=1;
     else if(base==8)fractional=12;
     else if(base>=16 && base<=30) {
         static constexpr u8 masks[]{3,3,1,1,1,1,3,3};fractional=masks[(base-16)/2];
     }
-    // A static paint keeps its values: read_paint makes them from integers, so none is -0 and adding a zero delta
-    // would not change it.
-    for(u32 i=0;i<result.count;++i) {
-        result.values[i]=paint.values[i];
-        if(!paint.variable)continue;
+    for(u32 i=0;i<paint.value_count;++i) {
         double delta=0;const auto status=adjustment(instance,block,paint.variation_index,i,&delta);if(status!=SfntStatus::ok)return status;
-        result.values[i]+=delta/(base==12?65536.0:(fractional&(1u<<i))?16384.0:1.0);
+        values[i]=paint.values[i]+delta/(base==12?65536.0:(fractional&(1u<<i))?16384.0:1.0);
     }
-    if(base==2 && instance.mode==ColrVariationMode::standard)result.values[0]=clamp_value<double>(result.values[0],0,1);
-    *output=result;return SfntStatus::ok;
+    return SfntStatus::ok;
 }
 SfntStatus colr_resolve_clip(const ColrVariationInstance& instance,const ColrClip& clip,ColrClip* output) noexcept {
     reset_value(output);
@@ -86,14 +73,14 @@ SfntStatus colr_resolve_clip(const ColrVariationInstance& instance,const ColrCli
         if(!(values[i]>=-9.e18 && values[i]<=9.e18))return SfntStatus::malformed;
         values[i]=i<2?floor_value(values[i]):ceil_value(values[i]);
     }
-    if(instance.mode==ColrVariationMode::quantized && (values[0]>=values[2] || values[1]>=values[3])) {
+    if(values[0]>=values[2] || values[1]>=values[3]) {
         output->variation_index=0xffffffff;return SfntStatus::ok;
     }
     *output={values[0],values[1],values[2],values[3],0xffffffff,true,false};return SfntStatus::ok;
 }
 SfntStatus colr_resolve_color_stops(const ColrFont& font,const ColrVariationInstance& instance,
                                    const ColrColorLine& line,Slice<ColrResolvedColorStop> output) noexcept {
-    if(output.count<line.count || (line.count && !output.data))return SfntStatus::output_too_small;
+    if(output.count<line.count)return SfntStatus::output_too_small;
     VariationDeltaBlock block;bool ordered=true;
     for(u32 i=0;i<line.count;++i) {
         ColrColorStop stop{};auto status=colr_color_stop(font,line,i,&stop);if(status!=SfntStatus::ok)return status;
@@ -103,7 +90,7 @@ SfntStatus colr_resolve_color_stops(const ColrFont& font,const ColrVariationInst
             status=adjustment(instance,block,stop.variation_index,1,&alpha);if(status!=SfntStatus::ok)return status;
         }
         const double opacity=stop.alpha+alpha/16384.0;
-        output[i]={stop.position+position/16384.0,instance.mode==ColrVariationMode::standard?clamp_value<double>(opacity,0,1):opacity,i,stop.palette};
+        output[i]={stop.position+position/16384.0,opacity,i,stop.palette};
         if(i && output[i-1].position>output[i].position)ordered=false;
     }
     // Test the resolved positions: variation can reorder a line that is sorted in the file.

@@ -7,9 +7,7 @@
 namespace maicord {
 
 AccountCredentialForgetPresence account_credential_forget_stat(const wchar_t* path) noexcept {
-    FileStat found{};
-    if (file_path_stat(path, &found))
-        return AccountCredentialForgetPresence::present;
+    if (file_path_kind(path, nullptr)) return AccountCredentialForgetPresence::present;
     return win32_error_is_missing_file(thread_last_error()) ? AccountCredentialForgetPresence::missing
                                                              : AccountCredentialForgetPresence::error;
 }
@@ -22,4 +20,4 @@ bool account_credential_forget_remove(const wchar_t* path) noexcept {
     return file_remove(path) || win32_error_is_missing_file(thread_last_error());
 }
 
-} // namespace maicord
+}

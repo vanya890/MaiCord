@@ -1,6 +1,5 @@
 #include "maicord/media/video/h264_output_queue.hpp"
 #include "maicord/core/intrinsics.hpp"
-#include "maicord/core/memory.hpp"
 // Output bookkeeping, once per picture: compiled for size.
 #pragma clang attribute push(__attribute__((minsize)), apply_to = function)
 
@@ -8,8 +7,7 @@ namespace maicord {
 // push keeps count at 17 at most and every queued surface below 32.
 static u32 h264_pending_surfaces(const H264OutputQueue& queue) noexcept {
     u32 mask = 0;
-    for (u32 i = 0; i < queue.count; ++i)
-        mask |= 1u << queue.pictures[i].surface;
+    for (u32 i = 0; i < queue.count; ++i) mask |= 1u << queue.pictures[i].surface;
     return mask;
 }
 // Every caller's capacity is its surface pool, 32 at most.
@@ -38,7 +36,7 @@ bool h264_output_pop(H264OutputQueue* queue, H264Output* picture) noexcept {
         if (queue->pictures[i].poc < queue->pictures[selected].poc) selected = i;
     *picture = queue->pictures[selected]; queue->leased = picture->surface;
     for (u32 i = selected + 1; i < queue->count; ++i) queue->pictures[i - 1] = queue->pictures[i];
-    reset_value(&queue->pictures[--queue->count]);
+    --queue->count;
     return true;
 }
 } // namespace maicord

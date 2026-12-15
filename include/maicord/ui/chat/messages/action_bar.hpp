@@ -97,9 +97,7 @@ struct MessageActionBarResult {
     MessageActionBarError error;
     bool changed;
 
-    constexpr bool ok() const noexcept {
-        return error == MessageActionBarError::none;
-    }
+    constexpr bool ok() const noexcept { return error == MessageActionBarError::none; }
 };
 
 struct MessageActionBarHit {
@@ -118,9 +116,7 @@ struct MessageActionBarPointerResult {
     MessageActionBarError error;
     bool changed;
 
-    constexpr bool ok() const noexcept {
-        return error == MessageActionBarError::none;
-    }
+    constexpr bool ok() const noexcept { return error == MessageActionBarError::none; }
 };
 
 struct MessageActionBar {
@@ -140,12 +136,14 @@ struct MessageActionBar {
     // Items before this index are quick reactions followed by a section gap.
     u8 section_end;
     u8 item_count;
+    // A pointer hovering a message opens the bar. The touch shell has none (each reader tests kUiTouchShell first): a
+    // long press opens the message sheet with the bar's actions (message_context_sheet_order).
     bool active;
 };
 
 static_assert(sizeof(MessageActionBarItem) == 40);
 static_assert(sizeof(MessageActionBar) == 568);
-using MessageActionBarPolicy = u16 (*)(void*, u64 message_id) noexcept;
+using MessageActionBarPolicy = u16 (*)(u64 message_id) noexcept;
 
 // Pending sends never get a bar; failed sends show only Retry and Delete.
 MessageActionBarResult message_action_bar_open(
@@ -153,26 +151,22 @@ MessageActionBarResult message_action_bar_open(
     const ReactionPreferenceStore* preferences = nullptr, MessageActionBarOptions options = {}) noexcept;
 MessageActionBarPointerResult message_action_bar_track_pointer(
     MessageActionBar* bar, MessageScene* scene, float x, float y, const ReactionPreferenceStore* preferences = nullptr,
-    MessageActionBarPolicy policy = nullptr, void* policy_context = nullptr) noexcept;
-// Reopens the current bar with new capabilities (for example a Shift change).
+    MessageActionBarPolicy policy = nullptr) noexcept;
+// Reopens the current bar with new capabilities (for example a Shift change). Synchronize places the bar on the
+// scene's current row (or closes it). Each of these returns true when the bar changed (its revision moved).
 bool message_action_bar_reconfigure(MessageActionBar* bar, const MessageScene& scene,
                                     const ReactionPreferenceStore* preferences,
-                                    MessageActionBarOptions options, bool* changed = nullptr) noexcept;
-
-bool message_action_bar_synchronize(MessageActionBar* bar,
-                                    const MessageScene& scene,
-                                    bool* changed = nullptr) noexcept;
-bool message_action_bar_close(MessageActionBar* bar,
-                              bool* changed = nullptr) noexcept;
+                                    MessageActionBarOptions options) noexcept;
+bool message_action_bar_synchronize(MessageActionBar* bar, const MessageScene& scene) noexcept;
+bool message_action_bar_close(MessageActionBar* bar) noexcept;
 MessageActionBarHit message_action_bar_hit_test(const MessageActionBar& bar,
                                                 float x, float y) noexcept;
 // rectangle & clip; empty when the bar is closed or fully covered.
 UiRect message_action_bar_visible_rectangle(const MessageActionBar& bar) noexcept;
 // Publishes the overlays covering the timeline this frame (empty rectangles
 // for hidden ones). Recomputes the clip of an open bar and closes it when an
-// overlay covers it entirely. Retained across open/close transitions.
-bool message_action_bar_set_occluders(MessageActionBar* bar, const UiRect* occluders, u32 count,
-                                      bool* changed = nullptr) noexcept;
+// overlay covers it entirely (true when the bar changed). Retained across open/close transitions.
+bool message_action_bar_set_occluders(MessageActionBar* bar, const UiRect* occluders, u32 count) noexcept;
 
 // Hides the hover toolbar and the row's hover highlight as soon as the timeline
 // scrolls (wheel, keys, scrollbar drag or a programmatic jump); only fresh

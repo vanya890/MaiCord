@@ -7,7 +7,7 @@ struct AccountUploadRequest {
     ConstSlice<wchar_t> path;
     FileSnapshot source;
     UploadSource content;
-    HttpsUploadContentType content_type{};
+    HttpsUploadContentType content_type;
 };
 struct AccountUploadResult {
     HttpsFileUploadResult transfer;
@@ -18,5 +18,5 @@ struct AccountUploadResult {
     bool owns_transfer;
 };
 static_assert(sizeof(AccountUploadRequest) == 96);
-static_assert(sizeof(AccountUploadResult) == 48);
+static_assert(sizeof(AccountUploadResult) == 32);
 }

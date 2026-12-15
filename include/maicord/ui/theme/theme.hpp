@@ -24,10 +24,7 @@ constexpr Color color_from_rgba(u32 rgba) noexcept {
 }
 
 struct UiResolvedThemeStyles;
-enum class ThemeAppearance : u32 {
-    dark,
-    light
-};
+enum class ThemeAppearance : u32 { dark, light };
 
 // Semantic tier (maicord/ui/theme/tokens.inc). Every token is resolved once
 // when a theme is built or imported; consumers read plain fields.
@@ -72,21 +69,34 @@ struct Theme {
     Color syntax_builtin;
     Color syntax_preprocessor;
     Color text_secondary;
-    UiThemeTokens tokens{};
-    UiThemeScale scale{};
-    UiThemeMotion motion{};
-    BackgroundTheme background{};
+    UiThemeTokens tokens;
+    UiThemeScale scale;
+    UiThemeMotion motion;
+    BackgroundTheme background;
     ThemeAppearance appearance{ThemeAppearance::dark};
     // The built-in flat themes (dark, light, AMOLED) draw MaiCord's own marks (the Home tile, the window and tray
     // icons) in the brand violet; every other theme tints them with its accent.
-    bool brand_marks{};
-    const UiResolvedThemeStyles* styles{};
-    u64 style_revision{};
+    bool brand_marks;
+    const UiResolvedThemeStyles* styles;
+    u64 style_revision;
 };
 
 constexpr Color ui_theme_color_alpha(Color color, float alpha) noexcept {
     color.alpha *= alpha;
     return color;
+}
+
+// `top` composited onto `base` as an opaque colour (base's alpha does not count).
+constexpr Color ui_theme_color_over(const Color& top, const Color& base) noexcept {
+    const float a = top.alpha;
+    return {top.red * a + base.red * (1 - a), top.green * a + base.green * (1 - a),
+            top.blue * a + base.blue * (1 - a), 1};
+}
+
+// `a` moved towards `b` by `t`, each channel (alpha too) on its own.
+constexpr Color ui_theme_color_mix(const Color& a, const Color& b, float t) noexcept {
+    return {a.red + (b.red - a.red) * t, a.green + (b.green - a.green) * t, a.blue + (b.blue - a.blue) * t,
+            a.alpha + (b.alpha - a.alpha) * t};
 }
 
 // The built-in presets (presets.hpp), resolved once at compile time in

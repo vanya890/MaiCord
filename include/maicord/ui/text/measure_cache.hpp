@@ -27,6 +27,7 @@ struct UiTextMeasureRequest {
 struct UiTextMeasureValue {
     UiSize size;
     u32 line_count;
+    float reuse_limit; // TextMeasureResult::reuse_limit, from size.width
 };
 
 using UiTextMeasureBackend = bool (*)(void* context, const UiTextMeasureRequest& request,
@@ -41,19 +42,13 @@ struct UiTextMeasureRecord {
     UiTextFace face;
 };
 
-enum class UiTextMeasureError : u8 {
-    none,
-    invalid_input,
-    backend,
-};
+enum class UiTextMeasureError : u8 { none, invalid_input, backend };
 
 struct UiTextMeasureResult {
     UiTextMeasureError error;
     bool cached;
 
-    constexpr bool ok() const noexcept {
-        return error == UiTextMeasureError::none;
-    }
+    constexpr bool ok() const noexcept { return error == UiTextMeasureError::none; }
 };
 
 struct UiTextMeasureCache {
@@ -84,7 +79,7 @@ struct UiTextMeasureFailureLog {
 bool ui_text_measure_failure_log_due(UiTextMeasureFailureLog* log, const UiTextMeasureKey& key) noexcept;
 
 static_assert(sizeof(UiTextMeasureKey) == 24);
-static_assert(sizeof(UiTextMeasureValue) == 12);
+static_assert(sizeof(UiTextMeasureValue) == 16);
 static_assert(sizeof(UiTextMeasureRecord) == 64);
 static_assert(sizeof(UiTextMeasureCache) == 48);
 

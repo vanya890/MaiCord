@@ -28,6 +28,7 @@
 #include "maicord/render/media/atlas.hpp"
 #include "maicord/render/text/glyph_atlas.hpp"
 #include "maicord/ui/chat/messages/text_presentation.hpp"
+#include "maicord/protocol/user/settings_proto.hpp"
 #include "maicord/core/base.hpp"
 
 namespace maicord::app_detail {
@@ -87,14 +88,13 @@ inline constexpr u32 kRendererHitRegionOffset =
 inline constexpr u32 kRendererTransientScratchBytes =
     kRendererHitRegionOffset + kRendererContentHitRegionCapacity * sizeof(TextHitRegion);
 
-// One ordinary Gateway record, or (between pops) the renderer's transient
-// text scratch. Oversized guild records use the pump's on-demand reservation.
-inline constexpr u32 kAccountUiEventScratchBytes =
-    ((kRendererTransientScratchBytes > kGatewayClientDispatchPayloadCapacity ? kRendererTransientScratchBytes
-                                                                              : kGatewayClientDispatchPayloadCapacity) +
-     4095u) & ~4095u;
-static_assert(kAccountUiEventScratchBytes >= kGatewayClientDispatchPayloadCapacity &&
-              kAccountUiEventScratchBytes >= kRendererTransientScratchBytes);
+// The renderer's transient text scratch, and the text a REST response decodes into (REST decoding completes before
+// presentation begins). Never a Gateway record: a record waits in event_payload from its pop to its apply, while the
+// presentation may measure text in this scratch.
+inline constexpr u32 kAccountUiTransientScratchBytes =
+    align_up(maximum(kRendererTransientScratchBytes, kGatewayClientDispatchPayloadCapacity), 4096u);
+static_assert(kAccountUiTransientScratchBytes >= kGatewayClientDispatchPayloadCapacity &&
+              kAccountUiTransientScratchBytes >= kRendererTransientScratchBytes);
 
 struct AccountProjectionScratch {
     MemberListSortKey member_list[kGuildMemberCapacity];
@@ -129,6 +129,8 @@ struct AccountProfileDecodeScratch {
     UserProfile temporary;
 };
 static_assert(sizeof(AccountProfileDecodeScratch) <= kMessageHistoryPageStructuralCount * sizeof(u32));
+// A settings PATCH body or a guild folder layout fits settings_proto.
+static_assert(kUserSettingsPartialMaximumBytes <= kUserSettingsProtoArenaBytes);
 
 struct AccountUiRuntime {
     VisibleAuthorHydration author_hydration;
@@ -190,7 +192,10 @@ struct AccountUiRuntime {
     MessageTextSpoilerReveal message_text_spoiler_reveals[kMaximumMessageTextSpoilerReveals];
     MessageTextSemantic renderer_content_semantics[kRendererContentSemanticCapacity];
     TextHitRegion renderer_content_hit_regions[kRendererContentHitRegionCapacity];
-    alignas(8) u8 event_payload_scratch[kAccountUiEventScratchBytes];
+    alignas(8) u8 transient_scratch[kAccountUiTransientScratchBytes];
+    // One ordinary Gateway record, from its pop to its apply (the message pump's payload storage). Oversized guild
+    // records use the pump's on-demand reservation.
+    alignas(8) u8 event_payload[kGatewayClientDispatchPayloadCapacity];
     // READY guild IDs and bulk-delete IDs are alternative event payloads.
     union {
         u64 guild_id_scratch[kChatStateGuildCapacity];
@@ -200,12 +205,14 @@ struct AccountUiRuntime {
     // releases its font runs before returning; only quads and hit regions persist.
     AccountResponseShapeScratch response_shape_scratch;
     // UI-thread-only transaction scratch. Navigation keys are rebuilt before
-    // use; history parsing, Gateway decoding and profile commits finish before
-    // presentation.
+    // use; history parsing, Gateway decoding, profile commits and settings-proto
+    // messages (a user settings PATCH body or response, a guild folder edit) finish
+    // before presentation.
     union {
         ChannelSortKey navigation_sort_keys[kNavigationChannelRows];
         u32 message_history_page_structurals[kMessageHistoryPageStructuralCount];
         AccountProfileDecodeScratch profile_decode;
+        u8 settings_proto[kUserSettingsProtoArenaBytes];
     };
     // Layout builders and history object decoding are UI-thread-only and
     // consume their scratch before committing retained rows or messages.
@@ -268,4 +275,4 @@ struct AccountUiRuntime {
 // change it.
 inline constexpr usize kAccountUiFixedBytes = offsetof(AccountUiRuntime, channel_record_storage);
 
-} // namespace maicord::app_detail
+}

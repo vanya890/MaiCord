@@ -110,9 +110,7 @@ DWORD WINAPI prestart_device(void*) noexcept {
 // Takes the worker's device once it exists; its continuation may still run. A
 // result of E_FAIL: no worker started.
 HardwareDevice adopt_prestart() noexcept {
-    if (!g_prestart.ready) {
-        return HardwareDevice{nullptr, nullptr, E_FAIL};
-    }
+    if (!g_prestart.ready) return HardwareDevice{nullptr, nullptr, E_FAIL};
     WaitForSingleObject(g_prestart.ready, INFINITE);
     const HardwareDevice hardware = g_prestart.hardware;
     g_prestart.hardware.device = nullptr;
@@ -126,23 +124,12 @@ HardwareDevice adopt_prestart() noexcept {
 } // namespace
 
 GpuStatus gpu_device_create(GpuDevice** device, GpuContext** context) {
-    // MaiCord.exe delay-loads dcomp, shell32 and ole32 and does not import
-    // advapi32, so the loader maps none of them before the entry point (which
-    // the device worker waits for). Map them here, in parallel with the worker:
-    // GPU user-mode drivers import shell32, ole32 and advapi32 themselves, which
-    // would otherwise load on the device's critical path, and composition needs
-    // dcomp right after it. The references stay for the process lifetime.
-    static constexpr const wchar_t* kParallelLibraries[] = {L"dcomp.dll", L"shell32.dll", L"ole32.dll",
-                                                            L"advapi32.dll"};
-    for (const wchar_t* library : kParallelLibraries)
-        LoadLibraryExW(library, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     HardwareDevice hardware = adopt_prestart();
     if (FAILED(hardware.result)) {
         // No worker, or it failed: retry on this thread; driver failures can be transient.
         hardware = create_hardware_device();
     }
-    if (FAILED(hardware.result))
-        return hardware.result;
+    if (FAILED(hardware.result)) return hardware.result;
     *device = hardware.device;
     *context = hardware.context;
     return S_OK;
@@ -160,13 +147,9 @@ const GpuCaps& gpu_caps(const GpuDevice* device) {
     const bool options_known =
         SUCCEEDED(const_cast<GpuDevice*>(device)->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS, &options,
                                                                       sizeof(options)));
-    caps = GpuCaps{16384, 65536, 1024, 32768, 8, true, true, true, true,
-                   options_known && options.MapNoOverwriteOnDynamicBufferSRV, false, true, false};
+    caps = GpuCaps{16384, 65536, 1024, 32768, true, true, true, true,
+                   options_known && options.MapNoOverwriteOnDynamicBufferSRV, false, false};
     return caps;
-}
-
-const char* gpu_device_description(const GpuDevice*) {
-    return "Direct3D 11";
 }
 
 u64 gpu_adapter_key(const GpuDevice* device) {
@@ -182,28 +165,18 @@ u64 gpu_adapter_key(const GpuDevice* device) {
                           description.Revision, description.AdapterLuid.LowPart,
                           static_cast<u32>(description.AdapterLuid.HighPart)};
         key = kHash64Seed;
-        for (const u32 part : parts)
-            key = hash64_mix(key, part);
+        for (const u32 part : parts) key = hash64_mix(key, part);
     }
     com_release(adapter);
     dxgi_device->Release();
     return key;
 }
 
-bool gpu_device_lost(GpuDevice* device) {
-    return FAILED(device->GetDeviceRemovedReason());
-}
-
-void gpu_device_set_native_display(void*) {}
+bool gpu_device_lost(GpuDevice* device) { return FAILED(device->GetDeviceRemovedReason()); }
 
 void gpu_device_prestart(GpuDevicePrestartContinuation continuation) {
-    if (g_prestart.thread) {
-        return;
-    }
     g_prestart.ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (!g_prestart.ready) {
-        return;
-    }
+    if (!g_prestart.ready) return;
     g_prestart.continuation = continuation;
     // Driver initialization may use more stack than the small worker default.
     g_prestart.thread = CreateThread(nullptr, 1024u * 1024u, prestart_device, nullptr,
@@ -215,15 +188,11 @@ void gpu_device_prestart(GpuDevicePrestartContinuation continuation) {
 }
 
 void gpu_device_prestart_wait() {
-    if (g_prestart.thread) {
-        WaitForSingleObject(g_prestart.thread, INFINITE);
-    }
+    if (g_prestart.thread) WaitForSingleObject(g_prestart.thread, INFINITE);
 }
 
 void gpu_device_prestart_finish() {
-    if (!g_prestart.thread) {
-        return;
-    }
+    if (!g_prestart.thread) return;
     WaitForSingleObject(g_prestart.thread, INFINITE);
     CloseHandle(g_prestart.thread);
     CloseHandle(g_prestart.ready);
@@ -232,8 +201,18 @@ void gpu_device_prestart_finish() {
     reset_value<DevicePrestart>(&g_prestart);
 }
 
-bool gpu_device_prestarted(const GpuDevice* device) {
-    return device == g_prestart.adopted;
+bool gpu_device_prestarted(const GpuDevice* device) { return device == g_prestart.adopted; }
+
+// DXGI 1.3 ships with every Windows 10 device: IDXGIDevice3 is always there.
+void gpu_device_trim(GpuContext* context) {
+    context->Flush();
+    ID3D11Device* device;
+    context->GetDevice(&device);
+    IDXGIDevice3* dxgi;
+    device->QueryInterface(__uuidof(IDXGIDevice3), reinterpret_cast<void**>(&dxgi));
+    device->Release();
+    dxgi->Trim();
+    dxgi->Release();
 }
 
 // Direct3D 11.1 ships with every Windows 10 device: the interface is always there.

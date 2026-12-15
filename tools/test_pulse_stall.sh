@@ -3,7 +3,7 @@
 # pulseaudio with a null sink, which the test stops with SIGSTOP and lets go on with SIGCONT. This is how WSLg's
 # server stalls while its RDP sink waits for Weston. Nothing reaches the speakers.
 #
-#   tools/test_pulse_stall.sh                    build and run maicord_pulse_stall_* through ctest
+#   tools/test_pulse_stall.sh                    build and run maicord_pulse_stall_* through tools/build.sh
 #   tools/test_pulse_stall.sh --binary PATH      run an already built MaiCordPulseStallTests (all three cases)
 #
 # Needs the pulseaudio package. Exit status: nonzero when a test fails (a skipped test, status 77, is not a failure).
@@ -16,7 +16,7 @@ binary=""
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --binary) binary="$2"; shift 2 ;;
-        -h|--help) sed -n '2,9p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,/^$/s/^# \{0,1\}//p' "$0"; exit 0 ;;
         *) echo "Unknown argument: $1" >&2; exit 2 ;;
     esac
 done
@@ -47,7 +47,7 @@ if [ -n "$binary" ]; then
     "$binary" --recovers --gives-up --cancel
     status=$?
 else
-    "$repository/tools/build_linux.sh" --keep-intermediates --test \
+    sh "$repository/tools/build.sh" --keep-intermediates --test \
         --test-names maicord_pulse_stall_recovers,maicord_pulse_stall_gives_up,maicord_pulse_stall_cancel
     status=$?
 fi

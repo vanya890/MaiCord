@@ -26,7 +26,7 @@ inline SfntStatus lookup_requirements(const SfntLookup& lookup,SfntGsubProgramRe
 struct LookupBuilder {
     SfntGsubLookupStorage storage;u32 subwork,shared_work,subat=0,covat=0,classat=0;
     SfntStatus prepare(const SfntLookup& lookup,const SfntGdef& gdef,u32 limit,u16 lookup_count,
-        SfntGsubExecutableLookup& dest,bool ignore_empty,bool ignore_unreachable) noexcept {
+        SfntGsubExecutableLookup& dest) noexcept {
         SfntStatus s;
         if(lookup.subtable_count>storage.subtables.count-subat)return SfntStatus::output_too_small;
         reset_value(&dest);dest.type=lookup.type;dest.subtables={storage.subtables.data?storage.subtables.data+subat:nullptr,lookup.subtable_count};
@@ -36,11 +36,11 @@ struct LookupBuilder {
             if(need.coverages>storage.coverages.count-covat||need.classes>storage.classes.count-classat)return SfntStatus::output_too_small;
             auto& sub=storage.subtables.data[subat++];Slice<SfntCoverage> cv{storage.coverages.data?storage.coverages.data+covat:nullptr,need.coverages};Slice<SfntClassDef> cl{storage.classes.data?storage.classes.data+classat:nullptr,need.classes};
             u32 charged=0;
-            if(lookup.type<=4)s=sfnt_gsub_subtable_open(bytes,lookup.type,limit,&sub.basic,subwork,&charged,ignore_empty);
+            if(lookup.type<=4)s=sfnt_gsub_subtable_open(bytes,lookup.type,limit,&sub.basic,subwork,&charged);
             else if(lookup.type==8)s=sfnt_gsub_reverse_open(bytes,limit,cv,&sub.reverse,subwork,&charged);
             else s=sfnt_context_open(bytes,lookup.type==5?SfntContextKind::sequence:SfntContextKind::chained,limit,lookup_count,cv,cl,&sub.context,subwork,&charged);
             subwork-=charged;
-            if(s==SfntStatus::malformed&&ignore_unreachable&&lookup.type==1&&limit<65536){
+            if(s==SfntStatus::malformed&&lookup.type==1&&limit<65536){
                 SfntGsubSubtable candidate{};charged=0;
                 const auto retry=sfnt_gsub_subtable_open(bytes,1,65536,&candidate,subwork,&charged);subwork-=charged;
                 if(retry==SfntStatus::resource_limit)return retry;
@@ -76,7 +76,6 @@ struct Executor {
     SfntStatus rebase(const SfntGlyphEdit& edit) noexcept {
         u32 total=0;
         for(u32 f=0;f<depth;++f){auto& frame=scratch.frames.data[f];u32 removed=0,out_count=0;bool member=false,emitted=false;
-            // Charge both scans, bounded output writes and the final copy.
             if(!spend(&work,static_cast<u64>(frame.count)*3+static_cast<u64>(edit.consumed.count)*2+static_cast<u64>(edit.replacement_count)*2))return SfntStatus::resource_limit;
             for(u32 i=0;i<frame.count && !member;++i){const u32 old=scratch.positions.data[frame.positions+i];
                 while(removed<edit.consumed.count && edit.consumed.data[removed]<old)++removed;
@@ -118,7 +117,7 @@ struct Executor {
             const SfntGsubGlyph replacement{glyph,source.glyph_class,source.reserved};u8* record=scratch.replacements.data+static_cast<u32>(i)*stride;
             copy_bytes(record,&sfnt_glyph_at(view,first),stride);
             copy_bytes(record,&replacement,sizeof(replacement));copy_bytes(record+4,&source_index,sizeof(source_index));}
-        SfntGlyphEdit edit{{scratch.consumed.data,match.input_count},first,n,n-match.input_count+match.output_count,match.output_count,0};
+        SfntGlyphEdit edit{{scratch.consumed.data,match.input_count},first,n,match.output_count,0};
         // Rebasing is prepared before the edit: an error invalidates scratch but
         // leaves the glyph edit atomic, and a successful commit needs only the packed copy.
         s=rebase(edit);if(s!=SfntStatus::ok)return s;
@@ -135,8 +134,7 @@ struct Executor {
         sfnt_cluster_map_commit(clusters,merge);
         copy_bytes(scratch.positions.data,scratch.rebased.data,used*sizeof(u32));
         u32 end=0;s=sfnt_glyph_edit_boundary(edit,result.input_end,&end);if(s!=SfntStatus::ok)return s;result.input_end=end;
-        ++result.edits;result.moved_records+=edit.moved_records;
-        // Resume after the entire consumed span, retaining skipped survivors.
+        ++result.edits;
         return sfnt_glyph_edit_boundary(edit,match.last_input+1,resume);
     }
     // view is the current buffer; it is unchanged until a matching edit
@@ -197,7 +195,7 @@ struct Executor {
                 if(context.input_count>scratch.positions.count-used)return SfntStatus::output_too_small;
                 if(!spend(&work,context.input_count))return SfntStatus::resource_limit;
                 copy_bytes(scratch.positions.data+used,scratch.consumed.data,context.input_count*sizeof(u32));
-                scratch.frames.data[depth++]={context.actions,used,context.input_count,0,nested_end};used+=context.input_count;result.max_depth=maximum(result.max_depth,depth);return SfntStatus::ok;
+                scratch.frames.data[depth++]={context.actions,used,context.input_count,0,nested_end};used+=context.input_count;return SfntStatus::ok;
             }
             if(s!=SfntStatus::ok)return s;if(!m.matched)continue;*matched=true;return apply(m,lookup.type,resume);
         }return SfntStatus::ok;
@@ -265,20 +263,20 @@ SfntStatus sfnt_gsub_lookup_requirements(const SfntLayout& layout,u16 index,Sfnt
     s=lookup_requirements(lookup,result,work);if(s==SfntStatus::ok)*output=result;return s;
 }
 SfntStatus sfnt_gsub_prepare_lookup(const SfntLayout& layout,u16 index,const SfntGdef& gdef,u32 limit,
-    SfntGsubLookupStorage storage,SfntGsubExecutableLookup* output,u32 subwork,u32 budget,bool ignore_empty,bool ignore_unreachable) noexcept {
-    if(!output)return SfntStatus::invalid_input;reset_value(output);
+    SfntGsubLookupStorage storage,SfntGsubExecutableLookup* output,u32 subwork,u32 budget) noexcept {
+    reset_value(output);
     if(layout.kind!=SfntLayoutKind::substitution||!limit||limit>65536||(gdef.table.data&&gdef.glyph_limit!=limit)||
        !filled(storage.subtables)||!filled(storage.coverages)||!filled(storage.classes))return SfntStatus::invalid_input;
     if(!budget)return SfntStatus::resource_limit;
     SfntLookup lookup{};auto s=sfnt_layout_lookup(layout,index,&lookup);if(s!=SfntStatus::ok)return s;
     if(lookup.subtable_count>budget-1)return SfntStatus::resource_limit;
     LookupBuilder builder{storage,subwork,minimum(subwork,65536u)};SfntGsubExecutableLookup result{};
-    s=builder.prepare(lookup,gdef,limit,layout.lookup_count,result,ignore_empty,ignore_unreachable);
+    s=builder.prepare(lookup,gdef,limit,layout.lookup_count,result);
     if(s==SfntStatus::ok)*output=result;return s;
 }
 #pragma clang attribute pop
 namespace {
-SfntStatus execute_run(const SfntGsubProgram& program,u16 lookup,SfntGlyphBuffer* buffer,u32 start,u32 end,u32 alternate,SfntGsubExecutionScratch scratch,SfntGsubExecutionLimits limits,SfntGsubExecutionResult* output,SfntClusterMap* clusters,SfntComponentForest* components,u8 mask) noexcept {
+SfntStatus execute_run(const SfntGsubProgram& program,u16 lookup,SfntGlyphBuffer* buffer,u32 start,u32 end,u32 alternate,const SfntGsubExecutionScratch& scratch,SfntGsubExecutionLimits limits,SfntGsubExecutionResult* output,SfntClusterMap* clusters,SfntComponentForest* components,u8 mask) noexcept {
     reset_value(output);if(!filled(scratch.frames) || !filled(scratch.positions) || !filled(scratch.rebased) || !filled(scratch.consumed) || !filled(scratch.replacements) || !filled(scratch.component_journal) || scratch.positions.count>0x3fffffffu || scratch.rebased.count>0x3fffffffu || scratch.consumed.count>0x3fffffffu)return SfntStatus::invalid_input;
     // Preparation rejects an index or directory it cannot resolve.
     const SfntGsubExecutableLookup* root=nullptr;const auto prepared=sfnt_gsub_lookup_prepare(program,lookup,&root);if(prepared!=SfntStatus::ok)return prepared;
@@ -297,7 +295,7 @@ SfntStatus execute_run(const SfntGsubProgram& program,u16 lookup,SfntGlyphBuffer
     output->operations+=count;return status;
 }
 }
-SfntStatus sfnt_gsub_execute_lookup(const SfntGsubProgram& program,u16 lookup,SfntGlyphBuffer* buffer,u32 start,u32 end,u32 alternate,SfntGsubExecutionScratch scratch,SfntGsubExecutionLimits limits,SfntGsubExecutionResult* output,SfntClusterMap* clusters,SfntComponentForest* components,u8 mask,ConstSlice<u32> segments) noexcept {
+SfntStatus sfnt_gsub_execute_lookup(const SfntGsubProgram& program,u16 lookup,SfntGlyphBuffer* buffer,u32 start,u32 end,u32 alternate,const SfntGsubExecutionScratch& scratch,SfntGsubExecutionLimits limits,SfntGsubExecutionResult* output,SfntClusterMap* clusters,SfntComponentForest* components,u8 mask,ConstSlice<u32> segments) noexcept {
     if(!segments.count)return execute_run(program,lookup,buffer,start,end,alternate,scratch,limits,output,clusters,components,mask);
     // The plain entry over the empty range [start,start) validates the arguments and the run without editing; the
     // segmented continuation then runs the range. The cluster map opened from the same segments
@@ -309,7 +307,7 @@ SfntStatus sfnt_gsub_execute_lookup(const SfntGsubProgram& program,u16 lookup,Sf
     status=sfnt_gsub_execute_validated_lookup(program,*root,buffer,start,end,alternate,scratch,{limits.operations-validation,limits.match_work},output,clusters,components,mask,segments);
     output->operations+=validation;return status;
 }
-SfntStatus sfnt_gsub_execute_validated_lookup(const SfntGsubProgram& program,const SfntGsubExecutableLookup& lookup,SfntGlyphBuffer* buffer,u32 start,u32 end,u32 alternate,SfntGsubExecutionScratch scratch,SfntGsubExecutionLimits limits,SfntGsubExecutionResult* output,SfntClusterMap* clusters,SfntComponentForest* components,u8 mask,ConstSlice<u32> segments) noexcept {
+SfntStatus sfnt_gsub_execute_validated_lookup(const SfntGsubProgram& program,const SfntGsubExecutableLookup& lookup,SfntGlyphBuffer* buffer,u32 start,u32 end,u32 alternate,const SfntGsubExecutionScratch& scratch,SfntGsubExecutionLimits limits,SfntGsubExecutionResult* output,SfntClusterMap* clusters,SfntComponentForest* components,u8 mask,ConstSlice<u32> segments) noexcept {
     reset_value(output);output->input_end=end;
     Executor e{program,*buffer,scratch,*output,limits.operations,limits.match_work,alternate,clusters,components,mask};const auto status=e.run(lookup,start,segments);output->operations=limits.operations-e.work;return status;
 }

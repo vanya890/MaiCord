@@ -1,6 +1,6 @@
 #pragma once
 #include "maicord/app/net/rest_client.hpp"
-namespace maicord { enum class GatewayClientDispatchKind : u8; }
+namespace maicord { enum class GatewayClientDispatchKind : u8; struct MessageInteractionEvent; }
 #include "maicord/ui/layout/scroll_host.hpp"
 namespace maicord { struct MessageComposerProjectionContext; }
 namespace maicord::app_detail {
@@ -40,18 +40,17 @@ bool application_commands_builtin_used(Utf8View replacement) noexcept;
 // app and shows the reason (application_media_picker_inline_message) in the
 // option bar. The draft stays.
 bool application_commands_results_refused() noexcept;
-// The pointer hovered a picker row; the keyboard selection is dropped.
 void application_commands_hover() noexcept;
 // A picker picture fetched by URL (an app's icon or its bot's default avatar,
 // kPopupItemMediaUrl): the URL for the item's media_id into url; its bytes, 0
 // when the id is not a current picture.
 u32 application_commands_icon_url(u64 media_id, Slice<char> url) noexcept;
 void application_commands_gateway(Utf8View body) noexcept;
-// Gateway INTERACTION_CREATE / SUCCESS / FAILURE / MODAL_CREATE (verbatim
-// object) and a created message's nonce advance the local command message
+// Gateway INTERACTION_CREATE / SUCCESS / FAILURE / MODAL_CREATE (decoded event)
+// and a created message's nonce advance the local command message
 // ("Sending command...", "<app> is thinking...", failure text) of a command
 // sent from this session, or remove it once answered.
-void application_commands_interaction(GatewayClientDispatchKind kind, Utf8View body) noexcept;
+void application_commands_interaction(GatewayClientDispatchKind kind, const MessageInteractionEvent& event) noexcept;
 void application_commands_message_created(u64 nonce) noexcept;
 // "Retry send" on a failed local command message: sends the same command data
 // again with a new nonce and local message. False when the message is not a
@@ -74,7 +73,6 @@ struct ApplicationContextCommand {
     u64 command_id, application_id;
 };
 u32 application_commands_context(u8 type, Slice<ApplicationContextCommand> output, bool* loading) noexcept;
-// Runs one context menu command on a user or message through the command lane.
 bool application_commands_context_invoke(u8 type, u64 command_id, u64 target_id) noexcept;
 // One app's root chat commands from the loaded user and channel indexes (the
 // user index wins a shared command), in index order, deduplicated by id, for
@@ -96,4 +94,4 @@ u32 application_commands_catalog_revision() noexcept;
 // command with that id and full name (of any app when application_id is 0) is
 // selected once its index is loaded. False for invalid input or an internal failure.
 bool application_commands_insert(u64 application_id, u64 command_id, Utf8View name) noexcept;
-} // namespace maicord::app_detail
+}

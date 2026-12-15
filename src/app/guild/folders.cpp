@@ -1,6 +1,7 @@
 #include "folders.hpp"
 #include "maicord/ui/guild/folder_open.hpp"
 #include "../account/account_presentation.hpp"
+#include "../settings/user_settings.hpp"
 #include "../shell/retained_projection.hpp"
 #include "../shell/state.hpp"
 #include "../shell/window_state.hpp"
@@ -13,7 +14,6 @@
 
 #include "maicord/core/memory.hpp"
 #include "maicord/core/scratch_pages.hpp"
-#include "maicord/protocol/user/account_settings.hpp"
 #include "../account/account_ui_runtime.hpp"
 #include "maicord/app/gateway/client_event.hpp"
 
@@ -24,16 +24,12 @@ struct ApplicationGuildFolders {
     GuildFolderSettings settings;
     // Last layout the server confirmed (READY or USER_SETTINGS_PROTO_UPDATE).
     GuildFolderSettings server;
-    u8 partial[kUserSettingsPartialMaximumBytes];
     u64 expanded[kGuildFoldersMaximumFolders];
     u32 expanded_count;
     const AccountUiRuntime* ui;
     u64 account_serial;
-    u64 request_id, retry_at_ms;
-    u32 attempts;
     bool pending;
-    bool dirty;    // settings holds an edit not yet sent
-    bool edited;   // settings differs from server (sent or not)
+    bool edited; // settings differs from server: a save is on its way
     u64 followed_guild; // the selection "Open the folder of the selected server" last handled
 };
 ApplicationGuildFolders* g_folders;
@@ -44,15 +40,13 @@ bool motion_allowed() noexcept {
 }
 // Folder layout and expansion belong to one account UI lifetime.
 ApplicationGuildFolders* owner() noexcept {
-    if (!g_app.account_ui)
-        return nullptr;
+    if (!g_app.account_ui) return nullptr;
     if (!g_folders) {
         // Fresh pages are zero; clearing them would make the whole owner
-        // (two layouts and the edit buffer) resident before any folder exists.
+        // (two layouts) resident before any folder exists.
         g_folders = static_cast<ApplicationGuildFolders*>(
             commit_pages(sizeof(ApplicationGuildFolders)));
-        if (!g_folders)
-            return nullptr;
+        if (!g_folders) return nullptr;
         g_folders->ui = g_app.account_ui;
         g_folders->account_serial = g_app.plugin_account_scope_serial;
     }
@@ -77,17 +71,6 @@ ApplicationGuildFolders* owner() noexcept {
     }
     return g_folders;
 }
-// Copies only the populated prefix of each array: an absent or small layout
-// never touches the rest of either settings block.
-void copy_settings(GuildFolderSettings& to, const GuildFolderSettings& from) noexcept {
-    copy_bytes(to.folders, from.folders, from.folder_count * static_cast<u32>(sizeof(from.folders[0])));
-    copy_bytes(to.guild_ids, from.guild_ids, from.guild_id_count * static_cast<u32>(sizeof(from.guild_ids[0])));
-    copy_bytes(to.positions, from.positions, from.position_count * static_cast<u32>(sizeof(from.positions[0])));
-    to.folder_count = from.folder_count;
-    to.guild_id_count = from.guild_id_count;
-    to.position_count = from.position_count;
-    to.present = from.present;
-}
 void bind(ApplicationGuildFolders& folders) noexcept {
     auto& view = g_app.account_ui->navigation_view;
     view.guild_folders = folders.settings.present ? &folders.settings : nullptr;
@@ -100,35 +83,36 @@ void invalidate(ApplicationGuildFolders& folders) noexcept {
     folders.pending = true;
     application_request_frame();
 }
-bool rebuild() noexcept {
-    return synchronize_navigation_view() && refresh_retained_projection(false);
-}
-bool online() noexcept {
-    return g_app.account_ui && g_app.account.instance && g_app.account.status.gateway_ready;
-}
-// The rail as an editable canonical layout (every shown guild listed).
+bool rebuild() noexcept { return synchronize_navigation_view() && refresh_retained_projection(false); }
+bool online() noexcept { return g_app.account_ui && application_account_connected(); }
 bool editable_layout(ApplicationGuildFolders& folders) noexcept {
     return guild_folders_canonical(folders.settings.present ? &folders.settings : nullptr,
                                    g_app.account_ui->chat_state, &folders.settings) == GuildFolderEditError::none;
 }
 void restore_server(ApplicationGuildFolders& folders) noexcept {
-    copy_settings(folders.settings, folders.server);
-    folders.dirty = folders.edited = false;
+    guild_folders_copy(&folders.settings, folders.server);
+    folders.edited = false;
     invalidate(folders);
 }
-// Keeps a successful edit for sending; a refused one leaves the layout as the server last confirmed it.
+// Saves a successful edit; a refused one leaves the layout as the server last confirmed it.
 GuildFolderEditError commit_edit(ApplicationGuildFolders& folders, GuildFolderEditError result) noexcept {
     if (result != GuildFolderEditError::none) {
-        if (!folders.edited)
-            copy_settings(folders.settings, folders.server);
+        if (!folders.edited) guild_folders_copy(&folders.settings, folders.server);
         return result;
     }
-    folders.dirty = folders.edited = true;
-    folders.attempts = 0;
+    // The settings store copies the encoded layout.
+    u8* const group = g_app.account_ui->settings_proto;
+    const u32 bytes = guild_folders_encode(folders.settings, {group, kUserSettingsPartialMaximumBytes});
+    if ((!bytes && folders.settings.folder_count + folders.settings.position_count) ||
+        !application_user_settings_replace_group(kGuildFoldersSettingsField, {group, bytes})) {
+        log_write(LogLevel::warning, "guild_folders", "encode_failed");
+        restore_server(folders);
+        return GuildFolderEditError::capacity;
+    }
+    folders.edited = true;
     invalidate(folders);
     return GuildFolderEditError::none;
 }
-// The open folders as the shared rule set; the observer animates each change in the rail.
 void animate_folder(void*, u64 folder_row_id, bool open) noexcept {
     guild_rail_scene_folder_toggled(&g_app.guild_rail_scene, folder_row_id, open, clock_monotonic_milliseconds(),
                                     motion_allowed());
@@ -140,28 +124,24 @@ UiFolderOpenSet open_set(ApplicationGuildFolders& folders) noexcept {
 // selected server opens (a folder the user closed again stays closed until the selection changes).
 void follow_selection(ApplicationGuildFolders& folders) noexcept {
     const auto& view = g_app.account_ui->navigation_view;
-    if (folders.followed_guild == view.selected_guild_id)
-        return;
+    if (folders.followed_guild == view.selected_guild_id) return;
     folders.followed_guild = view.selected_guild_id;
-    if (!g_app.preferences.folders_follow_selection || !view.selected_guild_id)
-        return;
+    if (!g_app.preferences.folders_follow_selection || !view.selected_guild_id) return;
     UiFolderOpenSet set = open_set(folders);
     const bool opened =
         ui_folder_open_for_selection(&set, navigation_view_find_guild(view, view.selected_guild_id),
                                      g_app.preferences.folders_close_others, animate_folder, nullptr);
     folders.expanded_count = set.count;
-    if (opened)
-        invalidate(folders);
+    if (opened) invalidate(folders);
 }
-} // namespace
+}
 
 void application_guild_folders_gateway(const GatewayClientEvent& event, ConstSlice<u8> payload) noexcept {
     if (event.kind != GatewayClientEventKind::dispatch ||
         event.dispatch_kind != GatewayClientDispatchKind::guild_folders || payload.count > kGuildFoldersMaximumGroupBytes)
         return;
     auto* folders = owner();
-    if (!folders)
-        return;
+    if (!folders) return;
     if (!payload.count) {
         folders->server.present = false;
     } else if (guild_folders_decode(payload, &folders->server) != GuildFoldersError::none) {
@@ -169,16 +149,14 @@ void application_guild_folders_gateway(const GatewayClientEvent& event, ConstSli
         return;
     }
     // An edit still on its way keeps showing; its echo or failure settles it.
-    if (folders->edited)
-        return;
-    copy_settings(folders->settings, folders->server);
+    if (folders->edited) return;
+    guild_folders_copy(&folders->settings, folders->server);
     invalidate(*folders);
 }
 
 bool application_guild_folders_synchronize(u64 now_ms) noexcept {
     auto* folders = owner();
-    if (!folders)
-        return true;
+    if (!folders) return true;
     bind(*folders);
     follow_selection(*folders);
     bool ok = true;
@@ -201,17 +179,14 @@ u64 application_guild_folders_next_wake() noexcept {
 
 bool application_guild_folders_toggle(u64 folder_row_id) noexcept {
     auto* folders = owner();
-    if (!folders || !guild_folder_row_id(folder_row_id))
-        return false;
+    if (!folders || !guild_folder_row_id(folder_row_id)) return false;
     UiFolderOpenSet set = open_set(*folders);
     bool expanded = false;
-    for (u32 i = 0; i < set.count; ++i)
-        expanded = expanded || set.ids[i] == folder_row_id;
+    for (u32 i = 0; i < set.count; ++i) expanded = expanded || set.ids[i] == folder_row_id;
     const bool done = ui_folder_open_set(&set, folder_row_id, !expanded, g_app.preferences.folders_close_others,
                                          animate_folder, nullptr);
     folders->expanded_count = set.count;
-    if (!done)
-        return false;
+    if (!done) return false;
     invalidate(*folders);
     folders->pending = false;
     return rebuild();
@@ -219,8 +194,7 @@ bool application_guild_folders_toggle(u64 folder_row_id) noexcept {
 
 bool application_guild_folders_close_all() noexcept {
     auto* folders = owner();
-    if (!folders || !folders->expanded_count)
-        return true;
+    if (!folders || !folders->expanded_count) return true;
     UiFolderOpenSet set = open_set(*folders);
     ui_folder_open_close_all(&set, animate_folder, nullptr);
     folders->expanded_count = set.count;
@@ -230,8 +204,7 @@ bool application_guild_folders_close_all() noexcept {
 }
 
 Utf8View application_guild_rail_label(const GuildViewRow& row, const Slice<char>& output) noexcept {
-    if (!g_app.account_ui)
-        return {};
+    if (!g_app.account_ui) return {};
     const auto& state = g_app.account_ui->chat_state;
     if (row.folder_role == GuildFolderRole::header) {
         if (!g_folders || !g_folders->settings.present || row.folder_index >= g_folders->settings.folder_count)
@@ -245,8 +218,7 @@ Utf8View application_guild_rail_label(const GuildViewRow& row, const Slice<char>
         return title.data == output.data ? title : Utf8View{output.data, utf8_copy_truncated(output.data, output.count, title)};
     }
     const auto* guild = chat_state_store_find_guild(state, row.id);
-    if (!guild)
-        return {};
+    if (!guild) return {};
     const Utf8View name = chat_state_store_guild_name(state, *guild);
     return {output.data, utf8_copy_truncated(output.data, output.count, name)};
 }
@@ -259,11 +231,9 @@ u64 application_guild_folders_folder_id(const GuildViewRow& row) noexcept {
 }
 
 bool application_guild_folders_folder(u64 folder_id, ApplicationGuildFolder* output) noexcept {
-    if (!g_folders || !g_folders->settings.present || !g_app.account_ui)
-        return false;
+    if (!g_folders || !g_folders->settings.present || !g_app.account_ui) return false;
     const u32 index = guild_folders_find_folder(g_folders->settings, folder_id);
-    if (index == ~0u)
-        return false;
+    if (index == ~0u) return false;
     const auto& record = g_folders->settings.folders[index];
     reset_value(output);
     output->id = folder_id;
@@ -280,10 +250,8 @@ bool application_guild_folders_folder(u64 folder_id, ApplicationGuildFolder* out
 GuildFolderEditError application_guild_folders_move(GuildFolderItem source, GuildFolderItem target,
                                                     GuildFolderDrop drop) noexcept {
     auto* folders = owner();
-    if (!folders || !online())
-        return GuildFolderEditError::input;
-    if (!editable_layout(*folders))
-        return GuildFolderEditError::capacity;
+    if (!folders || !online()) return GuildFolderEditError::input;
+    if (!editable_layout(*folders)) return GuildFolderEditError::capacity;
     const u64 seed = clock_unix_milliseconds() ^ (static_cast<u64>(clock_monotonic_milliseconds()) << 20) ^ source.id;
     const u64 folder_id = drop == GuildFolderDrop::combine && !target.folder
                               ? guild_folders_new_id(folders->settings, seed)
@@ -293,80 +261,22 @@ GuildFolderEditError application_guild_folders_move(GuildFolderItem source, Guil
 
 GuildFolderEditError application_guild_folders_edit(u64 folder_id, Utf8View name, u32 color, bool has_color) noexcept {
     auto* folders = owner();
-    if (!folders || !online())
-        return GuildFolderEditError::input;
-    if (!editable_layout(*folders))
-        return GuildFolderEditError::capacity;
+    if (!folders || !online()) return GuildFolderEditError::input;
+    if (!editable_layout(*folders)) return GuildFolderEditError::capacity;
     return commit_edit(*folders, guild_folders_edit(&folders->settings, folder_id, name, color, has_color));
 }
 
-bool application_guild_folders_pending(u64 now_ms) noexcept {
-    return g_folders && g_folders->ui == g_app.account_ui && g_folders->dirty && !g_folders->request_id &&
-           online() && now_ms >= g_folders->retry_at_ms;
-}
-
-// The history lanes give ids from next_message_history_request_id, which are never zero.
-bool application_guild_folders_submit(u64 request_id, u64 now_ms) noexcept {
-    if (!application_guild_folders_pending(now_ms))
-        return false;
-    auto& folders = *g_folders;
-    const u32 bytes = guild_folders_encode_settings_patch(folders.settings, {folders.partial, sizeof(folders.partial)});
-    if (!bytes) {
-        log_write(LogLevel::warning, "guild_folders", "encode_failed");
-        restore_server(folders);
-        return false;
+void application_guild_folders_saved(bool saved) noexcept {
+    auto* folders = g_folders;
+    if (!folders || folders->ui != g_app.account_ui || !folders->edited) return;
+    if (!saved) {
+        log_write(LogLevel::warning, "guild_folders", "save_failed");
+        restore_server(*folders);
+        return;
     }
-    AccountSettingsRequest request{};
-    request.operation = AccountSettingsOperation::settings_patch;
-    request.payload = {folders.partial, bytes};
-    const auto admitted = account_module_account_settings(g_app.account.instance, &request, request_id);
-    secure_clear_bytes(folders.partial, bytes);
-    if (!admitted.ok()) {
-        folders.retry_at_ms = now_ms + 500;
-        return false;
-    }
-    folders.dirty = false;
-    folders.request_id = request_id;
-    return true;
-}
-
-bool application_guild_folders_owns_response(u64 request_id) noexcept {
-    return g_folders && request_id && g_folders->request_id == request_id;
-}
-
-bool application_guild_folders_response(const RestClientResponse& response, Utf8View) noexcept {
-    if (!application_guild_folders_owns_response(response.request_id))
-        return false;
-    auto& folders = *g_folders;
-    folders.request_id = 0;
-    if (folders.ui != g_app.account_ui)
-        return true;
-    const bool ok = response.succeeded();
-    if (ok) {
-        folders.attempts = 0;
-        // Later edits are still queued; otherwise the sent layout is current
-        // until the server's USER_SETTINGS_PROTO_UPDATE echo replaces it.
-        if (!folders.dirty) {
-            copy_settings(folders.server, folders.settings);
-            folders.edited = false;
-        }
-        return true;
-    }
-    if (response.transport_ok() && response.rate_limited && response.status_code == 429 &&
-        response.retry_at_ms != 0 && ++folders.attempts < 4) {
-        folders.dirty = true;
-        folders.retry_at_ms = response.retry_at_ms;
-        return true;
-    }
-    log_u64(LogLevel::warning, "guild_folders", "save_failed", response.status_code);
-    restore_server(folders);
-    return true;
-}
-
-u64 application_guild_folders_request_wake() noexcept {
-    if (!g_folders || !g_folders->dirty || g_folders->request_id)
-        return 0;
-    return g_folders->retry_at_ms ? g_folders->retry_at_ms : 1;
+    // The sent layout is current until the server's USER_SETTINGS_PROTO_UPDATE echo replaces it.
+    guild_folders_copy(&folders->server, folders->settings);
+    folders->edited = false;
 }
 
 u32 application_guild_folders_capture(Slice<u8> group, Slice<u64> expanded, u32* expanded_count) noexcept {
@@ -385,23 +295,11 @@ bool application_guild_folders_restore(ConstSlice<u8> group, ConstSlice<u64> exp
     if (!folders || (group.count && guild_folders_decode(group, &folders->server) != GuildFoldersError::none))
         return false;
     folders->server.present = group.count != 0;
-    copy_settings(folders->settings, folders->server);
+    guild_folders_copy(&folders->settings, folders->server);
     folders->expanded_count = minimum<u32>(expanded.count, kGuildFoldersMaximumFolders);
     copy_bytes(folders->expanded, expanded.data, folders->expanded_count * static_cast<u32>(sizeof(u64)));
     invalidate(*folders);
     return true;
 }
 
-void application_guild_folders_release() noexcept {
-    if (!g_folders)
-        return;
-    if (g_app.account_ui && g_app.account_ui->navigation_view.expanded_folders == g_folders->expanded) {
-        g_app.account_ui->navigation_view.guild_folders = nullptr;
-        g_app.account_ui->navigation_view.expanded_folders = nullptr;
-        g_app.account_ui->navigation_view.expanded_folder_count = 0;
-    }
-    pages_release(g_folders);
-    g_folders = nullptr;
 }
-
-} // namespace maicord::app_detail

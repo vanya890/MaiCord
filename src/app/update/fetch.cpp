@@ -53,16 +53,14 @@ TextWriter version_writer(u64 version, Slice<char> output, Utf8View preview_tag)
     if (n != kUpdateStableSequence) { w.add(preview_tag); w.number(n); }
     return w;
 }
-} // namespace
+}
 
 u32 update_version_text(u64 version, const Slice<char>& output) noexcept {
-    if (!output.data) return 0;
     const TextWriter w = version_writer(version, output, utf8_literal("-preview."));
     return w.ok ? w.used : 0;
 }
 
 u32 update_build_version_text(u64 version, Utf8View commit, Slice<char> output) noexcept {
-    if (!output.data || commit.bytes > 12) return 0;
     TextWriter w = version_writer(version, output, utf8_literal("-dev."));
     if (commit.bytes) { w.add("+", 1); w.add(commit); }
     return w.ok ? w.used : 0;
@@ -78,14 +76,13 @@ bool update_repository_valid(Utf8View repository) noexcept {
     for (u32 i = 0; i < slash; ++i) if (!ascii_is_alnum(p[i]) && p[i] != '-') return false;
     const char* name = p + slash + 1;
     const u32 n = repository.bytes - slash - 1;
-    // "." and ".." would change the request path; a second '/' is refused below.
     if (!n || (n == 1 && name[0] == '.') || (n == 2 && name[0] == '.' && name[1] == '.')) return false;
     for (u32 i = 0; i < n; ++i) if (!ascii_is_alnum(name[i]) && name[i] != '-' && name[i] != '_' && name[i] != '.') return false;
     return true;
 }
 
 bool update_public_key_from_hex(Utf8View hex, Slice<u8> output) noexcept {
-    if (!hex.data || hex.bytes != 130 || !output.data || output.count < 65) return false;
+    if (hex.bytes != 130) return false;
     u8 key[65];
     for (u32 i = 0; i < 65; ++i) {
         i32 v[2];
@@ -154,14 +151,10 @@ bool update_asset_location(Utf8View repository, UpdateChannel channel, UpdateAss
         out->host = UpdateHost::github;
         w.add("/", 1); w.add(repository); w.add(utf8_literal("/releases/download/v")); w.add(tag, tag_bytes);
         w.add("/", 1);
-#if defined(_WIN32)
-        w.add(kUpdateArtifactPrefix); w.number(version); w.add(utf8_literal(".zip"));
-#else
         char name[kUpdateArtifactNameCapacity];
         const u32 name_bytes = update_artifact_name(version, {name, sizeof(name)});
         if (!name_bytes) return false;
         w.add(name, name_bytes);
-#endif
     } else {
         out->host = UpdateHost::pages;
         for (u32 i = 0; i < slash; ++i) out->origin[i] = ascii_lower(repository.data[i]);
@@ -169,31 +162,29 @@ bool update_asset_location(Utf8View repository, UpdateChannel channel, UpdateAss
         out->origin_bytes = slash + kPagesSuffix.bytes;
         w.add("/", 1); w.add({repository.data + slash + 1, repository.bytes - slash - 1});
         w.add(kUpdateProtocolDirectory);
-#if !defined(_WIN32)
-        // The Linux manifests and packages sit in their own directory, the AppImage's in a directory of its own below it.
-        const auto linux_directory = [&]() noexcept {
+#if defined(__ANDROID__)
+        const auto system_directory = [&]() noexcept { w.add(kUpdateAndroidDirectory); };
+#elif !defined(_WIN32)
+        const auto system_directory = [&]() noexcept {
             w.add(kUpdateLinuxDirectory);
             if (g_update_flavor == UpdateFlavor::appimage) w.add(utf8_literal("appimage/"));
         };
 #endif
-#if defined(_WIN32)
         if (asset == UpdateAsset::package) {
-            w.add(utf8_literal("preview/")); w.add(kUpdateArtifactPrefix); w.number(version); w.add(utf8_literal(".zip"));
-        } else {
-#else
-        if (asset == UpdateAsset::package) {
-            // A development build's tarball sits beside the Linux preview manifest, as the Windows zip does.
+            // A development build's package sits beside the preview manifest (on Linux and Android, their own).
             char name[kUpdateArtifactNameCapacity];
             const u32 name_bytes = update_artifact_name(version, {name, sizeof(name)});
             if (!name_bytes) return false;
-            linux_directory(); w.add(utf8_literal("preview/")); w.add(name, name_bytes);
-        } else {
+#if !defined(_WIN32)
+            system_directory();
 #endif
+            w.add(utf8_literal("preview/")); w.add(name, name_bytes);
+        } else {
             const bool changelog = asset == UpdateAsset::changelog || asset == UpdateAsset::changelog_signature;
 #if !defined(_WIN32)
-            // The changelog describes versions, not packages: both systems read the same document. A Linux manifest sits
-            // in its own directory, with the same channel layout as the Windows ones.
-            if (!changelog) linux_directory();
+            // The changelog describes versions, not packages: every system reads the same document. A Linux or Android
+            // manifest sits in its own directory, with the same channel layout as the Windows ones.
+            if (!changelog) system_directory();
 #endif
             w.add(channel == UpdateChannel::stable ? utf8_literal("maicord-stable.") : utf8_literal("preview/maicord-preview."));
             w.add(changelog ? utf8_literal("changelog.json") : utf8_literal("manifest.json"));
@@ -204,14 +195,18 @@ bool update_asset_location(Utf8View repository, UpdateChannel channel, UpdateAss
     return w.ok;
 }
 
-#if !defined(_WIN32)
+#if !defined(__ANDROID__)
+// Android's is beside its package reader (android/package.cpp).
 u32 update_artifact_name(u64 version, Slice<char> output) noexcept {
-    const u64 sequence = version % 1000, base = version / 1000;
-    if (!sequence || base / 1000000 >= 1000) return 0;
     char name[kUpdateArtifactNameCapacity];
     u32 used = 0;
     const auto add = [&](Utf8View text) noexcept { copy_bytes(name + used, text.data, text.bytes); used += text.bytes; };
     const auto number = [&](u64 value) noexcept { used += decimal_write(name + used, value); };
+#if defined(_WIN32)
+    add(kUpdateArtifactPrefix); number(version); add(utf8_literal(".zip"));
+#else
+    const u64 sequence = version % 1000, base = version / 1000;
+    if (!sequence || base / 1000000 >= 1000) return 0;
     const bool image = g_update_flavor == UpdateFlavor::appimage;
     add(utf8_literal("maicord-"));
     if (image) { name[0] = 'M'; name[3] = 'C'; } // MaiCord-, where the tarball's is maicord-
@@ -221,6 +216,7 @@ u32 update_artifact_name(u64 version, Slice<char> output) noexcept {
     add(utf8_literal("-x86_64"));
     if (image) add(utf8_literal(".AppImage"));
     else add(utf8_literal(".tar.gz"));
+#endif
     if (!output.data || used > output.count) return 0;
     copy_bytes(output.data, name, used);
     return used;
@@ -368,4 +364,4 @@ void update_schedule_retarget(UpdateSchedule* s, u64 interval, u32 random) noexc
     if (s->checked_unix) s->next_unix = update_next_check(s->checked_unix, s->failures, s->retry_at_unix, random, interval);
 }
 
-} // namespace maicord
+}

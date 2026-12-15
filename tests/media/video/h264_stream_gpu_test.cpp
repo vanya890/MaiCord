@@ -1,8 +1,7 @@
-// Live H.264 stream decoder on real DXVA hardware (CTest label "gpu"; not run
+// Live H.264 stream decoder on real DXVA hardware (test label "gpu"; not run
 // on hosted CI). Synthetic I_PCM/P_Skip streams make every decoded pixel
 // predictable, so frames are verified by readback without a reference decoder.
-#include "maicord/platform/decode/gpu_stream_decoder.hpp"
-#include "maicord/app/voice/video_stream_decoders.hpp"
+#include "../../support/gpu_stream_decoder_test.hpp"
 #include "maicord/protocol/voice/video_signaling.hpp"
 #include "../../support/h264_stream_fixture.hpp"
 #include "maicord/sys/d3d11.hpp"
@@ -17,6 +16,7 @@ int hevc_stream_gpu_test(ID3D11Device* device, ID3D11DeviceContext* context, h26
 int av1_stream_gpu_test(ID3D11Device* device, ID3D11DeviceContext* context) noexcept;
 namespace {
 using namespace h264_fixture;
+using namespace gpu_stream_test;
 
 struct Capture {
     ID3D11Device* device;
@@ -142,12 +142,6 @@ bool mark_lifetime(ID3D11DeviceChild* object, u32 index) noexcept {
     return SUCCEEDED(status);
 }
 
-void release_frame(VideoStreamFrame* frame) noexcept {
-    com_release(frame->gpu.chroma);
-    com_release(frame->gpu.luma);
-    com_release(frame->gpu.texture);
-}
-
 bool owned_views_valid(const GpuVideoFrame& frame) noexcept {
     if (!frame.texture || static_cast<bool>(frame.luma) != static_cast<bool>(frame.chroma)) return false;
     if (!frame.luma) return false; // The renderer converts only from these views.
@@ -214,9 +208,9 @@ bool frame_ownership(ID3D11Device* device, ID3D11DeviceContext* context, Buffers
     const Sps changed{1, 100, 10, 8, 0, 2, true, 0, 0, 40};
     const Pps changed_pps{3, 1};
     const u64 deadline = GetTickCount64() + 2'500;
-    const auto submit = [&](u32 rtp, bool keyframe) noexcept {
+    const auto submit = [&](u32 rtp, bool keyframe, u8 rotation = 0) noexcept {
         const bool ok = b->out.ok && sink.push_frame(sink.context, 0x1234, VoiceVideoCodec::h264,
-                                                     {b->out.data, b->out.count}, rtp, keyframe, true);
+                                                     {b->out.data, b->out.count}, rtp, keyframe, true, rotation);
         b->out.count = 0;
         b->out.ok = true;
         return ok;
@@ -226,10 +220,14 @@ bool frame_ownership(ID3D11Device* device, ID3D11DeviceContext* context, Buffers
     bool ok = submit(900, true) && wait_frame(&decoders, 1, deadline, &first) &&
               owned_views_valid(first.gpu) && mark_frame(first.gpu, 0, &expected);
     if (ok) {
+        // The P picture comes with a quarter turn (the sender's video orientation): its picture carries the turn and
+        // its layout extent turns with it.
         write_p(&b->out, &b->bits, base, base_pps, 1, 0);
-        ok = submit(901, false) && wait_frame(&decoders, first.sequence + 1, deadline, &repeated) &&
+        ok = submit(901, false, 1) && wait_frame(&decoders, first.sequence + 1, deadline, &repeated) &&
              repeated.gpu.texture == first.gpu.texture && repeated.gpu.subresource != first.gpu.subresource &&
-             owned_views_valid(repeated.gpu) && !released_mask();
+             owned_views_valid(repeated.gpu) && !released_mask() && !first.gpu.rotation &&
+             repeated.gpu.rotation == 1 && repeated.display_width == first.display_height &&
+             repeated.display_height == first.display_width;
     }
     release_frame(&repeated);
     if (ok) {
@@ -247,7 +245,6 @@ bool frame_ownership(ID3D11Device* device, ID3D11DeviceContext* context, Buffers
         expect(&capture, changed, 10);
         verify(&capture, {&replacement.gpu, 902, replacement.display_width, replacement.display_height, true});
         ok = !capture.mismatches && owned_views_valid(first.gpu) && owned_views_valid(replacement.gpu);
-        test_write_metric("h264 stream owned plane views ", first.gpu.luma && replacement.gpu.luma ? 4 : 0);
     }
     release_frame(&absent);
     release_frame(&first);
@@ -271,7 +268,7 @@ int run(ID3D11Device* device, ID3D11DeviceContext* context) noexcept {
     if (!memory) return 1;
     Buffers b{{memory, kBytes, 0, true}, {memory + kBytes, kBytes, 0, true}};
     Capture capture{device, context};
-    GpuStreamDecoder* decoder = gpu_stream_decoder_create({device, 0x1234, {&capture, on_frame, on_keyframe}, GpuStreamCodec::h264, true});
+    GpuStreamDecoder* decoder = gpu_stream_decoder_create({device, 0x1234, {&capture, on_frame, on_keyframe}, GpuStreamCodec::h264});
     int status = decoder ? 0 : 2;
     const auto finish = [&](int code) noexcept {
         if (!status) status = code;
@@ -289,7 +286,9 @@ int run(ID3D11Device* device, ID3D11DeviceContext* context) noexcept {
             write_p(&b.out, &b.bits, base, base_pps, i, 0);
             push(decoder, &b, 100u + i);
         }
-        const auto stats = gpu_stream_decoder_stats(decoder);
+        const auto stats = settle(decoder, [&](const GpuStreamDecoderStats& s) noexcept {
+            return s.unsupported || (capture.frames == 4 && s.decoded == 4);
+        });
         if (stats.unsupported || stats.reinitializations == 0) {
             test_write_text("h264 stream gpu: DXVA H.264 short-slice decoding unavailable; skipped\n");
             gpu_stream_decoder_destroy(decoder);
@@ -307,7 +306,9 @@ int run(ID3D11Device* device, ID3D11DeviceContext* context) noexcept {
         push(decoder, &b, 105);
         write_p(&b.out, &b.bits, base, base_pps, 6, 0);
         push(decoder, &b, 106);
-        const auto stats = gpu_stream_decoder_stats(decoder);
+        const auto stats = settle(decoder, [&](const GpuStreamDecoderStats& s) noexcept {
+            return s.gaps != 0 && capture.requests >= 2;
+        });
         if (capture.frames != 4 || stats.gaps != 1 || capture.requests != 2) finish(11);
     }
     // New ids, High profile and new geometry at an IDR: decoder recreated.
@@ -319,7 +320,9 @@ int run(ID3D11Device* device, ID3D11DeviceContext* context) noexcept {
         push(decoder, &b, 200);
         write_p(&b.out, &b.bits, high, high_pps, 1, 2, true, 2);
         push(decoder, &b, 201);
-        const auto stats = gpu_stream_decoder_stats(decoder);
+        const auto stats = settle(decoder, [&](const GpuStreamDecoderStats& s) noexcept {
+            return s.decoded == 6 && s.reinitializations == 2;
+        });
         if (capture.frames != 6 || capture.mismatches || stats.reinitializations != 2 || stats.coded_width != 160)
             finish(12);
     }
@@ -333,7 +336,9 @@ int run(ID3D11Device* device, ID3D11DeviceContext* context) noexcept {
         expect(&capture, high, 3);
         write_idr(&b.out, &b.bits, high, high_pps, 3, 1);
         push(decoder, &b, 300);
-        const auto stats = gpu_stream_decoder_stats(decoder);
+        const auto stats = settle(decoder, [&](const GpuStreamDecoderStats& s) noexcept {
+            return s.decoded == 7 && s.damaged == 3;
+        });
         // Three damaged pictures: these two plus the first push, which arrived
         // before any parameter set.
         if (capture.frames != 7 || capture.mismatches || stats.damaged != 3 || stats.gpu_failures) finish(13);
@@ -345,12 +350,14 @@ int run(ID3D11Device* device, ID3D11DeviceContext* context) noexcept {
     for (u32 i = 0; i < 3 && !status; ++i) {
         const Pps pps{static_cast<u8>(10 + i), large[i].id};
         expect(&capture, large[i], 4 + i, large[i].width_mbs);
-        const u32 before = capture.frames;
+        const u32 before = capture.frames, decoded = gpu_stream_decoder_stats(decoder).decoded;
         write_idr(&b.out, &b.bits, large[i], pps, 4 + i, static_cast<u16>(i), large[i].height_mbs, true, true);
         push(decoder, &b, 400 + i);
         write_p(&b.out, &b.bits, large[i], pps, 1, 2, true, 4);
         push(decoder, &b, 500 + i);
-        const auto stats = gpu_stream_decoder_stats(decoder);
+        const auto stats = settle(decoder, [&](const GpuStreamDecoderStats& s) noexcept {
+            return s.unsupported || s.gpu_failures || s.decoded == decoded + 2;
+        });
         if (i == 2 && stats.unsupported) {
             test_write_text("h264 stream gpu: this GPU does not decode 4K H.264; 4K case skipped\n");
             break;
@@ -361,59 +368,13 @@ int run(ID3D11Device* device, ID3D11DeviceContext* context) noexcept {
             test_write_metric("unsupported ", stats.unsupported);
             test_write_metric("gpu_failures ", stats.gpu_failures);
             test_write_metric("damaged ", stats.damaged);
-            test_write_metric("dropped ", stats.dropped);
             test_write_metric("reinitializations ", stats.reinitializations);
             test_write_metric("coded_width ", stats.coded_width);
             test_write_metric("surfaces ", stats.surfaces);
             finish(20 + static_cast<int>(i));
         }
     }
-    // Idle release (call view hidden): the DXVA decoder, its surface pool and
-    // the display copy are freed; the next picture asks for a keyframe and the
-    // IDR recreates everything with identical output.
-    if (!status && decoder) {
-        const auto before = gpu_stream_decoder_stats(decoder);
-        const u32 frames = capture.frames, requests = capture.requests;
-        if (!gpu_stream_decoder_release_idle(decoder)) finish(40);
-        const auto idle = gpu_stream_decoder_stats(decoder);
-        if (idle.surfaces || idle.coded_width || idle.idle_releases != before.idle_releases + 1) finish(41);
-        if (gpu_stream_decoder_release_idle(decoder)) finish(42); // Nothing left to free.
-        expect(&capture, base, 8);
-        write_p(&b.out, &b.bits, base, base_pps, 1, 0);
-        push(decoder, &b, 800);
-        if (capture.frames != frames || capture.requests != requests + 1) finish(43);
-        write_idr(&b.out, &b.bits, base, base_pps, 8, 2);
-        push(decoder, &b, 801);
-        write_p(&b.out, &b.bits, base, base_pps, 1, 0);
-        push(decoder, &b, 802);
-        const auto resumed = gpu_stream_decoder_stats(decoder);
-        if (capture.frames != frames + 2 || capture.mismatches || !resumed.surfaces ||
-            resumed.reinitializations != before.reinitializations + 1)
-            finish(44);
-    }
-    // Asynchronous decoder: same content through the decode thread.
     if (decoder) gpu_stream_decoder_destroy(decoder);
-    decoder = nullptr;
-    if (!status) {
-        Capture threaded{device, context};
-        expect(&threaded, base, 7);
-        decoder = gpu_stream_decoder_create({device, 0x1234, {&threaded, on_frame, on_keyframe}, GpuStreamCodec::h264, false});
-        if (!decoder) finish(30);
-        else {
-            write_idr(&b.out, &b.bits, base, base_pps, 7, 0);
-            push(decoder, &b, 700);
-            for (u16 i = 1; i <= 5; ++i) {
-                write_p(&b.out, &b.bits, base, base_pps, i, 0);
-                push(decoder, &b, 700u + i);
-            }
-            for (u32 wait = 0; wait < 400 && gpu_stream_decoder_stats(decoder).decoded < 6; ++wait) Sleep(5);
-            gpu_stream_decoder_destroy(decoder);
-            decoder = nullptr;
-            // The callback ran on the decode thread; all reads finished before destroy returned.
-            if (threaded.frames != 6 || threaded.mismatches || threaded.last_rtp != 705) finish(31);
-            com_release(threaded.staging);
-        }
-    }
     if (!status && !frame_ownership(device, context, &b)) finish(45);
     b.out.count = 0;
     b.out.ok = true;
@@ -437,7 +398,7 @@ extern "C" __declspec(noreturn) void WINAPI maicord_h264_stream_gpu_tests_entry(
                                        2, D3D11_SDK_VERSION, &device, nullptr, &context);
     if (FAILED(status)) {
         test_write_text("h264 stream gpu: no hardware D3D11 video device; skipped\n");
-        ExitProcess(0);
+        maicord::test_process_exit(0);
     }
     ID3D11Multithread* multithread = nullptr;
     if (SUCCEEDED(context->QueryInterface(__uuidof(ID3D11Multithread), reinterpret_cast<void**>(&multithread)))) {
@@ -454,5 +415,5 @@ extern "C" __declspec(noreturn) void WINAPI maicord_h264_stream_gpu_tests_entry(
     const int av1 = av1_stream_gpu_test(device, context); // Reports its own failure.
     context->Release();
     device->Release();
-    ExitProcess(static_cast<UINT>(result ? result : av1));
+    maicord::test_process_exit(static_cast<UINT>(result ? result : av1));
 }

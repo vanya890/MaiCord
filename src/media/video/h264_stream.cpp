@@ -38,8 +38,7 @@ bool pps_matches(const H264StreamPps& slot, u8 id) noexcept { return slot.id == 
 // h264_reference_plan keeps at most 16 references, each on a surface below 32.
 inline u32 reference_mask(const H264ReferenceState& references) noexcept {
     u32 mask = 0;
-    for (u32 i = 0; i < references.count; ++i)
-        mask |= 1u << references.pictures[i].surface;
+    for (u32 i = 0; i < references.count; ++i) mask |= 1u << references.pictures[i].surface;
     return mask;
 }
 
@@ -69,12 +68,10 @@ MAICORD_HASWELL u32 h264_annexb_zeros(const u8* data, u32 from, u32 count) noexc
         const __m256i found = _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_or_si256(load(0), load(1)), zero),
                                                _mm256_cmpeq_epi8(_mm256_min_epu8(third, one), third));
         const u32 mask = static_cast<u32>(_mm256_movemask_epi8(found));
-        if (mask)
-            return j + static_cast<u32>(__builtin_ctz(mask));
+        if (mask) return j + static_cast<u32>(__builtin_ctz(mask));
     }
     for (; j + 2 < count; ++j)
-        if (!data[j] && !data[j + 1] && data[j + 2] <= 1)
-            return j;
+        if (!data[j] && !data[j + 1] && data[j + 2] <= 1) return j;
     return count;
 }
 
@@ -204,7 +201,7 @@ H264ScanStatus h264_stream_scan(H264ParameterSets* sets, H264StreamScanner* scan
     };
     const auto result = [&]() noexcept { return damaged ? H264ScanStatus::damaged : H264ScanStatus::picture; };
     for (;;) {
-        H264Nal nal{};
+        H264Nal nal;
         if (scanner->has_pending) {
             nal = scanner->pending;
             scanner->has_pending = false;
@@ -310,11 +307,6 @@ void h264_stream_reset(H264StreamState* state) noexcept {
     state->output_started = false;
 }
 
-void h264_stream_lost(H264StreamState* state) noexcept {
-    h264_stream_reset(state);
-    ++state->dropped;
-}
-
 H264StreamAction h264_stream_prepare(H264StreamState* state, const H264StreamPicture& picture,
                                      H264StreamDecode* decode) noexcept {
     // Callers read *decode only after a decode action; it is built in place: each field below, the plan by
@@ -327,7 +319,7 @@ H264StreamAction h264_stream_prepare(H264StreamState* state, const H264StreamPic
     if (first.idr) {
         if (!stream_supported(sps)) {
             state->unsupported = true;
-            h264_stream_lost(state);
+            h264_stream_reset(state);
             return H264StreamAction::unsupported;
         }
         const u32 limit = sps.restriction ? sps.max_reorder : kH264StreamAdaptiveReorder;
@@ -337,12 +329,9 @@ H264StreamAction h264_stream_prepare(H264StreamState* state, const H264StreamPic
                             sps.coded_height != state->sps.coded_height ||
                             next.surfaces_needed > state->surfaces;
     } else {
-        if (state->waiting || !state->active) {
-            ++state->dropped;
-            return H264StreamAction::request_keyframe;
-        }
+        if (state->waiting || !state->active) return H264StreamAction::request_keyframe;
         if (!h264_sps_decode_compatible(state->sps, sps)) {
-            h264_stream_lost(state);
+            h264_stream_reset(state);
             return H264StreamAction::request_keyframe;
         }
         const u32 modulus = 1u << sps.frame_num_bits;
@@ -352,7 +341,7 @@ H264StreamAction h264_stream_prepare(H264StreamState* state, const H264StreamPic
             // "non-existing" frames would show corrupt motion until the next
             // IDR anyway, so freeze on the last good frame and ask for one.
             ++state->gaps;
-            h264_stream_lost(state);
+            h264_stream_reset(state);
             return H264StreamAction::request_keyframe;
         }
         next.surfaces_needed = state->surfaces;
@@ -365,18 +354,15 @@ H264StreamAction h264_stream_prepare(H264StreamState* state, const H264StreamPic
     if (next.reinitialize) {
         const H264OutputQueue drained{}; // Drained before new surfaces replace theirs.
         surface = h264_free_surface(drained, busy, capacity);
-    } else
-        surface = h264_free_surface(state->output, busy, capacity);
+    } else surface = h264_free_surface(state->output, busy, capacity);
     if (surface == 255) {
         h264_stream_reset(state);
         return H264StreamAction::request_keyframe;
     }
     const H264Error error = h264_reference_plan(state->references, sps, first, surface, &next.plan);
     if (error != H264Error::none) {
-        if (first.idr) {
-            ++state->damaged;
-            h264_stream_reset(state);
-        } else h264_stream_lost(state);
+        if (first.idr) ++state->damaged;
+        h264_stream_reset(state);
         return H264StreamAction::request_keyframe;
     }
     if (reset && state->output.count) {
@@ -426,7 +412,7 @@ void h264_stream_commit(H264StreamState* state, const H264StreamPicture& picture
 bool h264_stream_pop(H264StreamState* state, H264StreamOutput* output) noexcept {
     while (state->output.count) {
         if (!state->drain && state->output.count <= state->reorder) return false;
-        H264Output picture{};
+        H264Output picture;
         state->output.leased = 255;
         if (!h264_output_pop(&state->output, &picture)) break;
         state->output.leased = 255;

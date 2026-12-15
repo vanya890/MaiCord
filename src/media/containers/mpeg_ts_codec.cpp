@@ -23,12 +23,13 @@ MpegTsError mpeg_ts_aac_frame(ConstSlice<u8> input, MpegTsAacFrame* output) noex
     value.bytes = ((p[3] & 3) << 11) | (p[4] << 3) | (p[5] >> 5);
     if (value.bytes <= 7 || value.bytes > input.count) return E::malformed;
     const u8 frequency = (p[2] >> 2) & 15;
-    value.channels = static_cast<u8>(((p[2] & 1) << 2) | (p[3] >> 6));
+    const u8 channels = static_cast<u8>(((p[2] & 1) << 2) | (p[3] >> 6));
     value.configuration[0] = static_cast<u8>(16 | (frequency >> 1));
-    value.configuration[1] = static_cast<u8>((frequency << 7) | (value.channels << 3));
+    value.configuration[1] = static_cast<u8>((frequency << 7) | (channels << 3));
     AacConfiguration decoded{};
     if (frequency >= 13 || !aac_configuration_decode({value.configuration,2},&decoded)) return E::unsupported;
-    value.sample_rate = decoded.sample_rate;
+    value.sample_rate = decoded.sample_rate; value.channels = decoded.channels;
+    value.frames_per_packet = decoded.frames_per_packet;
     value.payload = {p+7,value.bytes-7}; *output = value; return E::none;
 }
 MpegTsError packed_aac_segment(ConstSlice<u8> input, PackedAudioSegment* output) noexcept {
@@ -105,8 +106,7 @@ MpegTsError mpeg_ts_avc_configuration(ConstSlice<u8> input, MpegTsAvcConfigurati
 MpegTsError mpeg_ts_avc_sample(ConstSlice<u8> input, Slice<u8> scratch, u32* output) noexcept {
     // The segment store converts in place: the input lies at least 512 bytes after the scratch and stays ahead of it
     // (mpeg_ts_segment_store.cpp video_units).
-    if (!input_valid(input) || !scratch.count)
-        return E::invalid_input;
+    if (!input_valid(input) || !scratch.count) return E::invalid_input;
     H264AnnexBCursor cursor{input,0}; u32 used=0; bool picture=false;
     for (u32 count=0;;++count) {
         const auto nal=h264_annexb_next(&cursor);

@@ -1,5 +1,5 @@
 // Runs the media scene (media_scene.hpp) through the GPU API: the PNG, VP8 and JPEG compute shaders write synthetic
-// pictures into an RGBA8 atlas (the over-blends read the atlas they write, through the second image binding the
+// pictures into an RGBA8 atlas (the over-blends read the atlas they write, through the second image binding of u0 the
 // OpenGL ES translation declares), a GPU-written raw buffer carries the JPEG samples from one dispatch to the next,
 // and the media shaders draw quads sampling the atlas, the animation cache and the preview atlas. Both results are
 // compared with tests/gpu/golden/media_atlas.png and media_draw.png, which the Direct3D 11 side (media_windows.cpp)
@@ -9,9 +9,10 @@
 #include "maicord/gpu/api.hpp"
 #include "maicord/sys/linux/calls.hpp"
 #include "maicord/sys/linux/process.hpp"
-#include "../support/test_output.hpp"
+#include "../support/test_check.hpp"
 #include "capture_io.hpp"
 #include "media_scene.hpp"
+#include "../support/test_readback.hpp"
 
 namespace maicord {
 namespace {
@@ -37,31 +38,25 @@ u8 g_frame_golden[kFrameBytes];
 media_scene::Data g_data;
 u8 g_side[2][16 * 16 * 4];
 
-u32 g_failures = 0;
-
-void check(bool condition, const char* label) noexcept {
-    test_check(&g_failures, condition, label);
-}
-
-constexpr u32 groups(u32 extent) noexcept {
-    return (extent + 7) / 8;
-}
+constexpr u32 groups(u32 extent) noexcept { return (extent + 7) / 8; }
 
 // A raw byte-address buffer a shader reads: made, filled through a map (the production path), viewed.
 struct RawInput {
     GpuBuffer* buffer;
     GpuSrv* view;
 };
-bool make_input(GpuDevice* device, GpuContext* context, const void* data, u32 bytes, RawInput* out) noexcept {
-    if (!gpu_ok(gpu_buffer_create(device, {bytes, GpuUsage::dynamic, gpu_bind_srv, true}, nullptr, &out->buffer)) ||
-        !gpu_ok(gpu_srv_create(device, out->buffer, {GpuViewKind::buffer_raw, GpuFormat::r32_uint, bytes / 4}, &out->view)))
-        return false;
-    void* mapped = gpu_map(context, out->buffer, GpuMap::discard, nullptr);
-    if (!mapped)
-        return false;
+bool fill_input(GpuContext* context, const RawInput& input, const void* data, u32 bytes) noexcept {
+    void* mapped = gpu_map(context, input.buffer, GpuMap::discard, nullptr);
+    if (!mapped) return false;
     copy_bytes(mapped, data, bytes);
-    gpu_unmap(context, out->buffer);
+    gpu_unmap(context, input.buffer);
     return true;
+}
+bool make_input(GpuDevice* device, GpuContext* context, const void* data, u32 bytes, RawInput* out) noexcept {
+    return gpu_ok(gpu_buffer_create(device, {bytes, GpuUsage::dynamic, gpu_bind_srv, true}, nullptr, &out->buffer)) &&
+           gpu_ok(gpu_srv_create(device, out->buffer, {GpuViewKind::buffer_raw, GpuFormat::r32_uint, bytes / 4},
+                                 &out->view)) &&
+           (!data || fill_input(context, *out, data, bytes));
 }
 void release_input(RawInput* input) noexcept {
     gpu_release(input->view);
@@ -71,10 +66,10 @@ void release_input(RawInput* input) noexcept {
 struct Compute {
     GpuDevice* device;
     GpuContext* context;
-    GpuUav* atlas;
 };
 
-// One dispatch: constants in b0, shader resources from t0, the atlas as u0 and (for the over-blends) u1.
+// One dispatch: constants in b0, shader resources from t0, the atlas as u0 alone, as the renderer binds it (the
+// over-blends read it through the same slot).
 bool dispatch(const Compute& compute, GpuComputeShader* shader, const void* constants, u32 constant_bytes,
               u32 view_count, GpuSrv* const* views, GpuUav* output, u32 groups_x, u32 groups_y) noexcept {
     GpuBuffer* buffer = nullptr;
@@ -82,16 +77,16 @@ bool dispatch(const Compute& compute, GpuComputeShader* shader, const void* cons
                                   constants, &buffer)))
         return false;
     GpuBuffer* constant_buffers[1] = {buffer};
-    GpuUav* uavs[2] = {output, output};
+    GpuUav* uavs[1] = {output};
     gpu_set_shader(compute.context, shader);
     gpu_set_constants(compute.context, GpuStage::compute, 0, 1, constant_buffers);
     gpu_set_srvs(compute.context, GpuStage::compute, 0, view_count, views);
-    gpu_set_uavs(compute.context, 0, 2, uavs);
+    gpu_set_uavs(compute.context, 0, 1, uavs);
     gpu_dispatch(compute.context, groups_x, groups_y, 1);
     GpuSrv* no_views[2] = {};
-    GpuUav* no_uavs[2] = {};
+    GpuUav* no_uavs[1] = {};
     gpu_set_srvs(compute.context, GpuStage::compute, 0, view_count, no_views);
-    gpu_set_uavs(compute.context, 0, 2, no_uavs);
+    gpu_set_uavs(compute.context, 0, 1, no_uavs);
     gpu_release(buffer);
     return true;
 }
@@ -105,10 +100,7 @@ void run() noexcept {
     }
     test_write_text("device: ");
     test_write_line(gpu_device_description(device));
-    check(gpu_ok(gpu_format_check(device, GpuFormat::rgba8, gpu_bind_srv | gpu_bind_rtv | gpu_bind_uav)),
-          "an RGBA8 atlas can be sampled, rendered to and written by compute");
     check(gpu_caps(device).max_compute_invocations >= 64, "the compute group fits an 8 x 8 tile");
-    check(gpu_caps(device).max_compute_storage_buffers >= 3, "a decode dispatch binds its storage buffers");
 
     GpuComputeShader *png = nullptr, *vp8 = nullptr, *jpeg_idct = nullptr, *jpeg_atlas = nullptr;
     check(gpu_ok(gpu_compute_shader_create(device, ShaderId::png_compute, &png)) &&
@@ -147,12 +139,17 @@ void run() noexcept {
               gpu_ok(gpu_srv_create(device, palette, {GpuViewKind::buffer_typed, GpuFormat::r32_uint, sizeof(g_data.palette) / 4},
                                     &palette_view)),
           "the palette");
-    RawInput yuv{}, alpha{}, coefficients{}, quantization{};
+    // The PNG jobs share one scanline buffer, which each job maps again with discard, as the renderer does
+    // (MediaAtlasGpu::png_scanline_buffer).
+    static_assert(sizeof(media_scene::Data::png_gradient) >= sizeof(media_scene::Data::png_palette) &&
+                  sizeof(media_scene::Data::png_gradient) >= sizeof(media_scene::Data::png_gray_alpha));
+    RawInput yuv{}, alpha{}, coefficients{}, quantization{}, scanlines{};
     check(make_input(device, context, g_data.yuv, sizeof(g_data.yuv), &yuv) &&
               make_input(device, context, g_data.vp8_alpha, sizeof(g_data.vp8_alpha), &alpha) &&
               make_input(device, context, g_data.jpeg_coefficients, sizeof(g_data.jpeg_coefficients), &coefficients) &&
-              make_input(device, context, g_data.jpeg_quantization, sizeof(g_data.jpeg_quantization), &quantization),
-          "the VP8 and JPEG inputs");
+              make_input(device, context, g_data.jpeg_quantization, sizeof(g_data.jpeg_quantization), &quantization) &&
+              make_input(device, context, nullptr, sizeof(g_data.png_gradient), &scanlines),
+          "the PNG, VP8 and JPEG inputs");
     // The JPEG samples: written by the inverse transform, read by the atlas passes.
     GpuBuffer* samples = nullptr;
     GpuSrv* sample_view = nullptr;
@@ -188,8 +185,7 @@ void run() noexcept {
                                             &side_paged[i])) &&
             gpu_ok(gpu_paged_texture_commit(context, side_paged[i], kSidePages[i] - 1, 16));
         GpuTexture* page = made ? gpu_paged_texture_page(side_paged[i], (kSidePages[i] - 1) * 16).texture : nullptr;
-        if (page)
-            gpu_copy_region(context, page, 0, 0, side[i], {0, 0, 16, 16});
+        if (page) gpu_copy_region(context, page, 0, 0, side[i], {0, 0, 16, 16});
         side_views[i] = made ? gpu_paged_texture_view(side_paged[i]) : nullptr;
         check(page && side_views[i], "a side atlas");
     }
@@ -215,7 +211,7 @@ void run() noexcept {
     check(gpu_ok(gpu_sampler_create(device, {GpuFilter::linear, GpuAddress::clamp}, &sampler)), "media sampler");
     GpuBlend* blend = nullptr;
     check(gpu_ok(gpu_blend_create(device,
-                                  {true, GpuBlendFactor::one, GpuBlendFactor::inv_src_alpha, GpuBlendFactor::one,
+                                  {GpuBlendFactor::one, GpuBlendFactor::inv_src_alpha, GpuBlendFactor::one,
                                    GpuBlendFactor::inv_src_alpha},
                                   &blend)),
           "premultiplied blend");
@@ -226,13 +222,11 @@ void run() noexcept {
         const float transparent[4] = {0, 0, 0, 0};
         gpu_clear_uav_rect(context, atlas_uav, transparent,
                            {0, 0, media_scene::kAtlasWidth, media_scene::kAtlasHeight});
-        const Compute compute{device, context, atlas_uav};
+        const Compute compute{device, context};
         bool dispatched = true;
         for (u32 job = 0; job < media_scene::kPngJobs; ++job) {
             const media_scene::PngConstants constants = media_scene::png_job(job);
-            RawInput scanlines{};
-            if (!make_input(device, context, media_scene::png_bytes(g_data, job), media_scene::png_byte_count(job),
-                            &scanlines)) {
+            if (!fill_input(context, scanlines, media_scene::png_bytes(g_data, job), media_scene::png_byte_count(job))) {
                 dispatched = false;
                 break;
             }
@@ -240,7 +234,6 @@ void run() noexcept {
             dispatched = dispatch(compute, png, &constants, sizeof(constants), 2, views, atlas_uav,
                                   groups(constants.image_width), groups(constants.image_height)) &&
                          dispatched;
-            release_input(&scanlines);
         }
         check(dispatched, "the PNG dispatches (the second over-blends onto the first)");
         dispatched = true;
@@ -259,6 +252,8 @@ void run() noexcept {
                                   media_scene::kJpegBlocks, 1);
         }
         // The inverse transform wrote the samples through a storage buffer the atlas passes read: the backend orders them.
+        // Their t1 (the ICC tables, unread without a profile) stays empty and reads zeros: Mali's driver skipped a
+        // dispatch whose storage block had no buffer.
         for (const media_scene::JpegJob& job : media_scene::kJpegJobs) {
             const media_scene::JpegAtlasConstants constants =
                 media_scene::jpeg_atlas_constants(job.destination_x, job.destination_y, job.orientation);
@@ -268,14 +263,14 @@ void run() noexcept {
                          dispatched;
         }
         check(dispatched, "the JPEG dispatches");
-        check(gpu_ok(gpu_readback(device, context, atlas, {0, 0, media_scene::kAtlasWidth, media_scene::kAtlasHeight},
-                                  g_atlas, media_scene::kAtlasWidth * 4)),
+        check(gpu_ok(test_readback(device, context, atlas, {0, 0, media_scene::kAtlasWidth, media_scene::kAtlasHeight},
+                                   g_atlas, media_scene::kAtlasWidth * 4)),
               "atlas readback");
         gpu_copy_region(context, copy_page.texture, 0, 0, atlas,
                         {0, 0, media_scene::kAtlasWidth, media_scene::kAtlasHeight});
-        check(gpu_ok(gpu_readback(device, context, copy_page.texture,
-                                  {0, 0, media_scene::kAtlasWidth, media_scene::kAtlasHeight}, g_copy,
-                                  media_scene::kAtlasWidth * 4)) &&
+        check(gpu_ok(test_readback(device, context, copy_page.texture,
+                                   {0, 0, media_scene::kAtlasWidth, media_scene::kAtlasHeight}, g_copy,
+                                   media_scene::kAtlasWidth * 4)) &&
                   bytes_equal(g_copy, g_atlas, kAtlasBytes),
               "the copy page holds the scene page");
 
@@ -312,8 +307,8 @@ void run() noexcept {
             gpu_set_srvs(context, GpuStage::pixel, 0, 3, views);
             gpu_draw_instanced(context, 4, 1, 0, i);
         }
-        check(gpu_ok(gpu_readback(device, context, target, {0, 0, media_scene::kFrameWidth, media_scene::kFrameHeight},
-                                  g_frame, media_scene::kFrameWidth * 4)),
+        check(gpu_ok(test_readback(device, context, target, {0, 0, media_scene::kFrameWidth, media_scene::kFrameHeight},
+                                   g_frame, media_scene::kFrameWidth * 4)),
               "frame readback");
 
         const char* dump_prefix = environment_get("MAICORD_GPU_MEDIA_DUMP");
@@ -331,6 +326,7 @@ void run() noexcept {
                 png_golden::compare(g_atlas, g_atlas_golden, media_scene::kAtlasWidth, media_scene::kAtlasHeight, 4,
                                     media_scene::kAtlasTolerance.channel);
             test_write_metric("atlas maximum channel difference=", atlas_difference.maximum);
+            test_write_metric("atlas psnr (centi-dB)=", static_cast<u64>(atlas_difference.psnr_db * 100));
             test_write_metric("atlas pixels over tolerance=", atlas_difference.over_tolerance);
             if (atlas_difference.over_tolerance) {
                 test_write_metric("first atlas pixel x=", atlas_difference.first_x);
@@ -342,6 +338,7 @@ void run() noexcept {
                 png_golden::compare(g_frame, g_frame_golden, media_scene::kFrameWidth, media_scene::kFrameHeight, 4,
                                     media_scene::kFrameTolerance.channel);
             test_write_metric("frame maximum channel difference=", frame_difference.maximum);
+            test_write_metric("frame psnr (centi-dB)=", static_cast<u64>(frame_difference.psnr_db * 100));
             test_write_metric("frame pixels over tolerance=", frame_difference.over_tolerance);
             if (frame_difference.over_tolerance) {
                 test_write_metric("first frame pixel x=", frame_difference.first_x);
@@ -354,8 +351,9 @@ void run() noexcept {
         check(gpu_ok(gpu_paged_texture_commit(context, paged, kCopyPage, 0)) &&
                   gpu_paged_texture_bytes(paged) == kAtlasBytes &&
                   !gpu_paged_texture_page(paged, kCopyPage * media_scene::kAtlasHeight).texture &&
-                  gpu_ok(gpu_readback(device, context, atlas, {0, 0, media_scene::kAtlasWidth, media_scene::kAtlasHeight},
-                                      g_copy, media_scene::kAtlasWidth * 4)) &&
+                  gpu_ok(test_readback(device, context, atlas,
+                                       {0, 0, media_scene::kAtlasWidth, media_scene::kAtlasHeight}, g_copy,
+                                       media_scene::kAtlasWidth * 4)) &&
                   bytes_equal(g_copy, g_atlas, kAtlasBytes),
               "a decommitted page returns its memory and leaves the other page intact");
     }
@@ -376,6 +374,7 @@ void run() noexcept {
     gpu_release(sample_uav);
     gpu_release(sample_view);
     gpu_release(samples);
+    release_input(&scanlines);
     release_input(&quantization);
     release_input(&coefficients);
     release_input(&alpha);

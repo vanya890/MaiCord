@@ -12,8 +12,6 @@ constexpr u32 fourcc(char a,char b,char c,char d) noexcept {
     return (u32{static_cast<u8>(a)}<<24)|(u32{static_cast<u8>(b)}<<16)|
            (u32{static_cast<u8>(c)}<<8)|u32{static_cast<u8>(d)};
 }
-inline u32 read_u32(const u8* p) noexcept { return byte_load_be32(p); }
-inline u64 read_u64(const u8* p) noexcept { return byte_load_be64(p); }
 bool next_box(const ConstSlice<u8>&,u64*,u64,Box*) noexcept;
 bool find_box(const ConstSlice<u8>&,u64,u64,u32,Box*) noexcept;
 // QuickTime may close an atom list (sample entry extensions, 'wave') with a
@@ -30,6 +28,11 @@ Mp4DemuxError select_track(const ConstSlice<u8>&,const Box& moov,u32 handler,Box
 Mp4DemuxError parse_description(Mp4Demuxer*, const Box& stsd) noexcept;
 Mp4DemuxError parse_audio_description(Mp4AudioDemuxer&, const Box& stsd) noexcept;
 u64 scale_us(u64,u32) noexcept;
+// Refuses the movie and records the check that refused it.
+inline Mp4DemuxError refuse(Mp4Demuxer* demuxer, Mp4DemuxRefusal why) noexcept {
+    demuxer->refusal = why;
+    return Mp4DemuxError::unsupported;
+}
 Mp4DemuxError initialize_tables(Mp4Demuxer*,ConstSlice<u8>,u32 handler,Box* description,
                                 Mp4SourceAvailability availability={}) noexcept;
 // Codec-specific random-access classification of one resident sync sample.

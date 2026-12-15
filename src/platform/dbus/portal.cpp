@@ -32,8 +32,7 @@ u32 portal_property(Connection* c, const char* interface, const char* name, u32 
         if (reader_enter_variant(&r, nullptr))
             reader_u32(&r, &value);  // stays 0 when the variant holds no u32
     }
-    if (status == Status::ok || status == Status::error_reply)
-        message_release(&reply);
+    message_release(&reply);
     return value;
 }
 
@@ -53,8 +52,6 @@ void portal_set_parent_window(const char* identifier) noexcept {
     g_parent_window[length] = 0;
 }
 
-const char* portal_parent_window() noexcept {
-    return g_parent_window;
-}
+const char* portal_parent_window() noexcept { return g_parent_window; }
 
 } // namespace maicord::dbus

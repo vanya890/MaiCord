@@ -5,7 +5,7 @@ bool gvar_metrics_units() noexcept {
     u32 checked=0,shapes=0;
     for(u32 f=0;f<count;++f){u32 size=0,cases=0;ConstSlice<u8> bytes{};SfntFace face{};SfntTrueType font{};FontAxes axes{};FontAxisMappings mappings{};AxisSegmentMap maps[16];SfntGvar gvar{};
         if(!reader.word(&size)||!reader.word(&cases)||!reader.take(size,&bytes)||sfnt_open(bytes,0,&face)!=SfntStatus::ok||
-           sfnt_truetype_open(face,&font,true)!=SfntStatus::ok||font_axes_open(face,&axes)!=SfntStatus::ok||axes.axis_count>16||
+           sfnt_truetype_open(face,&font)!=SfntStatus::ok||font_axes_open(face,&axes)!=SfntStatus::ok||axes.axis_count>16||
            font_axis_mappings_open(face,axes.axis_count,{maps,16},&mappings)!=SfntStatus::ok||
            sfnt_gvar_open(font.gvar,axes.axis_count,font.metrics.glyph_count,&gvar)!=SfntStatus::ok)return fail(f,0,30);
         for(u32 c=0;c<cases;++c){u32 weight=0,glyphs=0;if(!reader.word(&weight)||!reader.word(&glyphs)||glyphs!=font.metrics.glyph_count)return false;
@@ -60,18 +60,10 @@ bool gvar_horizontal_prefix_cases() noexcept {
         if(sfnt_gvar_open({data,size},1,1,&gvar)!=SfntStatus::ok||sfnt_gvar_instance_prepare(gvar,{&coordinate,1},{},&instance)!=SfntStatus::ok)return fail(i,0,37);
         u16 result=0xffff;u32 used=0;const auto status=sfnt_gvar_design_advance(font,instance,0,&result,4096,&used);
         if(status!=test.status||result!=test.advance||used>4096)return fail(i,0,38);
+        // A peak of zero on every axis applies at every instance, the default included:
+        // the default instance must not skip the tuple.
+        if(!i){data[36]=0;const double origin=0;
+            if(sfnt_gvar_instance_prepare(gvar,{&origin,1},{},&instance)!=SfntStatus::ok||sfnt_gvar_design_advance(font,instance,0,&result)!=SfntStatus::ok||result!=620)return fail(i,0,39);}
     }
     print(utf8_literal("horizontal_prefix_cases=12\n"));return true;
-}
-bool gvar_metrics_guards() noexcept {
-    if(!gvar_horizontal_prefix_cases())return false;
-    u8 table[26]{0,1},loca[]{0,0,0,9,0,18},glyf[36]{},metrics[]{2,88,0,0,2,188,0,0};
-    table[13]=2;table[19]=26;for(u32 at=0;at<36;at+=18){glyf[at]=glyf[at+1]=255;glyf[at+10]=2;glyf[at+11]=3;}glyf[13]=1;
-    SfntGvar gvar{};SfntGvarInstance instance{};
-    if(sfnt_gvar_open({table,sizeof(table)},0,2,&gvar)!=SfntStatus::ok||sfnt_gvar_instance_prepare(gvar,{},{},&instance)!=SfntStatus::ok)return false;
-    SfntTrueType font{};font.loca={loca,sizeof(loca)};font.glyf={glyf,sizeof(glyf)};font.loca_stride=2;font.metrics.table={metrics,sizeof(metrics)};font.metrics.glyph_count=font.metrics.long_metrics=2;
-    u16 result=1;if(sfnt_gvar_design_advance(font,instance,0,&result)!=SfntStatus::malformed||result)return false;
-    glyf[10]=0;if(sfnt_gvar_design_advance(font,instance,0,&result)!=SfntStatus::ok||result!=600)return false;
-    glyf[13]=2;if(sfnt_gvar_design_advance(font,instance,0,&result)!=SfntStatus::glyph_out_of_range||result)return false;
-    return true;
 }

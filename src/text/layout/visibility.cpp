@@ -55,14 +55,13 @@ bool hidden(u32 previous,u32 cp,u32 next) noexcept {
 void text_set_browser_invisibles(bool enabled) noexcept {g_browser_invisibles=enabled;}
 bool text_browser_invisibles() noexcept {return g_browser_invisibles;}
 u32 text_hide_default_ignorables(Utf8View input,Slice<char> output) noexcept {
-    if(!input.data||!input.bytes)return 0;
+    if(!input.bytes)return 0;
     bool candidate=false;
     for(u32 i=0;i<input.bytes&&!candidate;++i){const u8 b=static_cast<u8>(input.data[i]);
         candidate=b==0xf0?i+1<input.bytes&&(static_cast<u8>(input.data[i+1])==0x9b||static_cast<u8>(input.data[i+1])==0x9d):candidate_lead(b);}
     if(!candidate)return 0;
     u32 previous=0,solid=0,changed=0;bool tagged=false;
     for(u32 at=0;at<input.bytes;){const auto cp=utf8_decode_one(input.data+at,input.bytes-at);if(!cp.valid||!cp.width)return changed?~0u:0;
-        // Fillers look past adjacent fillers to the jamo they join.
         const bool joins=filler(cp.codepoint);u32 next=0;
         if(joins)for(u32 ahead=at+cp.width;ahead<input.bytes;){const auto n=utf8_decode_one(input.data+ahead,input.bytes-ahead);if(!n.valid||!n.width)break;
             next=n.codepoint;if(!filler(next))break;ahead+=n.width;}

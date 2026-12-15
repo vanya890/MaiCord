@@ -7,17 +7,7 @@ namespace maicord {
 
 // Editable permission catalog shared by the role editor (guild level) and
 // channel permission overrides. Wording is original and kept short.
-enum class PermissionGroup : u8 {
-    general,
-    membership,
-    text,
-    voice,
-    apps,
-    stage,
-    events,
-    advanced,
-    count
-};
+enum class PermissionGroup : u8 { general, membership, text, voice, apps, stage, events, advanced, count };
 
 enum PermissionScope : u8 {
     permission_scope_guild = 1u << 0,
@@ -37,6 +27,7 @@ struct PermissionGridEntry {
     u8 scopes;
 };
 
+// The entries in PermissionGroup order (tools/pack_tables.py refuses data that is not).
 ConstSlice<PermissionGridEntry> permission_grid_entries() noexcept;
 Utf8View permission_group_label(PermissionGroup) noexcept;
 // Scope of a channel type; categories show every channel permission.
@@ -46,11 +37,7 @@ Utf8View permission_grid_label(const PermissionGridEntry&, u8 scope) noexcept;
 Utf8View permission_grid_description(const PermissionGridEntry&, u8 scope) noexcept;
 
 // Override value of one bit. Allow wins when a malformed pair sets both.
-enum class PermissionTriState : u8 {
-    deny,
-    neutral,
-    allow
-};
+enum class PermissionTriState : u8 { deny, neutral, allow };
 PermissionTriState permission_tri_get(PermissionSet allow, PermissionSet deny, PermissionSet bit) noexcept;
 void permission_tri_set(PermissionSet* allow, PermissionSet* deny, PermissionSet bit, PermissionTriState) noexcept;
 

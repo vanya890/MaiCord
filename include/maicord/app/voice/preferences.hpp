@@ -7,9 +7,8 @@ namespace maicord {
 // settings, self mute/deafen and per-user playback volume. Separate from
 // preferences.bin so device IDs and the user table can grow independently.
 inline constexpr u32 kVoicePreferenceUsers = 256;
-// v2 adds soundboard settings; v3 adds Go Live settings; v4 adds connection sounds; v5 adds stereo microphone
-// (bit 7 of the existing stream-settings byte, so the record size stays unchanged). Older records load with stereo off.
-inline constexpr u32 kVoicePreferencesVersion = 5;
+// Only this version loads; any other record is refused and the defaults apply.
+inline constexpr u32 kVoicePreferencesVersion = 4;
 struct VoiceUserVolume {
     u64 user_id;
     u16 gain_percent; // 0..200.
@@ -25,7 +24,7 @@ struct VoicePreferences {
     u8 stream_preset;      // StreamPreset: 1 smoother video, 2 clearer text, 3 custom.
     u8 stream_fps;         // 15, 30 or 60 (custom).
     u16 stream_resolution; // 0 source, else 480, 720, 1080 or 1440 (custom).
-    bool stream_muted;     // "Mute stream audio".
+    bool stream_muted;
     bool stream_hide_preview;
     bool stream_unlocked; // Every quality without Nitro or the server's boosts, which only clients check.
     // Join, leave and interrupted connection sounds (VoiceConnectionSound) and their volume (0..100 %).
@@ -47,4 +46,4 @@ u32 voice_preferences_encode(const VoicePreferences& preferences, Slice<u8> outp
 bool voice_preferences_decode(ConstSlice<u8> record, VoicePreferences* preferences) noexcept;
 bool voice_preferences_load(VoicePreferences* preferences) noexcept;
 bool voice_preferences_save(const VoicePreferences& preferences) noexcept;
-} // namespace maicord
+}

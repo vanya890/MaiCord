@@ -5,19 +5,17 @@
 #include "maicord/core/time.hpp"
 #include "../encoding/json_field_lists.hpp"
 
-
 namespace maicord {
 namespace {
-// Every member of a session event defaults to zero, so one fill replaces the member-wise value-initialization.
+// The members after HELLO start at zero. The envelope, READY and HELLO are read only for the kinds whose decoders
+// write them whole, so they are not filled.
 void event(GatewaySessionEvent* result, GatewaySessionEventKind kind) noexcept {
-    clear_bytes(result, sizeof(*result));
+    clear_bytes(&result->control_payload, sizeof(*result) - __builtin_offsetof(GatewaySessionEvent, control_payload));
     result->kind = kind;
 }
 
-// Turns a failed event decode into the session's error event.
 bool event_decode_failed(GatewaySessionEvent& result, const GatewayEventDecodeResult& decoded) noexcept {
-    if (decoded.ok())
-        return false;
+    if (decoded.ok()) return false;
     result.kind = GatewaySessionEventKind::error;
     result.error = GatewaySessionError::event_decode;
     result.event_error = decoded.error;
@@ -25,15 +23,13 @@ bool event_decode_failed(GatewaySessionEvent& result, const GatewayEventDecodeRe
 }
 
 void session_error(GatewaySessionEvent* result, GatewaySessionError error) noexcept {
-    clear_bytes(result, sizeof(*result));
+    event(result, GatewaySessionEventKind::error);
     result->error = error;
-    result->kind = GatewaySessionEventKind::error;
 }
 
 // Room for `bytes` more compressed bytes, spilling once past the initial storage. The one grower
 // (grow_compressed_message) hands out the client's own spill reservation, apart from every other buffer.
 bool reserve_compressed(GatewaySession* session, u32 bytes) noexcept {
-    if (session->compressed_bytes > session->compressed_storage.count) return false;
     if (bytes <= session->compressed_storage.count - session->compressed_bytes) return true;
     if (!session->grow_compressed || bytes > session->maximum_compressed_bytes - session->compressed_bytes)
         return false;
@@ -50,15 +46,12 @@ bool reserve_compressed(GatewaySession* session, u32 bytes) noexcept {
 
 bool append_compressed(GatewaySession* session,
                        ConstSlice<u8> payload) noexcept {
-    if (!reserve_compressed(session, payload.count)) {
-        return false;
-    }
+    if (!reserve_compressed(session, payload.count)) return false;
     copy_bytes(session->compressed_storage.data + session->compressed_bytes, payload.data, payload.count);
     session->compressed_bytes += payload.count;
     return true;
 }
 
-// Moves the received part of the current binary frame into compressed storage.
 bool stream_frame_payload(GatewaySession* session) noexcept {
     const ConstSlice<u8> readable = byte_queue_readable(session->input);
     const u32 take = minimum(readable.count, session->stream_remaining);
@@ -66,21 +59,6 @@ bool stream_frame_payload(GatewaySession* session) noexcept {
     if (!append_compressed(session, {readable.data, take})) return false;
     session->stream_remaining -= take;
     return byte_queue_consume(&session->input, take);
-}
-
-void consume_compressed(GatewaySession* session, u32 bytes) noexcept {
-    const u32 remaining = session->compressed_bytes - bytes;
-    copy_bytes(session->compressed_storage.data, session->compressed_storage.data + bytes, remaining);
-    secure_clear_bytes(session->compressed_storage.data + remaining, bytes);
-    session->compressed_bytes = remaining;
-    // A spilled payload is done: later payloads start in the initial storage.
-    if (session->compressed_storage.data != session->inline_compressed_storage.data &&
-        remaining <= session->inline_compressed_storage.count) {
-        copy_bytes(session->inline_compressed_storage.data, session->compressed_storage.data, remaining);
-        secure_clear_bytes(session->compressed_storage.data, remaining);
-        session->compressed_storage = session->inline_compressed_storage;
-        session->grow_compressed(session->grow_compressed_context, 0, nullptr);
-    }
 }
 
 // Grows the structural index in place to `required` entries, at most kGatewaySessionMaximumStructuralCount.
@@ -100,6 +78,7 @@ u32 doubled_index_count(u32 current, u32 required) noexcept {
                                                                          : maximum(current * 2, 1u);
     return current;
 }
+#if !defined(__ANDROID__)
 // The transcoder's growth of a full index (a first READY has about 300,000 structurals): one doubling at a time.
 bool grow_transcoder_index(void* opaque, u32 required, Slice<u32>* index) noexcept {
     auto* session = static_cast<GatewaySession*>(opaque);
@@ -107,13 +86,14 @@ bool grow_transcoder_index(void* opaque, u32 required, Slice<u32>* index) noexce
     *index = session->structural_scratch;
     return true;
 }
+#endif
 
 // indexed: the number of entries of the message's structural index already in session->structural_scratch
 // (valid JSON written by the ETF transcoder), or ~0u to scan and validate the message. ends: null or the table
 // of bracket ends that the transcoder wrote for that index.
 void process_gateway_message(GatewaySession* session, Utf8View message, u32 heartbeat_jitter,
                              u64 now_ms, GatewaySessionEvent* out, u32 indexed, const u32* ends = nullptr) noexcept {
-    clear_bytes(out, sizeof(*out));
+    event(out, GatewaySessionEventKind::other_gateway_event);
     GatewaySessionEvent& result = *out;
     GatewayDecodeResult decoded =
         indexed != ~0u ? gateway_decode_envelope_indexed(
@@ -139,9 +119,7 @@ void process_gateway_message(GatewaySession* session, Utf8View message, u32 hear
     if (result.envelope.opcode == 10) {
         const GatewayEventDecodeResult hello =
             gateway_decode_hello(result.envelope.data, session->structural_scratch, 16, &result.hello);
-        if (event_decode_failed(result, hello)) {
-            return;
-        }
+        if (event_decode_failed(result, hello)) return;
         result.lifecycle_step =
             gateway_lifecycle_hello(&session->lifecycle, result.hello, heartbeat_jitter, now_ms);
         result.kind = GatewaySessionEventKind::hello;
@@ -158,9 +136,7 @@ void process_gateway_message(GatewaySession* session, Utf8View message, u32 hear
         bool resumable = false;
         const GatewayEventDecodeResult invalid =
             gateway_decode_invalid_session(result.envelope.data, &resumable);
-        if (event_decode_failed(result, invalid)) {
-            return;
-        }
+        if (event_decode_failed(result, invalid)) return;
         result.lifecycle_step = gateway_lifecycle_invalid_session(&session->lifecycle, resumable);
         result.kind = GatewaySessionEventKind::invalid_session;
     } else if (result.envelope.opcode == 0) {
@@ -177,24 +153,18 @@ void process_gateway_message(GatewaySession* session, Utf8View message, u32 hear
         if (session_event == 0) {
             const GatewayEventDecodeResult ready =
                 gateway_decode_ready(result.envelope.document, result.envelope.data, 64, &result.ready);
-            if (event_decode_failed(result, ready)) {
-                return;
-            }
+            if (event_decode_failed(result, ready)) return;
             result.lifecycle_step = gateway_lifecycle_session_ready(&session->lifecycle);
             result.kind = GatewaySessionEventKind::ready;
         } else if (session_event == 1) {
             const GatewayEventDecodeResult resumed =
                 gateway_decode_resumed(result.envelope.data, session->structural_scratch, 16);
-            if (event_decode_failed(result, resumed)) {
-                return;
-            }
+            if (event_decode_failed(result, resumed)) return;
             result.lifecycle_step = gateway_lifecycle_session_ready(&session->lifecycle);
             result.kind = GatewaySessionEventKind::resumed;
         } else {
             result.kind = GatewaySessionEventKind::dispatch;
         }
-    } else {
-        result.kind = GatewaySessionEventKind::other_gateway_event;
     }
 
     if (!result.lifecycle_step.ok()) {
@@ -203,13 +173,15 @@ void process_gateway_message(GatewaySession* session, Utf8View message, u32 hear
     }
 }
 
+#if !defined(__ANDROID__)
 // The one grower (grow_decoded_message) hands out the client's own decoded-message storage, apart from every other
 // buffer of the session.
 bool grow_session_output(void* opaque, u32 required, Slice<u8>* backed) noexcept {
     auto* session = static_cast<GatewaySession*>(opaque);
     return session->grow_output(session->grow_output_context, required, backed);
 }
-// One complete zstd-stream message: decompress, then transcode the term.
+#endif
+// One complete zstd-stream message: decompress, then transcode the term (Android: read the JSON text).
 void process_zstd_message(GatewaySession* session, u32 heartbeat_jitter, u64 now_ms,
                           GatewaySessionEvent* out) noexcept {
     const u32 compressed_bytes = session->compressed_bytes;
@@ -223,7 +195,17 @@ void process_zstd_message(GatewaySession* session, u32 heartbeat_jitter, u64 now
         out->zstd_error = decoded.error;
         return;
     }
-    consume_compressed(session, compressed_bytes);
+    // The message is all of the compressed bytes: leave a spill for the initial storage.
+    session->compressed_bytes = 0;
+    if (session->compressed_storage.data != session->inline_compressed_storage.data) {
+        session->compressed_storage = session->inline_compressed_storage;
+        session->grow_compressed(session->grow_compressed_context, 0, nullptr);
+    }
+#if defined(__ANDROID__)
+    // The Android client's wire format is JSON: the text is read where the decoder left it, until the next message.
+    process_gateway_message(session, {reinterpret_cast<const char*>(etf.data), etf.count}, heartbeat_jitter, now_ms,
+                            out, ~0u);
+#else
     u32 structurals = 0;
     const Slice<u32> index = session->structural_scratch;
     const EtfResult json = etf_to_json_indexed(etf, &session->message_storage, session->maximum_decoded_message_bytes,
@@ -240,6 +222,7 @@ void process_zstd_message(GatewaySession* session, u32 heartbeat_jitter, u64 now
     process_gateway_message(session, message, heartbeat_jitter, now_ms, out,
                             structurals <= session->structural_scratch.count ? structurals : ~0u,
                             etf_index_ends(index, structurals));
+#endif
 }
 
 } // namespace
@@ -248,7 +231,7 @@ bool gateway_session_initialize(GatewaySession* session, Slice<u8> input_storage
                                 Slice<u32> structural_scratch, ConstSlice<u8> client_key,
                                 u64 maximum_frame_payload_bytes, u64 maximum_message_bytes,
                                 bool resume_available, bool has_sequence, u64 last_sequence) noexcept {
-    if (!input_storage.data || input_storage.count == 0 || !message_storage.data ||
+    if (input_storage.count == 0 || !message_storage.data ||
         message_storage.count == 0 || !structural_scratch.data || structural_scratch.count == 0 ||
         !client_key.data || client_key.count != kWebSocketClientKeyBytes ||
         maximum_frame_payload_bytes == 0 || input_storage.count < 14 ||
@@ -264,11 +247,7 @@ bool gateway_session_initialize(GatewaySession* session, Slice<u8> input_storage
     session->maximum_frame_payload_bytes = maximum_frame_payload_bytes;
     session->maximum_message_bytes = maximum_message_bytes;
     session->maximum_decoded_message_bytes = message_storage.count;
-    session->maximum_header_bytes = input_storage.count < 32 * 1024 ? input_storage.count : 32 * 1024;
-    session->maximum_header_fields = 128;
-    for (u32 index = 0; index < kWebSocketClientKeyBytes; ++index) {
-        session->client_key[index] = client_key[index];
-    }
+    copy_bytes(session->client_key, client_key.data, kWebSocketClientKeyBytes);
     gateway_lifecycle_initialize(&session->lifecycle);
     session->lifecycle.has_sequence = has_sequence;
     session->lifecycle.last_sequence = last_sequence;
@@ -292,7 +271,7 @@ bool gateway_session_push(GatewaySession* session, ConstSlice<u8> plaintext) noe
 
 bool gateway_session_enable_zstd_etf(GatewaySession* session, ZstdStreamDecoder* decoder,
                                      Slice<u8> compressed_storage) noexcept {
-    if (session->opened || session->transport_compressed || !decoder || !decoder->initialized || decoder->failed ||
+    if (session->opened || session->transport_compressed || !decoder->initialized || decoder->failed ||
         !compressed_storage.data || compressed_storage.count == 0 || session->message_bytes != 0 ||
         session->compressed_bytes != 0)
         return false;
@@ -334,11 +313,10 @@ void gateway_session_next(GatewaySessionEvent* out, GatewaySession* session, u32
     if (!session->opened) {
         const WebSocketHandshakeValidation handshake = websocket_validate_opening_response(
             byte_queue_readable(session->input),
-            ConstSlice<u8>{session->client_key, kWebSocketClientKeyBytes}, session->maximum_header_bytes,
-            session->maximum_header_fields);
-        if (handshake.state == WebSocketHandshakeState::need_more) {
+            ConstSlice<u8>{session->client_key, kWebSocketClientKeyBytes},
+            minimum(session->input.capacity, 32u * 1024), 128);
+        if (handshake.state == WebSocketHandshakeState::need_more)
             return event(out, GatewaySessionEventKind::need_input);
-        }
         if (!handshake.ok()) {
             session_error(out, GatewaySessionError::handshake);
             out->handshake_error = handshake.error;
@@ -348,15 +326,12 @@ void gateway_session_next(GatewaySessionEvent* out, GatewaySession* session, u32
             cookie_jar_store_response(session->cookies, session->cookie_request,
                                       {byte_queue_readable(session->input).data, handshake.header_bytes},
                                       clock_unix_milliseconds());
-        if (!byte_queue_consume(&session->input, handshake.header_bytes)) {
+        if (!byte_queue_consume(&session->input, handshake.header_bytes))
             return session_error(out, GatewaySessionError::invalid_input);
-        }
         session->opened = true;
         const GatewayLifecycleStep connected =
             gateway_lifecycle_connected(&session->lifecycle, session->lifecycle.resume_available);
-        if (!connected.ok()) {
-            return session_error(out, GatewaySessionError::lifecycle);
-        }
+        if (!connected.ok()) return session_error(out, GatewaySessionError::lifecycle);
         event(out, GatewaySessionEventKind::opened);
         out->lifecycle_step = connected;
         return;
@@ -426,9 +401,8 @@ void gateway_session_next(GatewaySessionEvent* out, GatewaySession* session, u32
         // Binary messages of a compressed session were streamed above.
         if (session->transport_compressed)
             return session_error(out, GatewaySessionError::unexpected_encoding);
-        if (packet.opcode != WebSocketOpcode::text) {
+        if (packet.opcode != WebSocketOpcode::text)
             return session_error(out, GatewaySessionError::unsupported_binary);
-        }
 
         process_gateway_message(
             session, Utf8View{reinterpret_cast<const char*>(message.data), message.count}, heartbeat_jitter,

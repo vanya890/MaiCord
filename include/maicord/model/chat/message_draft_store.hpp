@@ -19,16 +19,19 @@ struct MessageDraftRecord {
     u64 channel_id;
     u64 touched;
     u64 reply_message_id;
+    // The source of the stored text (MessageDraftInput); zero when unknown.
+    u64 text_document;
     u32 text_offset;
     u32 text_bytes;
     u32 anchor;
     u32 caret;
     u32 revision;
+    u32 text_revision;
     bool occupied;
     bool mention_reply_author;
 };
 
-static_assert(sizeof(MessageDraftRecord) == 48);
+static_assert(sizeof(MessageDraftRecord) == 64);
 
 struct MessageDraftStore {
     MessageDraftRecord* records;
@@ -39,7 +42,6 @@ struct MessageDraftStore {
     u32 text_used;
     u32 text_wasted;
     u32 revision;
-    u32 compactions;
     u64 clock;
 };
 
@@ -51,6 +53,10 @@ struct MessageDraftInput {
     // Empty text is retained when a reply target exists. No target uses ping=true.
     u64 reply_message_id = 0;
     bool mention_reply_author = true;
+    // The composer's document identity and text revision: a record saved from the same nonzero source holds the
+    // same text, so a save that only moves the selection compares no text.
+    u64 text_document = 0;
+    u32 text_revision = 0;
 };
 
 struct MessageDraftSnapshot {
@@ -69,9 +75,7 @@ struct MessageDraftStoreResult {
     MessageDraftStoreError error;
     bool changed;
 
-    constexpr bool ok() const noexcept {
-        return error == MessageDraftStoreError::none;
-    }
+    constexpr bool ok() const noexcept { return error == MessageDraftStoreError::none; }
 };
 
 bool message_draft_store_initialize(MessageDraftStore* store,

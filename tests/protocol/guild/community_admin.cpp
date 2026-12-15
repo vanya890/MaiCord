@@ -6,14 +6,10 @@
 #include "maicord/model/guild/detail_store.hpp"
 #include "maicord/protocol/guild/admin.hpp"
 #include "maicord/protocol/guild/community_admin.hpp"
-#include "../../support/test_output.hpp"
+#include "../../support/test_check.hpp"
 
 namespace maicord::community_admin_test {
 
-u32 failures;
-void check(bool success, const char* message) noexcept {
-    test_check(&failures, success, message);
-}
 u32 scratch[32 * 1024];
 u8 output[16 * 1024];
 
@@ -32,8 +28,7 @@ Utf8View target(GuildCommunityOperation op, Utf8View code, RestMethod* method, c
         request.body_bytes = c_string_length(body);
     }
     const auto written = guild_community_write_target(request, {storage, sizeof(storage)});
-    if (!written.ok())
-        return {};
+    if (!written.ok()) return {};
     *method = written.method;
     return {reinterpret_cast<const char*>(storage), written.target_bytes};
 }
@@ -112,13 +107,13 @@ void test_verification() noexcept {
     const Utf8View rules[]{utf8_literal("Be kind"), utf8_literal("No spam")};
     GuildVerificationFieldWrite terms{};
     terms.type = GuildVerificationFieldType::terms;
-    terms.label = utf8_literal("Read and agree to the server rules");
+    terms.label = utf8_literal("Agree to the server rules");
     terms.values = {rules, 2};
     terms.required = true;
     u32 bytes = guild_verification_write_update({&terms, 1}, true, GuildVerificationBulkAction::none,
                                                 {output, sizeof(output)});
-    check(text_is(bytes, utf8_literal(R"({"form_fields":[{"field_type":"TERMS","label":"Read and agree to the server )"
-                                      R"(rules","values":["Be kind","No spam"],"required":true}],"enabled":true})")),
+    check(text_is(bytes, utf8_literal(R"({"form_fields":[{"field_type":"TERMS","label":"Agree to the server rules",)"
+                                      R"("values":["Be kind","No spam"],"required":true}],"enabled":true})")),
           "access: Server Rules sends one TERMS field and turns the gate on");
     bytes = guild_verification_write_update({}, false, GuildVerificationBulkAction::rejected, {output, sizeof(output)});
     check(text_is(bytes, utf8_literal(R"({"form_fields":[],"enabled":false,"bulk_action":"REJECTED"})")),
@@ -171,9 +166,9 @@ void test_templates() noexcept {
     static GuildTemplate t;
     const u32 count = guild_template_decode_list(list, {scratch, sizeof(scratch) / 4}, &t);
     check(count == 1 && utf8_equal({t.code, t.code_bytes}, utf8_literal("hgM48av5Q69A")) &&
-              utf8_equal({t.name, t.name_bytes}, utf8_literal("QA")) && !t.description_bytes && t.usage_count == 3 &&
-              t.dirty && t.updated_at_ms == 1793613600000ull && t.created_at_ms == 1793527200000ull,
-          "template: the list's template reads with its code, texts, use count, times and unsynced flag");
+              utf8_equal({t.name, t.name_bytes}, utf8_literal("QA")) && !t.description_bytes && t.dirty &&
+              t.updated_at_ms == 1793613600000ull,
+          "template: the list's template reads with its code, texts, sync time and unsynced flag");
     check(utf8_equal({t.preview, t.preview_bytes},
                      utf8_literal("Lounge (voice)\nText\n    # general\n@everyone\n@Mods\n")) &&
               t.channel_count == 3 && t.role_count == 2,
@@ -245,8 +240,7 @@ u32 guild_body(const GuildSettingsPatch& patch) noexcept {
     request.operation = GuildAdminOperation::guild_update;
     request.guild_id = 10;
     request.guild = &patch;
-    if (!guild_admin_request_valid(request))
-        return 0;
+    if (!guild_admin_request_valid(request)) return 0;
     const auto written = guild_admin_write_body(request, {output, sizeof(output)});
     return written.ok() ? written.bytes : 0;
 }
@@ -363,7 +357,7 @@ void test_access_model() noexcept {
     Utf8View values[64];
     const u32 invite = guild_access_fields(draft, GuildJoinType::invite, {fields, 5}, {values, 64});
     check(invite == 1 && fields[0].type == GuildVerificationFieldType::terms &&
-              utf8_equal(fields[0].label, utf8_literal("Read and agree to the server rules")) &&
+              utf8_equal(fields[0].label, utf8_literal("Agree to the server rules")) &&
               fields[0].values.count == 1,
           "access: invite only sends a fresh rules field");
     const Utf8View answers[]{utf8_literal("A"), utf8_literal("B")};
@@ -416,5 +410,5 @@ MAICORD_TEST_ENTRY(maicord_community_admin_entry) {
     test_discovery();
     test_guild_patch();
     test_access_model();
-    maicord::test_exit(failures, "community admin");
+    maicord::test_exit(maicord::g_failures, "community admin");
 }

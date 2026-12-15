@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Runs the GPU surface demo (tests/gpu/surface_wayland.cpp) against a real compositor and checks what it put on screen.
 #
-#   tools/test_gpu_surface.sh                          headless sway, build and run through ctest
+#   tools/test_gpu_surface.sh                          headless sway, build and run through tools/build.sh
 #   tools/test_gpu_surface.sh --binary PATH            headless sway, run an already built MaiCordGpuSurfaceWaylandTests
 #   tools/test_gpu_surface.sh --compositor nested      sway as a window inside the running compositor (WSLg's Weston)
 #   tools/test_gpu_surface.sh --compositor current     the running compositor as it is: the demo runs, nothing is captured
@@ -12,7 +12,7 @@
 # fed by an offscreen frame texture), presents with the square's rectangle as the only damage, and paces itself on the
 # compositor's frame callbacks. grim takes a screenshot while it runs; this script checks pixels the scene fixes (a solid
 # blue quad, a yellow disc, the background, and the white square somewhere on its row) against the colours the shaders
-# must produce. The demo is opt-in in ctest (MAICORD_WAYLAND_INTEGRATION=1 at configure time, set below).
+# must produce. The demo is opt-in (MAICORD_WAYLAND_INTEGRATION=1, set below).
 #
 # On WSLg (no screencopy) run it with --compositor current and look at the window, or capture it from Windows with
 # PrintWindow (see the WSL notes); on sway, grim is the capture.
@@ -29,7 +29,7 @@ compositor=headless
 binary=""
 scale=1
 hold=4000
-out="${MAICORD_GPU_SURFACE_OUT:-$HOME/mc-gpu-surface}"
+out="$HOME/mc-gpu-surface"
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -38,23 +38,16 @@ while [ "$#" -gt 0 ]; do
         --scale) scale="$2"; shift 2 ;;
         --hold) hold="$2"; shift 2 ;;
         --out) out="$2"; shift 2 ;;
-        -h|--help) sed -n '2,23p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,/^$/s/^# \{0,1\}//p' "$0"; exit 0 ;;
         *) echo "Unknown argument: $1" >&2; exit 2 ;;
     esac
 done
 case "$compositor" in headless|nested|current) ;; *) echo "Unknown compositor: $compositor" >&2; exit 2 ;; esac
 
-runtime="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 export LANG="${LANG:-C.UTF-8}"
 rm -rf "$out"
 mkdir -p "$out"
-# A machine without a login session (a container, a CI runner) has no /run/user/<uid>: the compositor gets a private one.
-if [ ! -d "$runtime" ] || [ ! -w "$runtime" ]; then
-    runtime="$out/runtime"
-    mkdir -p "$runtime"
-    chmod 700 "$runtime"
-fi
-export XDG_RUNTIME_DIR="$runtime"
+sway_test_runtime "$out"
 
 sway_pid=""
 driver_pid=""
@@ -69,18 +62,8 @@ if [ "$compositor" != current ]; then
     for tool in sway swaymsg grim python3; do
         command -v "$tool" >/dev/null || { echo "Missing tool: $tool" >&2; exit 1; }
     done
-    config="$out/sway.conf"
-    width="$(awk "BEGIN { print int(1280 * $scale) }")"
-    height="$(awk "BEGIN { print int(720 * $scale) }")"
-    cat > "$config" <<EOF
-output * resolution ${width}x${height} scale $scale
-default_border none
-xwayland disable
-default_floating_border none
-focus_follows_mouse no
-for_window [app_id="maicord"] floating enable, resize set 640 400, move absolute position 100 100
-EOF
-    sway_test_start "$config" "$out/sway.log" "$compositor" || exit 1
+    sway_test_start "$out" "$compositor" "$scale" 720 \
+        'for_window [app_id="maicord"] floating enable, resize set 640 400, move absolute position 100 100' || exit 1
     echo "sway ($compositor) on $WAYLAND_DISPLAY, scale $scale"
 else
     echo "the running compositor: $WAYLAND_DISPLAY"
@@ -166,7 +149,8 @@ export MAICORD_SURFACE_HOLD_MS="$hold"
 if [ -n "$binary" ]; then
     "$binary" || { rc=$?; [ "$rc" = 77 ] || status=1; }
 else
-    MAICORD_WAYLAND_INTEGRATION=1 "$repository/tools/build_linux.sh" --keep-intermediates --test --test-names maicord_gpu_surface_wayland || status=1
+    MAICORD_WAYLAND_INTEGRATION=1 sh "$repository/tools/build.sh" --keep-intermediates --test \
+        --test-names maicord_gpu_surface_wayland || status=1
 fi
 
 if [ -n "$driver_pid" ]; then

@@ -125,7 +125,7 @@ void test_message_send_response(void (*check)(bool, const char*) noexcept) noexc
     check(reset(), "attachment-only response fixture resets");
     const UploadedAttachment upload{utf8_literal("image.png"), utf8_literal("upload/image.png"), {}, 0, false};
     const u64 size = 64;
-    const auto file_send = message_composer_controller_queue_send(&controller, true, 11, 1725012296789ull, 100, 0, {&upload, 1}, {&size, 1});
+    const auto file_send = message_composer_controller_queue_send(&controller, true, 11, 1725012296789ull, 100, nullptr, {&upload, 1}, {&size, 1});
     constexpr auto file_body = utf8_literal(R"({"id":"900","channel_id":"7","author":{"id":"11"},"content":"","timestamp":"2024-08-30T12:00:00Z","attachments":[{"id":"901","filename":"image.png","size":64,"url":"https://cdn.discordapp.com/attachments/7/901/image.png"}]})");
     response.body_bytes = file_body.bytes;
     check(file_send.ok() && message_composer_controller_mark_submitted(&controller, file_send.nonce).ok(), "attachment-only POST is submitted");
@@ -139,7 +139,7 @@ void test_message_send_response(void (*check)(bool, const char*) noexcept) noexc
 
     for (u32 deleted = 0; deleted < 2; ++deleted) {
         check(reset(), "Gateway precedence fixture resets"); nonce = queue();
-        check(message_send_tracker_observe_gateway(&controller.sends, &timeline, nonce, 7, 11, 900, 105).ok(),
+        check(message_composer_controller_observe_gateway(&controller, nonce, 7, 11, 900, 105).ok(),
             "Gateway confirms before the HTTP response");
         GatewayMessageEvent newer{}; newer.id = 900; newer.channel_id = 7; newer.author_id = 11;
         newer.timestamp_ms = 1725012296789ull; newer.content = utf8_literal("newer edit");
@@ -151,14 +151,15 @@ void test_message_send_response(void (*check)(bool, const char*) noexcept) noexc
         const auto resident = message_store_find(store, 900);
         check(accepted.http.ok() && accepted.message.ok() && !accepted.message.changed &&
             (deleted ? !store.count : resident.ok() && utf8_equal(message_store_content(store, resident.handle), utf8_literal("newer edit"))) &&
-            message_composer_controller_take_completion(&controller, &completion) && completion.gateway_observed && !completion.response_observed,
+            message_composer_controller_take_completion(&controller, &completion) && completion.gateway_observed &&
+            !completion.response_observed && completion.gateway_elapsed_ms == 5,
             "late POST body cannot overwrite a Gateway edit or resurrect a deleted message");
     }
 
     for (u32 take_failed = 0; take_failed < 2; ++take_failed) {
         check(reset(), "queued Gateway completion fixture resets"); nonce = queue(); bool changed = false;
-        check(message_send_tracker_observe_gateway(&controller.sends, &timeline, nonce, 7, 11, 900, 105).ok() &&
-            message_composer_controller_tick(&controller, 100 + kMessageSendTrackerTimeoutMs, &changed),
+        check(message_composer_controller_observe_gateway(&controller, nonce, 7, 11, 900, 105).ok() &&
+            message_composer_controller_tick(&controller, 100 + kMessageSendTimeoutMs, &changed),
             "Gateway observation reaches deadline before HTTP receipt");
         const bool drained = take_failed ? message_composer_controller_submit_failed(&controller, nonce, 30200).ok() :
             message_send_accept_response(&controller, response, body, scratch, 7, 11, 30200).http.ok();
@@ -176,6 +177,20 @@ void test_message_send_response(void (*check)(bool, const char*) noexcept) noexc
         message_composer_controller_prepare_submit(&controller, 499, &submit).error == MessageComposerControllerError::not_found &&
         message_composer_controller_prepare_submit(&controller, 500, &submit).ok() && submit.nonce == nonce,
         "429 response body cannot confirm delivery and keeps the server retry deadline");
+    // Slowmode (20016) and the crossposted edit limit (20022) end the send, as the desktop client fails the
+    // message; another resource limit (400005) is sent again after its deadline like any 429.
+    constexpr ApiRejection channel_limits[] = {{20016, true, false}, {20022, true, false}, {400005, true, false}};
+    for (const auto rejection : channel_limits) {
+        check(reset(), "channel limit fixture resets"); nonce = queue();
+        response.rejection = rejection;
+        response.status_code = 429; response.rate_limited = true; response.retry_at_ms = 500;
+        accepted = message_send_accept_response(&controller, response, {}, scratch, 7, 11, 110);
+        const bool again = message_composer_controller_prepare_submit(&controller, 500000, &submit).ok();
+        check(nonce && accepted.http.ok() && !accepted.body_expected && controller.request_count == 1 &&
+                  again == (rejection.code == 400005),
+              "a slowmode or crosspost limit fails the message; another 429 sends it again after its deadline");
+    }
+    response.rejection = {};
 
     constexpr ApiRejection rejections[] = {{0, false, true}, {40002, true, false}, {40004, true, false}, {20026, true, false}};
     for (const auto rejection : rejections) {

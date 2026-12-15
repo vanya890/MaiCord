@@ -3,11 +3,12 @@
 // What the GPU golden tests share: reading a golden PNG (8-bit, non-interlaced, grayscale or RGBA, the formats
 // tools/update_gpu_goldens.py writes) and comparing a render with it. A render matches when no channel is off by more
 // than `maximum` and at most `outliers` pixels are off by more than `channel`: antialiased edges and gradients differ
-// between GPUs by a few levels.
+// between GPUs by a few levels. The comparison also gives the PSNR, which a change that moves the pixels reports.
 
 #include "maicord/core/heap.hpp"
 #include "maicord/core/slice.hpp"
 #include "maicord/media/compression/deflate.hpp"
+#include "../support/psnr.hpp"
 
 namespace maicord::png_golden {
 
@@ -66,8 +67,7 @@ inline bool decode(ConstSlice<u8> png, u32 width, u32 height, u32 channels, u8* 
                       corner = (up && x >= channels) ? up[x - channels] : 0;
             u32 predictor = 0;
             switch (filter) {
-            case 0:
-                break;
+            case 0: break;
             case 1:
                 predictor = left;
                 break;
@@ -94,10 +94,8 @@ inline bool decode(ConstSlice<u8> png, u32 width, u32 height, u32 channels, u8* 
             out[x] = static_cast<u8>(in[x] + predictor);
         }
     }
-    if (compressed)
-        heap_free(compressed);
-    if (raw)
-        heap_free(raw);
+    if (compressed) heap_free(compressed);
+    if (raw) heap_free(raw);
     deflate_workspace_free(workspace);
     return ok;
 }
@@ -112,11 +110,13 @@ struct Difference {
     u32 maximum;          // the largest channel difference
     u32 over_tolerance;   // pixels with a channel difference above Tolerance::channel
     u32 first_x, first_y; // the first such pixel
+    double psnr_db;       // over every channel
 };
 
 inline Difference compare(const u8* actual, const u8* golden, u32 width, u32 height, u32 channels,
                           u32 channel_tolerance) noexcept {
     Difference result{};
+    u64 squared = 0;
     for (u32 pixel = 0; pixel < width * height; ++pixel) {
         u32 worst = 0;
         for (u32 channel = 0; channel < channels; ++channel) {
@@ -124,9 +124,9 @@ inline Difference compare(const u8* actual, const u8* golden, u32 width, u32 hei
                           static_cast<i32>(golden[pixel * channels + channel]);
             const u32 magnitude = static_cast<u32>(d < 0 ? -d : d);
             worst = magnitude > worst ? magnitude : worst;
+            squared += u64{magnitude} * magnitude;
         }
-        if (worst > result.maximum)
-            result.maximum = worst;
+        if (worst > result.maximum) result.maximum = worst;
         if (worst > channel_tolerance) {
             if (result.over_tolerance == 0) {
                 result.first_x = pixel % width;
@@ -135,41 +135,12 @@ inline Difference compare(const u8* actual, const u8* golden, u32 width, u32 hei
             ++result.over_tolerance;
         }
     }
+    result.psnr_db = psnr_db(static_cast<double>(squared), static_cast<double>(width) * height * channels);
     return result;
 }
 
 inline bool within(const Difference& difference, const Tolerance& tolerance) noexcept {
     return difference.maximum <= tolerance.maximum && difference.over_tolerance <= tolerance.outliers;
-}
-
-// The mean square error per channel (0..255 units) of two images; the peak signal to noise ratio is
-// 10 log10(255^2 / mse). Effects that run chaotic arithmetic (hash noise, long persistent chains) differ between
-// compilers and GPUs by more than a few levels at some pixels, so they are compared by this and not pixel by pixel.
-inline double mean_square_error(const u8* actual, const u8* golden, u32 count) noexcept {
-    u64 sum = 0;
-    for (u32 i = 0; i < count; ++i) {
-        const i32 d = static_cast<i32>(actual[i]) - static_cast<i32>(golden[i]);
-        sum += static_cast<u64>(d * d);
-    }
-    return count ? static_cast<double>(sum) / static_cast<double>(count) : 0.0;
-}
-
-// 10^(db / 10) for whole decibels, without a math library.
-inline double decibels_to_ratio(u32 db) noexcept {
-    static constexpr double kTenths[10] = {1.0,    1.25893, 1.58489, 1.99526, 2.51189,
-                                           3.16228, 3.98107, 5.01187, 6.30957, 7.94328};
-    double ratio = kTenths[db % 10];
-    for (u32 decades = db / 10; decades; --decades)
-        ratio *= 10.0;
-    return ratio;
-}
-
-// The whole decibels of PSNR the mean square error reaches (capped at 99; an exact match reaches the cap).
-inline u32 psnr_decibels(double mse) noexcept {
-    u32 db = 0;
-    while (db < 99 && mse * decibels_to_ratio(db + 1) <= 255.0 * 255.0)
-        ++db;
-    return db;
 }
 
 } // namespace maicord::png_golden

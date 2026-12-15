@@ -25,6 +25,7 @@
 #include "maicord/core/win32_kernel.hpp"
 #include "maicord/core/win32_user.hpp"
 #include "maicord/os/thread.hpp"
+#include "maicord/platform/window/win32.hpp"
 #include "maicord/sys/d3d11.hpp"
 #include "maicord/sys/desktop_capture.hpp"
 #include "maicord/sys/dxgi.hpp"
@@ -38,11 +39,9 @@ namespace maicord {
 namespace capture_abi {
 namespace {
 HRESULT __stdcall callback_query(SignalCallback* self, const GUID* iid, void** out) noexcept {
-    if (!out)
-        return E_POINTER;
+    if (!out) return E_POINTER;
     *out = nullptr;
-    if (*iid != __uuidof(IUnknown) && *iid != kIidAgileObject && *iid != self->iid)
-        return E_NOINTERFACE;
+    if (*iid != __uuidof(IUnknown) && *iid != kIidAgileObject && *iid != self->iid) return E_NOINTERFACE;
     InterlockedIncrement(&self->references);
     *out = self;
     return S_OK;
@@ -70,8 +69,7 @@ void* const kCallbackTable[]{reinterpret_cast<void*>(&callback_query), reinterpr
 
 SignalCallback* signal_callback_create(HANDLE event, const GUID& iid) noexcept {
     auto* callback = static_cast<SignalCallback*>(heap_allocate(sizeof(SignalCallback), true));
-    if (!callback)
-        return nullptr;
+    if (!callback) return nullptr;
     callback->vtable = kCallbackTable;
     callback->references = 1;
     callback->iid = iid;
@@ -91,14 +89,9 @@ constexpr u32 kBuildCursorControl = 19041; // Windows 10 2004
 constexpr u32 kBuildBorderless = 20348;    // Windows Server 2022, Windows 11
 constexpr u32 kFrameBuffers = 2;
 
-u32 os_build() noexcept {
-    return *reinterpret_cast<const volatile u32*>(0x7FFE0260ull) & 0xFFFFu;
-}
-u64 qpc_us(i64 ticks) noexcept {
-    return clock_microseconds(clock_initialize(), 0, ticks);
-}
+u64 qpc_us(i64 ticks) noexcept { return clock_microseconds(clock_initialize(), 0, ticks); }
 
-__declspec(noinline) Object* activation_factory(const wchar_t* name, u32 length, const GUID& iid) noexcept {
+Object* activation_factory(const wchar_t* name, u32 length, const GUID& iid) noexcept {
     StringReference reference(name, length);
     Object* factory = nullptr;
     if (FAILED(RoGetActivationFactory(reference.get(), iid, reinterpret_cast<void**>(&factory))))
@@ -117,15 +110,10 @@ void close_object(Object*& object) noexcept {
     }
     release(object);
 }
-template <class F> F system_function(const wchar_t* library, const char* name) noexcept {
-    HMODULE module = LoadLibraryExW(library, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    return module ? reinterpret_cast<F>(GetProcAddress(module, name)) : nullptr;
-}
-
-// The renderer's device as the Windows Runtime's IDirect3DDevice.
+// The renderer's device as the Windows Runtime's IDirect3DDevice. d3d11.dll is a static import, so it is mapped.
 inline Object* runtime_device(GpuDevice* device) noexcept {
-    static const auto create = system_function<CreateDirect3DDeviceFunction>(L"d3d11.dll",
-                                                                             "CreateDirect3D11DeviceFromDXGIDevice");
+    static const auto create = reinterpret_cast<CreateDirect3DDeviceFunction>(GetProcAddress(
+        LoadLibraryExW(L"d3d11.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32), "CreateDirect3D11DeviceFromDXGIDevice"));
     IDXGIDevice* dxgi = nullptr;
     Object* wrapped = nullptr;
     if (create && SUCCEEDED(device->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&dxgi))))
@@ -148,8 +136,7 @@ inline Object* capture_item(const CaptureSource& source) noexcept {
 // without a prompt; the wait is bounded all the same.
 inline void request_borderless_access() noexcept {
     static volatile LONG requested = 0;
-    if (InterlockedExchange(&requested, 1))
-        return;
+    if (InterlockedExchange(&requested, 1)) return;
     Object* statics = activation_factory(kCaptureAccessClass, kIidCaptureAccessStatics);
     Object* operation = nullptr;
     Object* info = nullptr;
@@ -177,8 +164,7 @@ struct WgcSession {
 };
 
 void wgc_close(WgcSession* w) noexcept {
-    if (w->pool && w->arrived)
-        call(w->pool, kPoolRemoveFrameArrived, w->token);
+    if (w->pool && w->arrived) call(w->pool, kPoolRemoveFrameArrived, w->token);
     close_object(w->session);
     close_object(w->pool);
     signal_callback_release(w->arrived);
@@ -191,8 +177,7 @@ void wgc_close(WgcSession* w) noexcept {
 bool wgc_open(WgcSession* w, GpuDevice* device, const CaptureSource& source, HANDLE wake, bool cursor, bool borderless,
               u32 max_fps) noexcept {
     const u32 build = os_build();
-    if (borderless && build < kBuildBorderless)
-        return false;
+    if (borderless && build < kBuildBorderless) return false;
     w->device = runtime_device(device);
     w->item = w->device ? capture_item(source) : nullptr;
     Object* statics = w->item ? activation_factory(kFramePoolClass, kIidFramePoolStatics2) : nullptr;
@@ -203,8 +188,7 @@ bool wgc_open(WgcSession* w, GpuDevice* device, const CaptureSource& source, HAN
     if (ok) {
         w->arrived = signal_callback_create(wake, kIidFrameArrivedHandler);
         ok = w->arrived && SUCCEEDED(call(w->pool, kPoolAddFrameArrived, w->arrived, &w->token));
-        if (!ok)
-            signal_callback_release(w->arrived);
+        if (!ok) signal_callback_release(w->arrived);
     }
     ok = ok && SUCCEEDED(call(w->pool, kPoolCreateSession, w->item, &w->session));
     w->cursor = true;
@@ -224,8 +208,7 @@ bool wgc_open(WgcSession* w, GpuDevice* device, const CaptureSource& source, HAN
         call(extension, kSessionPutMinInterval, static_cast<i64>(10'000'000 / max_fps));
     release(extension);
     ok = ok && SUCCEEDED(call(w->session, kSessionStart));
-    if (!ok)
-        wgc_close(w);
+    if (!ok) wgc_close(w);
     return ok;
 }
 
@@ -244,8 +227,6 @@ bool wgc_frame(Object* frame, ID3D11Texture2D** texture, SizeInt32* content, i64
     return ok;
 }
 
-// ---- Desktop Duplication ---------------------------------------------------------------------------------------------
-
 #pragma clang attribute push(__attribute__((minsize)), apply_to = function)
 // The duplication of `monitor`'s output on the device's own adapter. DXGI_ERROR_UNSUPPORTED: duplication cannot serve
 // it (another adapter, a rotated mode); WGC takes over.
@@ -253,8 +234,7 @@ HRESULT duplication_open(GpuDevice* device, HMONITOR monitor, IDXGIOutputDuplica
     IDXGIDevice* dxgi = nullptr;
     IDXGIAdapter* adapter = nullptr;
     HRESULT result = device->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&dxgi));
-    if (SUCCEEDED(result))
-        result = dxgi->GetAdapter(&adapter);
+    if (SUCCEEDED(result)) result = dxgi->GetAdapter(&adapter);
     com_release(dxgi);
     IDXGIOutput* output = nullptr;
     DXGI_OUTPUT_DESC description{};
@@ -265,14 +245,12 @@ HRESULT duplication_open(GpuDevice* device, HMONITOR monitor, IDXGIOutputDuplica
         com_release(output);
     }
     com_release(adapter);
-    if (!output)
-        return DXGI_ERROR_UNSUPPORTED;
+    if (!output) return DXGI_ERROR_UNSUPPORTED;
     IDXGIOutput1* output1 = nullptr;
     result = description.Rotation > DXGI_MODE_ROTATION_IDENTITY ? DXGI_ERROR_UNSUPPORTED
                                                                   : output->QueryInterface(__uuidof(IDXGIOutput1),
                                                                                            reinterpret_cast<void**>(&output1));
-    if (SUCCEEDED(result))
-        result = output1->DuplicateOutput(device, duplication);
+    if (SUCCEEDED(result)) result = output1->DuplicateOutput(device, duplication);
     com_release(output1);
     com_release(output);
     *desktop = description.DesktopCoordinates;
@@ -299,19 +277,15 @@ struct CursorCache {
 bool draw_cursor(ID3D11Texture2D* target, const RECT& desktop, CursorCache* cache) noexcept {
     CURSORINFO info{};
     info.cbSize = sizeof(info);
-    if (!GetCursorInfo(&info) || !(info.flags & CURSOR_SHOWING) || !info.hCursor)
-        return false;
+    if (!GetCursorInfo(&info) || !(info.flags & CURSOR_SHOWING) || !info.hCursor) return false;
     if (info.hCursor != cache->cursor) {
         ICONINFO icon{};
-        if (!GetIconInfo(info.hCursor, &icon))
-            return false;
+        if (!GetIconInfo(info.hCursor, &icon)) return false;
         cache->cursor = info.hCursor;
         cache->hot_x = static_cast<i32>(icon.xHotspot);
         cache->hot_y = static_cast<i32>(icon.yHotspot);
-        if (icon.hbmMask)
-            DeleteObject(icon.hbmMask);
-        if (icon.hbmColor)
-            DeleteObject(icon.hbmColor);
+        if (icon.hbmMask) DeleteObject(icon.hbmMask);
+        if (icon.hbmColor) DeleteObject(icon.hbmColor);
     }
     IDXGISurface1* surface = nullptr;
     HDC dc = nullptr;
@@ -328,8 +302,6 @@ bool draw_cursor(ID3D11Texture2D* target, const RECT& desktop, CursorCache* cach
 }
 
 } // namespace
-
-// ---- Thumbnails -----------------------------------------------------------------------------------------------------
 
 #pragma clang attribute push(__attribute__((minsize)), apply_to = function)
 bool capture_reduce_to_rgba(GpuDevice* device, GpuTexture* source, u32 width, u32 height, u32 max_width,
@@ -389,9 +361,6 @@ bool capture_reduce_to_rgba(GpuDevice* device, GpuTexture* source, u32 width, u3
 #pragma clang attribute pop
 
 namespace {
-
-// ---- The capture thread ---------------------------------------------------------------------------------------------
-
 struct Runtime {
     CaptureOptions options;
     CaptureSink sink;
@@ -400,22 +369,18 @@ struct Runtime {
     CapturePacer pacer;
 };
 
-bool stopping(const Runtime& r) noexcept {
-    return WaitForSingleObject(r.stop, 0) == WAIT_OBJECT_0;
-}
+bool stopping(const Runtime& r) noexcept { return WaitForSingleObject(r.stop, 0) == WAIT_OBJECT_0; }
 
 // The source is still there (and, for a window, reports minimize edges).
 bool source_alive(Runtime& r, bool* minimized) noexcept {
     const CaptureSource& source = r.options.source;
     if (source.kind == CaptureSourceKind::window) {
         const HWND window = reinterpret_cast<HWND>(source.handle);
-        if (!IsWindow(window))
-            return false;
-        const bool iconic = IsIconic(window) != 0;
+        if (!IsWindow(window)) return false;
+        const bool iconic = (GetWindowLongPtrW(window, GWL_STYLE) & WS_MINIMIZE) != 0; // IsIconic's test
         if (iconic != *minimized) {
             *minimized = iconic;
-            if (r.sink.minimized)
-                r.sink.minimized(r.sink.context, iconic);
+            if (r.sink.minimized) r.sink.minimized(r.sink.context, iconic);
         }
         return true;
     }
@@ -425,8 +390,7 @@ bool source_alive(Runtime& r, bool* minimized) noexcept {
 }
 
 void deliver(Runtime& r, ID3D11Texture2D* texture, u32 width, u32 height, u64 timestamp_us, bool cursor) noexcept {
-    if (!capture_pacer_admit(&r.pacer, timestamp_us, r.options.max_fps))
-        return;
+    if (!capture_pacer_admit(&r.pacer, timestamp_us, r.options.max_fps)) return;
     D3D11_TEXTURE2D_DESC description{};
     texture->GetDesc(&description);
     CaptureFrame frame{};
@@ -435,8 +399,7 @@ void deliver(Runtime& r, ID3D11Texture2D* texture, u32 width, u32 height, u64 ti
     frame.height = minimum(height, description.Height);
     frame.timestamp_us = timestamp_us;
     frame.cursor = cursor;
-    if (frame.width && frame.height)
-        r.sink.frame(r.sink.context, frame);
+    if (frame.width && frame.height) r.sink.frame(r.sink.context, frame);
 }
 
 inline CaptureEnd run_wgc(Runtime& r) noexcept {
@@ -450,8 +413,7 @@ inline CaptureEnd run_wgc(Runtime& r) noexcept {
     for (;;) {
         HANDLE events[]{r.stop, r.wake};
         const DWORD waited = WaitForMultipleObjects(2, events, FALSE, 250);
-        if (waited == WAIT_OBJECT_0 || waited == WAIT_FAILED)
-            break;
+        if (waited == WAIT_OBJECT_0 || waited == WAIT_FAILED) break;
         if (!source_alive(r, &minimized)) {
             end = CaptureEnd::closed;
             break;
@@ -510,8 +472,7 @@ inline bool run_duplication(Runtime& r, CaptureEnd* end) noexcept {
                     served = true;
                     break;
                 }
-                if (WaitForSingleObject(r.stop, 250) == WAIT_OBJECT_0)
-                    break;
+                if (WaitForSingleObject(r.stop, 250) == WAIT_OBJECT_0) break;
                 continue;
             }
             served = fresh = true;
@@ -576,12 +537,9 @@ u32 capture_thread(void* parameter) noexcept {
     const bool com = thread_com_enter();
     CaptureEnd end = CaptureEnd::stopped;
     const bool screen = r.options.source.kind == CaptureSourceKind::screen;
-    if (!screen || os_build() >= kBuildBorderless || !run_duplication(r, &end))
-        end = run_wgc(r);
-    if (end != CaptureEnd::stopped && !stopping(r))
-        r.sink.ended(r.sink.context, end);
-    if (com)
-        thread_com_leave();
+    if (!screen || os_build() >= kBuildBorderless || !run_duplication(r, &end)) end = run_wgc(r);
+    if (end != CaptureEnd::stopped && !stopping(r)) r.sink.ended(r.sink.context, end);
+    if (com) thread_com_leave();
     return 0;
 }
 
@@ -589,25 +547,17 @@ u32 capture_thread(void* parameter) noexcept {
 // compiled for size.
 #pragma clang attribute push(__attribute__((minsize)), apply_to = function)
 void free_runtime(Runtime* r) noexcept {
-    if (r->thread)
-        thread_close(r->thread);
-    if (r->stop)
-        CloseHandle(r->stop);
-    if (r->wake)
-        CloseHandle(r->wake);
+    if (r->thread) thread_close(r->thread);
+    if (r->stop) CloseHandle(r->stop);
+    if (r->wake) CloseHandle(r->wake);
     pages_release(r);
 }
-
-// ---- Sources --------------------------------------------------------------------------------------------------------
-
-using DwmAttribute = decltype(&DwmGetWindowAttribute);
 
 struct SourceList {
     Slice<CaptureSource> output;
     u32 count;
     DWORD own_process;
     HWND shell;
-    DwmAttribute dwm;
 };
 
 inline void name_from_wide(CaptureSource* source, const wchar_t* text) noexcept {
@@ -622,8 +572,7 @@ BOOL CALLBACK visit_monitor(HMONITOR monitor, HDC, LPRECT, LPARAM parameter) {
     auto& list = *reinterpret_cast<SourceList*>(parameter);
     MONITORINFO info{};
     info.cbSize = sizeof(info);
-    if (list.count >= list.output.count || !GetMonitorInfoW(monitor, &info))
-        return TRUE;
+    if (list.count >= list.output.count || !GetMonitorInfoW(monitor, &info)) return TRUE;
     // The primary screen goes first: the ones before it move up.
     CaptureSource* const screens = list.output.data;
     const u32 at = (info.dwFlags & MONITORINFOF_PRIMARY) ? 0 : list.count;
@@ -641,35 +590,30 @@ BOOL CALLBACK visit_monitor(HMONITOR monitor, HDC, LPRECT, LPARAM parameter) {
 
 BOOL CALLBACK visit_window(HWND window, LPARAM parameter) {
     auto& list = *reinterpret_cast<SourceList*>(parameter);
-    if (list.count >= list.output.count)
-        return FALSE;
+    if (list.count >= list.output.count) return FALSE;
     CaptureWindowFacts facts{};
     facts.visible = IsWindowVisible(window) != 0;
-    if (!facts.visible)
-        return TRUE;
+    if (!facts.visible) return TRUE;
     DWORD process = 0;
     GetWindowThreadProcessId(window, &process);
     facts.own_process = process == list.own_process;
     facts.tool_window = (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) != 0;
     facts.owned = GetWindow(window, GW_OWNER) != nullptr;
     facts.shell = window == list.shell;
-    facts.minimized = IsIconic(window) != 0;
+    facts.minimized = (GetWindowLongPtrW(window, GWL_STYLE) & WS_MINIMIZE) != 0; // IsIconic's test
     DWORD cloaked = 0;
-    if (list.dwm)
-        list.dwm(window, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
+    WINCOMPATTRDATA attribute{18, &cloaked, sizeof(cloaked)}; // DWMWA_CLOAKED (maicord/platform/window/win32.hpp)
+    GetWindowCompositionAttribute(window, &attribute);
     facts.cloaked = cloaked != 0;
-    facts.title_chars = static_cast<u32>(maximum(GetWindowTextLengthW(window), 0));
+    wchar_t title[256];
+    facts.title_chars = static_cast<u32>(maximum(GetWindowTextW(window, title, 256), 0));
     RECT client{};
     GetClientRect(window, &client);
     facts.width = static_cast<u32>(maximum(client.right - client.left, 0L));
     facts.height = static_cast<u32>(maximum(client.bottom - client.top, 0L));
-    if (!capture_window_listed(facts))
-        return TRUE;
+    if (!capture_window_listed(facts)) return TRUE;
     CaptureSource& source = list.output[list.count];
     reset_value(&source);
-    wchar_t title[256];
-    if (GetWindowTextW(window, title, 256) <= 0)
-        return TRUE;
     name_from_wide(&source, title);
     source.handle = reinterpret_cast<u64>(window);
     source.process_id = process;
@@ -682,13 +626,10 @@ BOOL CALLBACK visit_window(HWND window, LPARAM parameter) {
 
 } // namespace
 
-CaptureSupport capture_support() noexcept {
-    return {true, true, false, os_build() >= kBuildCursorControl};
-}
+CaptureSupport capture_support() noexcept { return {true, true, false}; }
 
 u32 capture_sources(Slice<CaptureSource> output) noexcept {
-    SourceList list{output, 0, process_id(), GetShellWindow(),
-                    system_function<DwmAttribute>(L"dwmapi.dll", "DwmGetWindowAttribute")};
+    SourceList list{output, 0, process_id(), GetShellWindow()};
     EnumDisplayMonitors(nullptr, nullptr, visit_monitor, reinterpret_cast<LPARAM>(&list));
     // The primary screen first, then "Screen 1", "Screen 2", ... in that order.
     const u32 screens = list.count;
@@ -703,12 +644,11 @@ u32 capture_sources(Slice<CaptureSource> output) noexcept {
 
 bool capture_thumbnail(GpuDevice* device, const CaptureSource& source, u32 max_width, u32 max_height, u8* rgba,
                        u32* width, u32* height) noexcept {
-    if (!device)
-        return false;
+    if (!device) return false;
     *width = *height = 0;
     const bool window = source.kind == CaptureSourceKind::window;
-    if (window && (!IsWindow(reinterpret_cast<HWND>(source.handle)) || IsIconic(reinterpret_cast<HWND>(source.handle))))
-        return false;
+    const HWND hwnd = reinterpret_cast<HWND>(source.handle);
+    if (window && (!IsWindow(hwnd) || (GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_MINIMIZE))) return false;
     const HRESULT apartment = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     bool ok = false;
     ID3D11Texture2D* picture = nullptr;
@@ -735,8 +675,7 @@ bool capture_thumbnail(GpuDevice* device, const CaptureSource& source, u32 max_w
             close_object(frame);
             wgc_close(&w);
         }
-        if (arrived)
-            CloseHandle(arrived);
+        if (arrived) CloseHandle(arrived);
     } else if (!window) {
         IDXGIOutputDuplication* duplication = nullptr;
         RECT desktop{};
@@ -773,23 +712,19 @@ bool capture_thumbnail(GpuDevice* device, const CaptureSource& source, u32 max_w
         com_release(surface);
     }
     com_release(picture);
-    if (SUCCEEDED(apartment))
-        CoUninitialize();
+    if (SUCCEEDED(apartment)) CoUninitialize();
     return ok;
 }
 
 ScreenCapture* capture_start(const CaptureOptions& options, const CaptureSink& sink) noexcept {
-    if (!options.device || !options.source.handle)
-        return nullptr;
+    if (!options.device || !options.source.handle) return nullptr;
     auto* r = commit_pages<Runtime>();
-    if (!r)
-        return nullptr;
+    if (!r) return nullptr;
     copy_value(&r->options, options);
     copy_value(&r->sink, sink);
     r->stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     r->wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    if (r->stop && r->wake)
-        r->thread = thread_start(capture_thread, r, 256 * 1024, nullptr);
+    if (r->stop && r->wake) r->thread = thread_start(capture_thread, r, 256 * 1024, nullptr);
     if (!r->thread) {
         free_runtime(r);
         return nullptr;

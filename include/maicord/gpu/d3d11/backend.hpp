@@ -69,7 +69,6 @@ struct GpuSurface {
     HANDLE frame_latency_waitable;
     u32 buffer_width;
     u32 buffer_height;
-    u32 resize_buffer_reallocations;
 };
 
 // Frame timing: a disjoint query with two timestamps. One frame is bracketed by gpu_timer_begin and gpu_timer_end.
@@ -81,17 +80,15 @@ struct GpuTimer {
 
 inline constexpr u32 kGpuPagedTextureMaximumPages = 8;
 // Rows a paged texture backs at a time: one row of 64 KiB tiles (128 x 128 texels of 4 bytes, 256 x 256 of 1 byte).
-constexpr u16 gpu_paged_commit_rows(u32 texel_bytes) noexcept {
-    return texel_bytes == 1 ? 256 : 128;
-}
+constexpr u16 gpu_paged_commit_rows(u32 texel_bytes) noexcept { return texel_bytes == 1 ? 256 : 128; }
 // Every page samples through the one tiled texture: draws never split per page.
 inline constexpr bool kGpuPagedBindings = false;
 
 // A tiled texture (D3D11_RESOURCE_MISC_TILED) with its views and the tile pool backing it: each tile band of the
 // texture maps one band of pool tiles (band_slot holds that band + 1, 0 for none) or nothing. The pool grows by
 // ResizeTilePool, goes when nothing is backed, and otherwise shrinks to its last band in use once the GPU has passed
-// the event `unmapped`, ended after an unmap (`shrinking` while it is pending, `unmapped_again` when another unmap
-// came since); a band takes the lowest free one.
+// the event `unmapped` (made on the first unmap), ended after an unmap (`shrinking` while it is pending,
+// `unmapped_again` when another unmap came since); a band takes the lowest free one.
 struct GpuPagedTexture {
     GpuTexture* texture;
     GpuSrv* view;
@@ -110,15 +107,16 @@ struct GpuPagedTexture {
 };
 
 // Releases the reference and clears the handle; null is fine.
-template <typename T> inline void gpu_release(T*& handle) noexcept {
-    com_release(handle);
-}
+template <typename T> inline void gpu_release(T*& handle) noexcept { com_release(handle); }
 
 // Takes another reference to a handle that several owners share (a decoded frame's texture and views, the device a
 // decoder keeps); each owner releases its own with gpu_release. Other backends make the handles they share
 // retainable the same way.
-template <typename T> inline void gpu_retain(T* handle) noexcept {
-    handle->AddRef();
-}
+template <typename T> inline void gpu_retain(T* handle) noexcept { handle->AddRef(); }
+
+// After a large release (the window hidden a while): flushes the immediate context, so the runtime destroys what was
+// released, and trims the device (IDXGIDevice3::Trim), so the driver returns its internal buffers. Rendering state
+// stays; the next frames allocate what they need again.
+void gpu_device_trim(GpuContext* context);
 
 } // namespace maicord

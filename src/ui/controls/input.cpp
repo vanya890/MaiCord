@@ -36,14 +36,12 @@ UiRect ui_select_text_rect(const UiSettingsLayoutTokens& tokens, const UiRect& f
     return {field.left + tokens.metric.field_padding, field.top, field.right - ui_rect_height(field), field.bottom};
 }
 
-bool ui_select_paint(PaintStream* paint, const UiSettingsTokens& tokens, const UiRect& field, bool open,
-                     UiControlState state, bool error) noexcept {
-    if (!ui_input_shell_paint(paint, tokens, field,
-                              {state.enabled, state.hovered, state.pressed, state.focused || open}, error))
-        return false;
+bool ui_select_paint(PaintStream* paint, const UiSettingsTokens& tokens, const UiRect& field, UiControlState state,
+                     bool error) noexcept {
+    if (!ui_input_shell_paint(paint, tokens, field, state, error)) return false;
     const float icon = tokens.metric.nav_icon + 2, cell = ui_rect_height(field);
     const float cx = field.right - cell * .5f, cy = (field.top + field.bottom) * .5f;
-    return ui_icon_paint(paint, open ? UiIcon::chevron_up : UiIcon::chevron_down,
+    return ui_icon_paint(paint, UiIcon::chevron_down,
                          {cx - icon * .5f, cy - icon * .5f, cx + icon * .5f, cy + icon * .5f},
                          ui_settings_color_alpha(tokens.color.text_strong, state.enabled ? 1.f : tokens.disabled_alpha));
 }
@@ -85,8 +83,7 @@ bool ui_settings_button_paint(PaintStream* paint, const UiSettingsTokens& tokens
     bool ok = (!fill.alpha && !border.alpha) ||
               paint_stream_push_rounded_border(paint, rect, ui_settings_color_alpha(fill, alpha),
                                                ui_settings_color_alpha(border, alpha), radius, 1);
-    if (ok && state.focused)
-        ok = ui_settings_focus_paint(paint, tokens, rect, radius);
+    if (ok && state.focused) ok = ui_settings_focus_paint(paint, tokens, rect, radius);
     return ok;
 }
 
@@ -104,8 +101,7 @@ bool ui_settings_button_progress_paint(PaintStream* paint, const UiSettingsToken
              paint_stream_push_rounded(paint, rect, ui_settings_color_alpha(c.brand, alpha), radius) &&
              paint_stream_pop_clip(paint);
     }
-    if (ok && state.focused)
-        ok = ui_settings_focus_paint(paint, tokens, rect, radius);
+    if (ok && state.focused) ok = ui_settings_focus_paint(paint, tokens, rect, radius);
     return ok;
 }
 
@@ -117,17 +113,6 @@ Color ui_settings_button_text(const UiSettingsTokens& tokens, UiSettingsButtonVa
                         : variant == UiSettingsButtonVariant::critical_secondary ? c.critical_text
                                                                                  : c.text_strong;
     return ui_settings_color_alpha(color, state.enabled ? 1.f : tokens.disabled_alpha);
-}
-
-bool ui_settings_shadow_paint(PaintStream* paint, const UiRect& rect, float radius, float spread, float alpha) noexcept {
-    // Three widening layers approximate a blurred drop shadow offset downward.
-    for (u32 i = 0; i < 3; ++i) {
-        const float grow = spread * (i + 1) / 3.f, offset = spread * .5f;
-        if (!paint_stream_push_rounded(paint, rect.left - grow, rect.top - grow + offset, rect.right + grow,
-                                       rect.bottom + grow + offset, {0, 0, 0, alpha / 3.f}, radius + grow))
-            return false;
-    }
-    return true;
 }
 
 } // namespace maicord

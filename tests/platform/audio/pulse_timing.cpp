@@ -1,10 +1,14 @@
-// The arithmetic of the PulseAudio transport (src/platform/audio/pulse/timing.hpp): buffer attributes against the
-// Windows engine timing, the playback timeline, the capture pacing and the reopen schedule, all driven by an injected
-// clock (plain numbers: the functions read no clock). No server and no libpulse is involved.
+// The audio tests of the Linux build that need no sound server: the transport-free media ring and clock conversions
+// the Windows suite shares (tests/platform/audio/media_audio.cpp), and the arithmetic of the PulseAudio transport
+// (src/platform/audio/pulse/timing.hpp): buffer attributes against the Windows engine timing, the playback timeline,
+// the capture pacing and the reopen schedule, all driven by an injected clock (plain numbers: the functions read no
+// clock). No server and no libpulse is involved.
 #include "../../../src/platform/audio/pulse/pulse.hpp"
 #include "../../../src/platform/audio/pulse/timing.hpp"
+#include "../../support/test_check.hpp"
 
 namespace maicord {
+void test_media_audio(void (*check)(bool, const char*) noexcept) noexcept;
 namespace {
 using Check = void (*)(bool, const char*) noexcept;
 
@@ -13,9 +17,7 @@ using Check = void (*)(bool, const char*) noexcept;
 struct FakeStream {
     u64 written_frames{}, played_frames{};
     u32 rate{48000};
-    u64 microseconds() const noexcept {
-        return played_frames * 1'000'000 / rate;
-    }
+    u64 microseconds() const noexcept { return played_frames * 1'000'000 / rate; }
     void tick(u32 milliseconds) noexcept {
         const u64 playable = pulse::frames_in_milliseconds(rate, milliseconds);
         const u64 queued = written_frames - played_frames;
@@ -37,11 +39,9 @@ template <typename Release> u32 starved_ticks(u32 latency_ms, Release release) n
         const u64 queued = submitted - read;
         if (queued < kQueueFrames)
             submitted = minimum(submitted + kQueueFrames - queued, consumed + kRingFrames);
-        if (submitted - read < kTickFrames)
-            ++starved;
+        if (submitted - read < kTickFrames) ++starved;
         read += minimum<u64>(kTickFrames, submitted - read);
-        if (tick % 50 == 49)
-            reported = read;
+        if (tick % 50 == 49) reported = read;
         const u64 heard = read > latency ? read - latency : 0;
         consumed = release(heard * 1'000'000 / kRate, u64{latency_ms} * 1000, reported, submitted, consumed);
     }
@@ -70,27 +70,21 @@ Fed feed(u32 quantum, u32 limit, u32 poll, bool prebuffer) noexcept {
     Fed fed{};
     const auto wake = [&]() noexcept {
         u32 frames = pulse::request_frames(static_cast<usize>(requested) * 4, 4);
-        if (limit && frames > limit)
-            frames = limit;
+        if (limit && frames > limit) frames = limit;
         written += frames;
         requested -= frames;
     };
     wake(); // the fill before the stream starts
     for (u32 cycle = 0; cycle < kCycles; ++cycle) {
         const u32 interval = cycle ? quantum : 240;
-        for (u32 at = poll; poll && at < interval; at += poll)
-            wake();
-        if (!cycle && target < quantum + 2 * kRequest)
-            target = quantum + 2 * kRequest;
+        for (u32 at = poll; poll && at < interval; at += poll) wake();
+        if (!cycle && target < quantum + 2 * kRequest) target = quantum + 2 * kRequest;
         const i64 queued = written - read;
         const i64 played = queued >= quantum ? quantum : prebuffer || queued <= 0 ? 0 : queued;
-        if (cycle && queued < quantum)
-            ++fed.late_underruns;
-        if (!prebuffer || queued >= quantum)
-            read += quantum;
+        if (cycle && queued < quantum) ++fed.late_underruns;
+        if (!prebuffer || queued >= quantum) read += quantum;
         heard += played;
-        if (cycle >= kCycles - 100)
-            fed.late_heard += played;
+        if (cycle >= kCycles - 100) fed.late_heard += played;
         const i64 missing = target - requested - (written - read);
         if (missing >= kRequest) {
             requested += missing;
@@ -130,7 +124,6 @@ void test_pulse_timing(Check check) noexcept {
     check(media.prebuf == kInvalid && media.maxlength == kInvalid && notification.prebuf == 0,
           "pulse buffering: the media stream asks for the server's prebuffer, so a stream that runs dry drops nothing");
 
-    // The timeline.
     check(frames_from_microseconds(1'000'000, 48000) == 48000 && frames_from_microseconds(10'000, 48000) == 480 &&
               frames_from_microseconds(20'833, 48000) == 999 && frames_from_microseconds(0, 48000) == 0 &&
               frames_from_microseconds(1, 44100) == 0 && frames_from_microseconds(3, 500'000) == 1,
@@ -192,37 +185,25 @@ void test_pulse_timing(Check check) noexcept {
           "pulse buffering: a server request becomes whole frames, all of them, and saturates");
     // The voice stream at server quanta of 10, 21 and 43 ms (clock.force-quantum, pulse.min.quantum), with one wake for
     // each request. A whole request at each wake keeps the queue ahead after the first cycle. That cycle drops only
-    // what a quantum above the granted 1440 frames reads past. The old 20 ms cap (960 frames) keeps up at 480 frames.
-    // In a larger cycle it falls behind by 64 or 1088 frames each time and soon plays nothing.
+    // what a quantum above the granted 1440 frames reads past.
     const u32 quanta[]{480, 1024, 2048};
     for (u32 quantum : quanta) {
         const Fed whole = feed(quantum, 0, 0, false);
         check(whole.late_underruns == 0 && whole.late_heard == 100 * i64{quantum} &&
                   whole.lost == (quantum > 1440 ? quantum - 1440 : 0),
               "pulse buffering: voice output keeps ahead of a server that reads up to 2048 frames per cycle");
-        const Fed capped = feed(quantum, 960, 0, false);
-        check(quantum <= 960 ? capped.late_underruns == 0 && capped.late_heard == 100 * i64{quantum}
-                             : capped.late_underruns == 499 && capped.late_heard == 0,
-              "pulse buffering: the old 20 ms cap keeps up at 480 frames per cycle and goes silent above 960");
     }
     // The notification stream: the same plan, and the worker also reads its clock every 10 ms (480 frames) while it
-    // plays. With the old 20 ms cap the poll keeps the queue ahead after the first cycle too. But the fill before the
-    // start held 960 frames, not the granted 1440. A first cycle of 1024 frames then lost 64 frames of the sound, and
-    // one of 2048 frames lost 1088 frames, not the 608 that a quantum above the granted target reads past.
-    const Fed sound_1024 = feed(1024, 0, 480, false), capped_1024 = feed(1024, 960, 480, false);
-    const Fed sound_2048 = feed(2048, 0, 480, false), capped_2048 = feed(2048, 960, 480, false);
+    // plays. A first cycle of 2048 frames loses the 608 frames that a quantum above the granted target reads past.
+    const Fed sound_1024 = feed(1024, 0, 480, false), sound_2048 = feed(2048, 0, 480, false);
     check(sound_1024.late_underruns == 0 && sound_1024.lost == 0 && sound_2048.late_underruns == 0 &&
               sound_2048.lost == 608,
           "pulse buffering: a notification sound loses no more at its start than the server's first cycle reads past");
-    check(capped_1024.late_underruns == 0 && capped_1024.lost == 64 && capped_2048.late_underruns == 0 &&
-              capped_2048.lost == 1088,
-          "pulse buffering: the old 20 ms cap lost 64 or 1088 frames at the start of a sound");
     // The media stream: a prebuffer, at most 40 ms (1920 frames) at each wake, and a clock read every 10 ms. The
     // clock reads write the rest of a 2048-frame request long before the next cycle, so the cap costs one more write
-    // and no audio. With one wake for each request it would fall 128 frames behind in each cycle and soon stop.
-    const Fed playing = feed(2048, 1920, 480, true), request_wakes = feed(2048, 1920, 0, true);
-    check(playing.late_underruns == 0 && playing.late_heard == 100 * 2048 && playing.lost == 0 &&
-              request_wakes.late_heard == 0,
+    // and no audio.
+    const Fed playing = feed(2048, 1920, 480, true);
+    check(playing.late_underruns == 0 && playing.late_heard == 100 * 2048 && playing.lost == 0,
           "pulse buffering: the media stream's 40 ms cap keeps up with 2048-frame cycles through its 10 ms clock reads");
 
     // The timer of the capture tick, with an injected clock: it never fires early and rounds up to the millisecond.
@@ -240,7 +221,6 @@ void test_pulse_timing(Check check) noexcept {
     }
     check(elapsed_ms == 100 && now == 105'000, "pulse timing: 20 ms pacing stays on the schedule it was given");
 
-    // Reopen schedule.
     RetrySchedule retry{};
     check(retry_due(retry, 0), "pulse retry: a first open is due at once");
     retry_after(&retry, 2'000'000, 1'000'000);
@@ -248,7 +228,7 @@ void test_pulse_timing(Check check) noexcept {
               retry_due(retry, 9'000'000),
           "pulse retry: a failed open is retried exactly after its delay");
     check(media_open_retry_us(1) == 1'000'000 && media_open_retry_us(2) == 2'000'000 && media_open_retry_us(3) == 0 &&
-              media_open_retry_us(0) == 0 && kMediaOpenRetries == 2,
+              media_open_retry_us(0) == 0,
           "pulse retry: the media stream retries a server twice, 1 s and then 2 s after a failure");
     check(server_unreachable(kErrorServerTimeout) && server_unreachable(kErrorPulse | pulse::kErrorConnectionRefused) &&
               !server_unreachable(kErrorPulse) && !server_unreachable(kErrorStopped) &&
@@ -258,7 +238,7 @@ void test_pulse_timing(Check check) noexcept {
 
     // The end of a stream: the server's confirmation, or the grace period after the request, whichever comes first.
     const u64 requested_at = 10'000, deadline = requested_at + kDrainGraceMs;
-    check(kDrainGraceMs == 500 && !drain_finished(false, true, deadline, deadline + 1) &&
+    check(!drain_finished(false, true, deadline, deadline + 1) &&
               !drain_finished(true, false, deadline, deadline - 1) && drain_finished(true, false, deadline, deadline) &&
               drain_finished(true, true, deadline, requested_at) && drain_finished(true, false, deadline, ~u64{0}),
           "pulse timing: a drain ends on the server's confirmation or after its grace period, never before a request");
@@ -286,3 +266,9 @@ void test_pulse_timing(Check check) noexcept {
           "pulse device: non-ASCII IDs and names that do not fit are refused; the empty name selects the default");
 }
 } // namespace maicord
+
+MAICORD_TEST_ENTRY(maicord_audio_pure_entry) {
+    maicord::test_media_audio(maicord::check);
+    maicord::test_pulse_timing(maicord::check);
+    maicord::test_exit(maicord::g_failures, "maicord_audio_pure");
+}

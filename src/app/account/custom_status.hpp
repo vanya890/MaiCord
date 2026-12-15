@@ -1,20 +1,18 @@
 #pragma once
-#include "maicord/app/net/rest_client.hpp"
 #include "maicord/protocol/user/self_status_settings.hpp"
 
+namespace maicord { struct ProfileScene; }
 namespace maicord::app_detail {
-// Effective custom status: a queued choice, else the saved settings. False
-// while the status group is not known.
+// Effective custom status: the edit the settings store holds, else the saved one. False while the synced settings
+// are not loaded.
 bool application_custom_status_snapshot(SelfCustomStatus*) noexcept;
 bool application_custom_status_available() noexcept;
-// Queues a replacement; an empty or null status clears it.
+// Saves a replacement through the settings store (application_self_status_publish); an empty or null status clears
+// it.
 bool application_custom_status_request(const SelfCustomStatus*) noexcept;
 // Expiry clears the saved status and projects the account's own appearance.
-void application_custom_status_tick(u64 now_ms) noexcept;
-// PRIMARY lane, sharing the settings slot with the status choice.
-bool application_custom_status_pending(u64 now_ms) noexcept;
-bool application_custom_status_submit(u64 request_id, u64 now_ms) noexcept;
-bool application_custom_status_response(const RestClientResponse&, Utf8View) noexcept;
+void application_custom_status_tick() noexcept;
+// The expiry of the shown status.
 u64 application_custom_status_next_wake() noexcept;
 void application_custom_status_clear() noexcept;
 
@@ -25,8 +23,11 @@ bool application_custom_status_active() noexcept;
 void application_custom_status_close(bool restore_focus = true) noexcept;
 void application_custom_status_release() noexcept;
 bool application_custom_status_synchronize() noexcept;
+#if defined(MAICORD_TOUCH_SHELL)
+// The touch page's preview card while it shows (its media load as the profile editor's preview does), or null.
+ProfileScene* application_custom_status_preview() noexcept;
+#endif
 // Inline editor engine while the page is open (accessibility SetValue).
 struct SettingsLayer;
 SettingsLayer* application_custom_status_settings_layer() noexcept;
-u64 application_custom_status_caret_wake() noexcept;
-} // namespace maicord::app_detail
+}

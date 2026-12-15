@@ -8,11 +8,7 @@ namespace maicord {
 inline constexpr u32 kClientThemeDocumentMaximumBytes = 64u * 1024u;
 inline constexpr u32 kClientThemeNameMaximumBytes = 128;
 inline constexpr u32 kClientThemeDocumentMaximumDepth = 8;
-enum class ClientThemeBase : u8 {
-    dark,
-    light,
-    amoled
-};
+enum class ClientThemeBase : u8 { dark, light, amoled };
 enum class ClientThemeDocumentError : u8 {
     none,
     capacity,
@@ -85,28 +81,26 @@ constexpr ClientThemePhaseMix client_theme_phase_at(u32 minute_of_day) noexcept 
     return {phase, (phase + 1u) & 3u, x * x * (3 - 2 * x)};
 }
 struct ClientThemeDocument {
-    Theme theme{};
-    UiThemeTypography typography{};
-    UiThemeMetrics metrics{};
-    char name[kClientThemeNameMaximumBytes + 1]{};
-    u32 name_bytes{};
+    Theme theme;
+    UiThemeTypography typography;
+    UiThemeMetrics metrics;
+    char name[kClientThemeNameMaximumBytes + 1];
+    u32 name_bytes;
     ClientThemeBase base{ClientThemeBase::dark};
     // Component tier: zero colours keep their semantic-derived defaults.
-    UiThemeIcons icons{};
-    UiThemeSettings settings{};
-    ClientThemeEffect effect{};
-    ClientThemeVariants variants{};
+    UiThemeIcons icons;
+    UiThemeSettings settings;
+    ClientThemeEffect effect;
+    ClientThemeVariants variants;
 };
 inline bool client_theme_document_scheduled(const ClientThemeDocument& document) noexcept {
     return (document.variants.bases[0] | document.variants.bases[1] | document.variants.bases[2] |
             document.variants.bases[3]) != 0;
 }
 struct ClientThemeDocumentResult {
-    ClientThemeDocumentError error{};
-    u32 error_offset{}, unsupported_fields{};
-    bool ok() const noexcept {
-        return error == ClientThemeDocumentError::none;
-    }
+    ClientThemeDocumentError error;
+    u32 error_offset, unsupported_fields;
+    bool ok() const noexcept { return error == ClientThemeDocumentError::none; }
 };
 ClientThemeDocument client_theme_document_defaults(ClientThemeBase = ClientThemeBase::dark) noexcept;
 bool client_theme_document_valid(const ClientThemeDocument&) noexcept;
@@ -136,8 +130,6 @@ struct ClientThemeClock {
     u32 minute, month, day;
 };
 ClientThemeClock client_theme_follow(const ClientThemeEffect&, ClientThemeClock, float month, float phase) noexcept;
-// Every colour of *to (core and semantic) moved from `from` by 1 - amount: amount 0 is `from`, 1 is *to.
-void client_theme_mix(Theme* to, const Theme& from, float amount) noexcept;
 // A theme change glides (theme_publication.cpp): the colours, and a background gradient beside them, move from the
 // look that showed to the new one on the shared ease-in-out curve (ui_motion_curve_sample), one step a frame. A
 // change the user makes (applying a theme, a built-in palette, a knob the theme follows) takes kClientThemeGlideMs;
@@ -147,4 +139,4 @@ inline constexpr u32 kClientThemeGlideMs = 600;
 // looks have as many stops, fades in or out against a flat background, and otherwise passes through flat halfway;
 // a change of background effect shows at once. True while the glide runs; false leaves *to whole.
 bool client_theme_glide(Theme* to, const Theme& from, u64 elapsed_ms, u32 duration_ms) noexcept;
-} // namespace maicord
+}

@@ -6,10 +6,10 @@
 #include "maicord/core/win32_types.hpp"
 #include "maicord/os/wait.hpp"
 
-// Files, directories and file mappings (D17): open, read, write, atomic replace, identity, enumeration,
+// Files, directories and file mappings: open, read, write, atomic replace, identity, enumeration,
 // directory watch and mapped views, with the Win32 semantics the shared code relies on.
 //
-//   * Paths are UTF-16 `wchar_t` strings with either separator (D16). Windows hands them to the system as they
+//   * Paths are UTF-16 `wchar_t` strings with either separator. Windows hands them to the system as they
 //     are; Linux converts them to UTF-8 and '/' at the call (a file name that holds a backslash cannot be named).
 //   * A failed call returns false (file_open: INVALID_HANDLE_VALUE) and leaves the Win32 error number in
 //     thread_last_error(); Linux maps errno onto the numbers shared code compares (maicord/os/linux/error.hpp).
@@ -29,18 +29,14 @@ namespace maicord {
 
 using FileHandle = HANDLE;
 
-// How a file is accessed.
 enum class FileAccess : u8 {
     read,
     write,
     read_write,
-    // Every write goes to the end (FILE_APPEND_DATA / O_APPEND).
-    append,
     // Neither read nor write: stat the file, or pin a directory (with kFileDirectory) to open things under it.
     attributes,
 };
 
-// What happens when the path does and does not exist.
 enum class FileCreate : u8 {
     // Fails when the file is missing.
     existing,
@@ -106,8 +102,6 @@ struct FileStat {
     u64 change;
     Win32FileIdInfo id;
 };
-
-enum class FileSeek : u8 { begin, current, end };
 
 // One directory entry; dir_next never returns "." or "..".
 struct DirEntry {
@@ -176,10 +170,10 @@ bool file_close(FileHandle file) noexcept;
 bool file_read(FileHandle file, void* buffer, u32 bytes, u32* read) noexcept;
 // The same from `offset`; the current position afterwards is unspecified (Windows moves it, Linux does not).
 bool file_read_at(FileHandle file, u64 offset, void* buffer, u32 bytes, u32* read) noexcept;
-// Writes all `bytes` at the current position (the end, for FileAccess::append). *written is the count.
+// Writes all `bytes` at the current position. *written is the count.
 bool file_write(FileHandle file, const void* buffer, u32 bytes, u32* written) noexcept;
-// Moves the position; *position (optional) receives the new one.
-bool file_seek(FileHandle file, i64 offset, FileSeek origin, u64* position = nullptr) noexcept;
+// Moves the position to `offset` bytes from the start.
+bool file_seek(FileHandle file, u64 offset) noexcept;
 bool file_size(FileHandle file, u64* bytes) noexcept;
 // Writes the file's data and metadata to the storage (FlushFileBuffers / fsync).
 bool file_flush(FileHandle file) noexcept;
@@ -187,11 +181,16 @@ bool file_flush(FileHandle file) noexcept;
 // Metadata of an open file, and of a path (not following a final link: a link reports FileKind::link).
 bool file_stat(FileHandle file, FileStat* stat) noexcept;
 bool file_path_stat(const wchar_t* path, FileStat* stat) noexcept;
+// Whether a file is at `path` and, with `kind`, its kind (not following a final link), in one system call
+// (GetFileAttributesW, statx). On Windows anything but a directory or a reparse point reports FileKind::regular. False
+// (and the error) when nothing is there.
+bool file_path_kind(const wchar_t* path, FileKind* kind) noexcept;
 // Just the write and change times, in one cheap query.
 bool file_times(FileHandle file, u64* last_write, u64* change) noexcept;
 
 // Moves `from` over `to`, replacing it atomically. `durable` makes the move reach the storage before the call
-// returns (MOVEFILE_WRITE_THROUGH; on Linux fsync of the file and then of the directory).
+// returns (MOVEFILE_WRITE_THROUGH; on Linux fsync of the directory). The file's bytes are the caller's: file_flush
+// them first when they must survive a power loss.
 bool file_replace(const wchar_t* from, const wchar_t* to, bool durable) noexcept;
 // Moves `from` to `to` durably (as file_replace with `durable`) and fails with ERROR_ALREADY_EXISTS when `to` exists.
 bool file_rename_noreplace(const wchar_t* from, const wchar_t* to) noexcept;
@@ -229,3 +228,15 @@ bool dir_watch_changed(DirWatch* watch) noexcept;
 void dir_watch_close(DirWatch* watch) noexcept;
 } // namespace maicord
 #endif
+
+namespace maicord {
+// Writes `bytes` of `data` as the whole file at `path`, made or truncated; true when every byte was written.
+inline bool file_write_new(const wchar_t* path, const void* data, u32 bytes) noexcept {
+    const FileHandle file = file_open(path, {FileAccess::write, FileCreate::create_always, 0, 0});
+    if (file == INVALID_HANDLE_VALUE) return false;
+    u32 written = 0;
+    const bool saved = file_write(file, data, bytes, &written) && written == bytes;
+    file_close(file);
+    return saved;
+}
+} // namespace maicord

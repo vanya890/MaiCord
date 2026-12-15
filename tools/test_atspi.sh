@@ -21,8 +21,8 @@
 set -uo pipefail
 
 repository="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
-binary="${MAICORD_CLIENT:-$HOME/mc-build/MaiCord}"
-out="${MAICORD_ATSPI_OUT:-$HOME/mc-atspi-test}"
+binary="$HOME/mc-build/MaiCord"
+out="$HOME/mc-atspi-test"
 orca=0
 
 while [ "$#" -gt 0 ]; do
@@ -30,7 +30,7 @@ while [ "$#" -gt 0 ]; do
         --binary) binary="$2"; shift 2 ;;
         --out) out="$2"; shift 2 ;;
         --orca) orca=1; shift ;;
-        -h|--help) sed -n '2,18p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,/^$/s/^# \{0,1\}//p' "$0"; exit 0 ;;
         *) echo "Unknown argument: $1" >&2; exit 2 ;;
     esac
 done
@@ -51,7 +51,7 @@ done
 [ -n "$launcher" ] || skip "at-spi-bus-launcher is not installed (at-spi2-core)"
 python3 -c 'import gi; gi.require_version("Atspi", "2.0"); from gi.repository import Atspi' 2>/dev/null ||
     skip "python3 gi with gir1.2-atspi-2.0 is not installed"
-[ -x "$binary" ] || { echo "No client at $binary (tools/build_linux.sh --keep-intermediates builds it)" >&2; exit 1; }
+[ -x "$binary" ] || { echo "No client at $binary (tools/build.sh --keep-intermediates builds it)" >&2; exit 1; }
 if [ "$orca" = 1 ]; then
     command -v orca >/dev/null || skip "orca is not installed"
 fi
@@ -96,16 +96,9 @@ done
 sleep 1
 
 # Headless sway, as tools/test_client_wayland.sh.
-cat > "$out/sway.conf" <<EOF
-output * resolution 1280x800
-default_border none
-xwayland disable
-default_floating_border none
-focus_follows_mouse no
-EOF
 # shellcheck source=tools/sway_test.sh
 source "$repository/tools/sway_test.sh"
-sway_test_start "$out/sway.conf" "$out/sway.log" || exit 1
+sway_test_start "$out" headless 1 800 || exit 1
 pids+=("$sway_pid")
 
 profile="$out/profile"

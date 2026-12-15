@@ -51,6 +51,11 @@ struct ForumPostFieldView {
 struct ForumPostStyle {
     float maximum_width = 560, inset = 16, padding = 20, gap = 10;
     float title_height = 44, body_height = 176, corner_radius = 6;
+#if defined(MAICORD_TOUCH_SHELL)
+    // Nonzero on a phone: the composer is a page of its own (Discord Android's ForumComposer), the whole viewport
+    // with no margin or corner. A float, so the hashed style has no padding bytes.
+    float page = 0;
+#endif
 };
 // Borrowed labels and model bytes must outlive renderer rebuild and drawing.
 struct ForumPostContent {
@@ -61,10 +66,10 @@ struct ForumPostContent {
     ConstSlice<ForumPostTagView> tags;
     ConstSlice<UiAttachmentDraftView> attachments;
     Utf8View add_files, attachment_status;
-    UiAttachmentDraftStyle attachment_style{};
+    UiAttachmentDraftStyle attachment_style;
     bool can_add_files;
     bool editable, can_accept, focus_visible, uncertain, risk_acknowledged;
-    ForumPostStyle style{};
+    ForumPostStyle style;
     u16 measure_revision{1};
 };
 struct ForumPostTarget {

@@ -28,6 +28,20 @@ inline constexpr u32 kMessageComposerPlaceholderBytes = 512;
 inline constexpr u32 kMessageComposerCommandBarBytes = 1536;
 // The slash command option bar, stacked over the editor like the reply bar.
 inline constexpr float kMessageComposerCommandBarHeight = 32.0f;
+#if defined(MAICORD_TOUCH_SHELL)
+// The touch shell's composer, as in Discord's mobile app: one box with this corner radius, the reply strip across
+// its top, and the input row inset alike on every side, with buttons this large. Send is a rounded square whose
+// corner is concentric with the box's (radius minus inset).
+inline constexpr float kMessageComposerTouchRadius = 16, kMessageComposerTouchInset = 8,
+                       kMessageComposerTouchButton = 40;
+#endif
+// An announcement channel the account cannot post in: Follow replaces the editor, as in Discord. The editor shows
+// the notice (the placeholder) and Send becomes the Follow button. The bar keeps one row with the button after the
+// notice; the touch shell's card centres the notice over a full-width button.
+enum class MessageComposerFollow : u8 { none, bar, card };
+inline constexpr float kMessageComposerFollowButtonWidth = 96.0f, kMessageComposerFollowButtonHeight = 40.0f;
+// The touch card's inset of its button from the card's sides and bottom, and the gap over the button.
+inline constexpr float kMessageComposerFollowCardInset = 20.0f, kMessageComposerFollowCardGap = 16.0f;
 
 enum class MessageComposerProjectionKind : u8 {
     user,
@@ -77,18 +91,25 @@ struct MessageComposerProjectionContext {
     const ChatStateStore* state;
     u64 guild_id;
     // Replaces the "Message #channel" placeholder while non-empty.
-    Utf8View placeholder_override{};
-    MessageComposerCommand command{};
+    Utf8View placeholder_override;
+    MessageComposerCommand command;
     // The selected command's typed options, in source order, drawn as option chips.
-    u32 option_chip_count{};
-    MessageComposerOptionChip option_chips[25]{};
+    u32 option_chip_count;
+    MessageComposerOptionChip option_chips[25];
     // The option bar over the editor while a command is selected:
     // the active option's name and description (its failed check instead when
     // error), else "/command" and its description. Empty name: no bar.
-    Utf8View command_bar_name{}, command_bar_detail{};
-    bool command_bar_error{};
+    Utf8View command_bar_name, command_bar_detail;
+    bool command_bar_error;
+#if defined(MAICORD_TOUCH_SHELL)
+    // The touch shell's composer box, and the reply author's role colour (0xRRGGBB; 0 for none) for its strip.
+    bool touch;
+    u32 reply_name_color;
+#endif
+    // Follow replaces the editor; the host sets the notice as placeholder_override.
+    MessageComposerFollow follow;
     // Game mention names (<@$id>); null shows every game as unknown.
-    const GameStore* games{};
+    const GameStore* games;
 };
 
 struct MessageComposerProjectionSpan {
@@ -98,8 +119,8 @@ struct MessageComposerProjectionSpan {
     u32 display_last;
     u32 color;
     MessageComposerProjectionKind kind;
-    u64 target;
     bool animated;
+    u64 target;
 };
 
 enum class MessageComposerControl : u8 {
@@ -119,19 +140,13 @@ enum class MessageComposerControl : u8 {
     command_close,
 };
 
-enum class MessageComposerSceneError : u8 {
-    none,
-    invalid_input,
-    layout,
-};
+enum class MessageComposerSceneError : u8 { none, invalid_input, layout };
 
 struct MessageComposerSceneResult {
     MessageComposerSceneError error;
     bool changed;
 
-    constexpr bool ok() const noexcept {
-        return error == MessageComposerSceneError::none;
-    }
+    constexpr bool ok() const noexcept { return error == MessageComposerSceneError::none; }
 };
 
 // One line's piece of a slash command option chip in edit-content DIPs: the
@@ -148,29 +163,35 @@ struct MessageComposerPresentationInput {
     bool geometry_active;
     bool caret_visible;
     ConstSlice<TextCompositionMark> composition;
-    ConstSlice<MessageComposerChipGeometry> chips{};
+    ConstSlice<MessageComposerChipGeometry> chips;
 };
 
 struct MessageComposerAttachmentInput {
     Utf8View label;
     bool ready;
     bool can_attach;
-    bool retained_content{};
-    // Tiles replace the one-line label with the upload strip. The label stays
-    // the send-admission summary; tile strings are copied by the update.
-    ConstSlice<UiComposerAttachmentTile> tiles{};
+    bool retained_content;
+    // The tiles show as the upload strip; the label is the send-admission summary that comes with them. Tile
+    // strings are copied by the update.
+    ConstSlice<UiComposerAttachmentTile> tiles;
+#if defined(MAICORD_TOUCH_SHELL)
+    // The touch layout's Send takes attachments still on their way (none failed or being prepared): the send waits
+    // for them (`send_waiting`, Send's icon turning into the sending one), as Discord's does.
+    bool uploading;
+    bool send_waiting;
+#endif
 };
 
-// Height class of the attachment row: none, the 28 DIP label, or the strip.
+// Height class of the attachment row: none or the upload strip (the touch box's strip over the box).
 enum MessageComposerAttachmentRow : u8 {
     message_composer_attachment_row_none = 0,
-    message_composer_attachment_row_label = 1,
-    message_composer_attachment_row_strip = 2,
+    message_composer_attachment_row_strip = 1,
+#if defined(MAICORD_TOUCH_SHELL)
+    message_composer_attachment_row_touch = 2,
+#endif
 };
 constexpr u8 message_composer_attachment_row(const MessageComposerAttachmentInput& input) noexcept {
-    return input.tiles.count ? message_composer_attachment_row_strip
-           : input.label.bytes ? message_composer_attachment_row_label
-                               : message_composer_attachment_row_none;
+    return input.tiles.count ? message_composer_attachment_row_strip : message_composer_attachment_row_none;
 }
 
 inline constexpr u32 kMessageComposerAttachmentNameBytes = 256;
@@ -211,7 +232,6 @@ struct MessageComposerScene {
     UiWidgetHandle reply;
     UiWidgetHandle reply_mention;
     UiWidgetHandle reply_cancel;
-    // The selected slash command's option bar and its close button.
     UiWidgetHandle command_bar, command_close;
     UiWidgetHandle attachments;
     UiWidgetHandle add_attachment;
@@ -263,15 +283,11 @@ struct MessageComposerScene {
     bool can_attach;
     bool caret_visible;
     bool active;
-    bool owns_storage;
     bool mention_reply_author;
     bool reply_mention_visible;
     bool retained_content;
     bool status_is_error;
     bool reply_sendable;
-    // Status line tone when not an error: 0 neutral, 1 accent, 2 positive,
-    // 3 warning, 4 critical (plugin notices).
-    u8 status_tone;
     // The status line is someone typing, not a notice: its dots pulse at
     // typing_phase (typing_indicator.hpp), which the host's frame clock sets.
     bool typing_dots;
@@ -283,14 +299,40 @@ struct MessageComposerScene {
     u8 typing_name_count;
     bool typing_collapsible;
     bool geometry_dirty;
+#if defined(MAICORD_TOUCH_SHELL)
+    // The media sheet is open (the host sets it): the add button shows a close icon, as Discord Android's '+' turns
+    // into an X.
+    bool media_sheet;
+    // The attachments' uploads Send takes, and a send waiting for them (MessageComposerAttachmentInput).
+    bool attachments_uploading, send_waiting;
+#endif
     // Visible plugin_slots, from the composer toolbar plugin query.
     u8 plugin_count;
     // The account's premium_type, from the last projection (message length).
     u8 premium_type;
+#if defined(MAICORD_TOUCH_SHELL)
+    // The touch shell's composer box, and the reply author's role colour (0xRRGGBB; 0 for none).
+    bool touch;
+    u32 reply_name_color;
+#endif
+    // The Follow notice of an announcement channel, from the last projection.
+    MessageComposerFollow follow;
     // Voice message presentation (borrowed from the host until the next set).
     UiComposerVoiceMode voice_mode;
     const UiComposerVoiceView* voice;
+#if defined(MAICORD_TOUCH_SHELL)
+    // The expression keyboard shows in the soft keyboard's place: the emoji button shows the keyboard, which it brings
+    // back (the host sets it).
+    bool expression_keyboard;
+#endif
 };
+
+#if defined(MAICORD_TOUCH_SHELL)
+// The touch shell's composer box (kMessageComposerTouchRadius); Follow's card keeps its own layout.
+inline bool message_composer_scene_touch_box(const MessageComposerScene& scene) noexcept {
+    return scene.touch && scene.follow == MessageComposerFollow::none;
+}
+#endif
 
 // Bot identity replaces the attachment button for a selected command.
 UiRect message_composer_scene_command_avatar(const MessageComposerScene&) noexcept;
@@ -308,11 +350,14 @@ bool message_composer_scene_bind_theme_styles(MessageComposerScene* scene,
 // wrap into additional toolbar rows.
 float message_composer_scene_toolbar_height(float composer_width,
                                             const UiResolvedThemeStyles* styles = nullptr) noexcept;
+// The rows under the editor in the scene's state: the wrapped toolbar, none beside the Follow button, or the touch
+// card's Follow button.
+float message_composer_scene_controls_rows_height(const MessageComposerScene&, float composer_width) noexcept;
 // False for accessories folded away at the current width.
 bool message_composer_scene_control_visible(const MessageComposerScene&, MessageComposerControl) noexcept;
 // Keyboard-focused plugin toolbar button, or kMessageComposerPluginSlots.
 u32 message_composer_scene_focused_plugin_slot(const MessageComposerScene&) noexcept;
-// attachments is a MessageComposerAttachmentRow; true selects the label row. The
+// attachments is a MessageComposerAttachmentRow; true selects the strip. The
 // typing strip above the surface is always part of the height, so showing or
 // hiding the indicator never moves the message list.
 float message_composer_scene_measured_height(const MessageComposerScene& scene, float text_height) noexcept;
@@ -333,7 +378,7 @@ MessageComposerSceneResult message_composer_scene_update(
     MessageComposerAttachmentInput attachments = {}, bool sending_restricted = false,
     // Edit banners share the reply row; their host hides the author-mention toggle.
     bool mention_reply_author = true, bool reply_mention_visible = true, bool status_is_error = false,
-    bool reply_sendable = true, u8 status_tone = 0) noexcept;
+    bool reply_sendable = true) noexcept;
 bool message_composer_scene_can_send(const MessageComposerScene& scene) noexcept;
 // Voice message mode. available turns Send into the microphone; the recording
 // modes turn the editor into the recording bar, Add into Delete and Emoji into
@@ -364,7 +409,6 @@ bool message_composer_scene_focus_edit(MessageComposerScene* scene) noexcept;
 bool message_composer_scene_focus_control(MessageComposerScene* scene,
                                           MessageComposerControl control) noexcept;
 MessageComposerControl message_composer_scene_focused_control(const MessageComposerScene& scene) noexcept;
-void message_composer_scene_set_caret_visible(MessageComposerScene* scene, bool visible) noexcept;
 void message_composer_scene_release(MessageComposerScene* scene) noexcept;
 Utf8View message_composer_scene_display_text(const MessageComposerScene& scene) noexcept;
 Utf8View message_composer_scene_reply_label(const MessageComposerScene& scene) noexcept;

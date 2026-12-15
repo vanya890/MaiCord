@@ -17,7 +17,6 @@ constexpr const char* kItemPath = "/StatusNotifierItem";
 constexpr const char* kMenuPath = "/MenuBar";
 constexpr const char* kItemInterface = "org.kde.StatusNotifierItem";
 constexpr const char* kMenuInterface = "com.canonical.dbusmenu";
-constexpr u32 kMaxPixmaps = 4;
 constexpr u32 kMaxPixmapPixels = 64 * 64;
 constexpr u32 kMaxItems = 32;  // menu entries and the separators between them
 constexpr u32 kLabelBytes = 96;
@@ -33,15 +32,14 @@ struct Tray {
     bool registered;
     bool hook_added;
     TrayHandler handler;
-    void* context;
     u32 watch;
     char service[96];
     char title[64];
     char tooltip[192];
     u32 icon_count;
-    u32 icon_width[kMaxPixmaps];
-    u32 icon_height[kMaxPixmaps];
-    u32 pixels[kMaxPixmaps][kMaxPixmapPixels];
+    u32 icon_width[kTrayMaximumPixmaps];
+    u32 icon_height[kTrayMaximumPixmaps];
+    u32 pixels[kTrayMaximumPixmaps][kMaxPixmapPixels];
     Item items[kMaxItems];
     u32 item_count;
     u32 revision;
@@ -107,20 +105,11 @@ const char kMenuIntrospection[] =
     "<signal name=\"ItemActivationRequested\"><arg type=\"i\" name=\"id\"/><arg type=\"u\" name=\"timestamp\"/></signal>"
     "</interface>";
 
-void emit_event(TrayEventKind kind, i32 x, i32 y, u32 command) noexcept {
-    if (!g.handler)
-        return;
-    TrayEvent event{};
-    event.kind = kind;
-    event.x = x;
-    event.y = y;
-    event.command = command;
-    event.activation_token = g.activation_token;
-    g.handler(g.context, event);
+void emit_event(TrayEventKind kind, u32 command = 0) noexcept {
+    if (!g.handler) return;
+    g.handler(TrayEvent{kind, command, g.activation_token});
     g.activation_token[0] = 0;
 }
-
-// StatusNotifierItem properties ---------------------------------------------------------------------------------------
 
 void variant_text(Builder* b, const char* signature, const char* text) noexcept {
     builder_open_variant(b, signature);
@@ -244,15 +233,13 @@ ExportedObject item_object() noexcept {
 }
 
 bool item_call(void*, Connection* c, const Message& call) noexcept {
-    if (object_handle_standard(c, call, item_object()))
-        return true;
-    if (!call.interface || !c_string_equal(call.interface, kItemInterface))
-        return false;
+    if (object_handle_standard(c, call, item_object())) return true;
+    if (!call.interface || !c_string_equal(call.interface, kItemInterface)) return false;
     Reader r;
     message_reader(call, &r);
     if (c_string_equal(call.member, "Activate") || c_string_equal(call.member, "SecondaryActivate") ||
         c_string_equal(call.member, "ContextMenu")) {
-        i32 x = 0;
+        i32 x = 0; // the screen position: checked, not used (the window and its menu place themselves)
         i32 y = 0;
         if (!reader_i32(&r, &x) || !reader_i32(&r, &y)) {
             connection_reply_error(c, call, "org.freedesktop.DBus.Error.InvalidArgs", "(ii)");
@@ -261,8 +248,7 @@ bool item_call(void*, Connection* c, const Message& call) noexcept {
         connection_reply(c, call, nullptr);
         emit_event(c_string_equal(call.member, "Activate")            ? TrayEventKind::activate
                    : c_string_equal(call.member, "SecondaryActivate") ? TrayEventKind::secondary_activate
-                                                                  : TrayEventKind::context_menu,
-                   x, y, 0);
+                                                                  : TrayEventKind::context_menu);
         return true;
     }
     if (c_string_equal(call.member, "Scroll")) {
@@ -285,8 +271,6 @@ bool item_call(void*, Connection* c, const Message& call) noexcept {
     }
     return false;
 }
-
-// dbusmenu --------------------------------------------------------------------------------------------------------------
 
 #define TRAY_MENU_PROPERTIES(M) M(Version) M(TextDirection) M(Status) M(IconThemePath)
 enum class MenuProperty : u32 { TRAY_MENU_PROPERTIES(TRAY_ENUMERATOR) };
@@ -353,16 +337,12 @@ u32 item_properties(i32 id, Property (&out)[kMaxProperties]) noexcept {
     return count;
 }
 
-// The variant holding a property's value.
 void write_property_value(Builder* b, const Property& property) noexcept {
     const char signature[2] = {property.kind, 0};
     builder_open_variant(b, signature);
-    if (property.kind == 's')
-        builder_string(b, property.text);
-    else if (property.kind == 'b')
-        builder_bool(b, property.number != 0);
-    else
-        builder_i32(b, property.number);
+    if (property.kind == 's') builder_string(b, property.text);
+    else if (property.kind == 'b') builder_bool(b, property.number != 0);
+    else builder_i32(b, property.number);
     builder_close_variant(b);
 }
 
@@ -400,7 +380,7 @@ void write_layout(Builder* b, i32 id, i32 depth) noexcept {
 void menu_clicked(i32 id) noexcept {
     const Item* item = item_by_id(id);
     if (item && item->command)  // a separator's is 0
-        emit_event(TrayEventKind::command, 0, 0, item->command);
+        emit_event(TrayEventKind::command, item->command);
 }
 
 // An InvalidArgs error for `call`, dropping the reply body being built.
@@ -411,10 +391,8 @@ bool reject(Connection* c, const Message& call, Builder* body, const char* text)
 }
 
 bool menu_call(void*, Connection* c, const Message& call) noexcept {
-    if (object_handle_standard(c, call, menu_object()))
-        return true;
-    if (!call.interface || !c_string_equal(call.interface, kMenuInterface))
-        return false;
+    if (object_handle_standard(c, call, menu_object())) return true;
+    if (!call.interface || !c_string_equal(call.interface, kMenuInterface)) return false;
     Reader r;
     message_reader(call, &r);
     Builder body;
@@ -424,8 +402,7 @@ bool menu_call(void*, Connection* c, const Message& call) noexcept {
         i32 parent = 0;
         i32 depth = 0;
         ok = reader_i32(&r, &parent) && reader_i32(&r, &depth);
-        if (!ok || (parent != 0 && !item_by_id(parent)))
-            return reject(c, call, &body, "no such menu item");
+        if (!ok || (parent != 0 && !item_by_id(parent))) return reject(c, call, &body, "no such menu item");
         builder_u32(&body, g.revision);
         write_layout(&body, parent, depth);
     } else if (c_string_equal(call.member, "GetGroupProperties")) {
@@ -436,19 +413,16 @@ bool menu_call(void*, Connection* c, const Message& call) noexcept {
         while (ok && reader_more(r)) {
             i32 id = 0;
             ok = reader_i32(&r, &id);
-            if (ok && count < kMaxItems + 1)
-                ids[count++] = static_cast<u32>(id);
+            if (ok && count < kMaxItems + 1) ids[count++] = static_cast<u32>(id);
             all = false;
         }
         ok = ok && reader_leave(&r);
         if (all) {
-            for (u32 i = 0; i < g.item_count; ++i)
-                ids[count++] = i + 1;
+            for (u32 i = 0; i < g.item_count; ++i) ids[count++] = i + 1;
         }
         builder_open_array(&body, "(ia{sv})");
         for (u32 i = 0; ok && i < count; ++i) {
-            if (ids[i] != 0 && !item_by_id(static_cast<i32>(ids[i])))
-                continue;
+            if (ids[i] != 0 && !item_by_id(static_cast<i32>(ids[i]))) continue;
             builder_open_struct(&body, "(ia{sv})");
             builder_i32(&body, static_cast<i32>(ids[i]));
             write_item_properties(&body, static_cast<i32>(ids[i]));
@@ -461,25 +435,21 @@ bool menu_call(void*, Connection* c, const Message& call) noexcept {
         Property properties[kMaxProperties];
         const u32 count = reader_i32(&r, &id) && reader_string(&r, &name, nullptr) ? item_properties(id, properties) : 0;
         u32 found = 0;
-        while (found < count && !c_string_equal(properties[found].name, name))
-            ++found;
-        if (found == count)
-            return reject(c, call, &body, "no such property");
+        while (found < count && !c_string_equal(properties[found].name, name)) ++found;
+        if (found == count) return reject(c, call, &body, "no such property");
         write_property_value(&body, properties[found]);
     } else if (c_string_equal(call.member, "Event")) {
         i32 id = 0;
         const char* event = nullptr;
         ok = reader_i32(&r, &id) && reader_string(&r, &event, nullptr);
-        if (ok && c_string_equal(event, "clicked"))
-            menu_clicked(id);
+        if (ok && c_string_equal(event, "clicked")) menu_clicked(id);
     } else if (c_string_equal(call.member, "EventGroup")) {
         ok = reader_enter_array(&r);
         while (ok && reader_more(r)) {
             i32 id = 0;
             const char* event = nullptr;
             ok = reader_enter_struct(&r) && reader_i32(&r, &id) && reader_string(&r, &event, nullptr) && reader_leave(&r);
-            if (ok && c_string_equal(event, "clicked"))
-                menu_clicked(id);
+            if (ok && c_string_equal(event, "clicked")) menu_clicked(id);
         }
         builder_open_array(&body, "i");
         builder_close_array(&body);
@@ -494,8 +464,7 @@ bool menu_call(void*, Connection* c, const Message& call) noexcept {
         builder_release(&body);
         return false;
     }
-    if (!ok || !builder_ok(body))
-        return reject(c, call, &body, "malformed arguments");
+    if (!ok || !builder_ok(body)) return reject(c, call, &body, "malformed arguments");
     connection_reply(c, call, &body);
     builder_release(&body);
     return true;
@@ -516,50 +485,51 @@ void register_item(Connection* c) noexcept {
     builder_release(&body);
 }
 
-void on_watcher(void*, const char*, bool owned) noexcept {
+void on_watcher(bool owned) noexcept {
     Connection* c = session_bus();
-    if (!c || !g.started)
-        return;
-    if (owned)
-        register_item(c);
-    else
-        g.registered = false;
+    if (!c || !g.started) return;
+    if (owned) register_item(c);
+    else g.registered = false;
 }
 
 void on_session(Connection* c) noexcept {
-    if (!g.started)
-        return;
+    if (!g.started) return;
     g.registered = false;
     if (!connection_request_name(c, g.service, 3000)) {
         log_write(LogLevel::trace, "tray", "the item's bus name could not be taken");
         return;
     }
-    connection_export_object(c, kItemPath, item_call, nullptr);
-    connection_export_object(c, kMenuPath, menu_call, nullptr);
-    g.watch = connection_watch_name(c, kWatcherName, on_watcher, nullptr);
+    connection_export_object(c, kItemPath, item_call);
+    connection_export_object(c, kMenuPath, menu_call);
+    g.watch = connection_watch_name(c, kWatcherName, on_watcher);
 }
 
+// Whether the item keeps `icon`: pixels and a size up to 64 x 64.
+bool kept(const TrayPixmap& icon) noexcept {
+    return icon.pixels && icon.width && icon.height && icon.width * icon.height <= kMaxPixmapPixels;
+}
+
+// Whether the icons the item would keep of `state` (the first kTrayMaximumPixmaps it can show) are the ones it holds.
 bool same_icons(const TrayState& state) noexcept {
-    if (state.icon_count != g.icon_count)
-        return false;
-    for (u32 i = 0; i < state.icon_count; ++i) {
-        if (state.icons[i].width != g.icon_width[i] || state.icons[i].height != g.icon_height[i] ||
-            !bytes_equal(state.icons[i].pixels, g.pixels[i], state.icons[i].width * state.icons[i].height * 4))
+    u32 count = 0;
+    for (u32 i = 0; i < state.icon_count && count < kTrayMaximumPixmaps; ++i) {
+        const TrayPixmap& icon = state.icons[i];
+        if (!kept(icon)) continue;
+        if (count == g.icon_count || icon.width != g.icon_width[count] || icon.height != g.icon_height[count] ||
+            !bytes_equal(icon.pixels, g.pixels[count], icon.width * icon.height * 4))
             return false;
+        ++count;
     }
-    return true;
+    return count == g.icon_count;
 }
 
 bool same_menu(const TrayState& state) noexcept {
     u32 expected = 0;
-    for (u32 i = 0; i < state.menu_count; ++i)
-        expected += state.menu[i].separator_before ? 2 : 1;
-    if (expected != g.item_count)
-        return false;
+    for (u32 i = 0; i < state.menu_count; ++i) expected += state.menu[i].separator_before ? 2 : 1;
+    if (expected != g.item_count) return false;
     u32 at = 0;
     for (u32 i = 0; i < state.menu_count; ++i) {
-        if (state.menu[i].separator_before && !g.items[at++].separator)
-            return false;
+        if (state.menu[i].separator_before && !g.items[at++].separator) return false;
         const Item& item = g.items[at++];
         if (item.command != state.menu[i].command || item.checkable != state.menu[i].checkable ||
             item.checked != state.menu[i].checked || !c_string_equal(item.label, state.menu[i].label))
@@ -570,12 +540,10 @@ bool same_menu(const TrayState& state) noexcept {
 
 } // namespace
 
-bool tray_start(TrayHandler handler, void* context) noexcept {
-    if (g.started)
-        return true;
+bool tray_start(TrayHandler handler) noexcept {
+    if (g.started) return true;
     g.started = true;
     g.handler = handler;
-    g.context = context;
     // org.kde.StatusNotifierItem-<pid>-<n>: the name hosts expect (the watcher is told it).
     const char prefix[] = "org.kde.StatusNotifierItem-";
     copy_bytes(g.service, prefix, sizeof(prefix) - 1);
@@ -591,25 +559,21 @@ bool tray_start(TrayHandler handler, void* context) noexcept {
     return session_bus_open() && session_bus() != nullptr;
 }
 
-bool tray_available() noexcept {
-    return g.started && g.registered;
-}
+bool tray_available() noexcept { return g.started && g.registered; }
 
 void tray_update(const TrayState& state) noexcept {
     const bool title_changed = !c_string_equal(g.title, state.title ? state.title : "");
     const bool tooltip_changed = !c_string_equal(g.tooltip, state.tooltip ? state.tooltip : "");
     const bool icons_changed = !same_icons(state);
     const bool menu_changed = !same_menu(state);
-    if (!title_changed && !tooltip_changed && !icons_changed && !menu_changed)
-        return;
+    if (!title_changed && !tooltip_changed && !icons_changed && !menu_changed) return;
     c_string_copy(g.title, sizeof(g.title), state.title);
     c_string_copy(g.tooltip, sizeof(g.tooltip), state.tooltip);
     if (icons_changed) {
         g.icon_count = 0;
-        for (u32 i = 0; i < state.icon_count && g.icon_count < kMaxPixmaps; ++i) {
+        for (u32 i = 0; i < state.icon_count && g.icon_count < kTrayMaximumPixmaps; ++i) {
             const TrayPixmap& icon = state.icons[i];
-            if (!icon.pixels || icon.width == 0 || icon.height == 0 || icon.width * icon.height > kMaxPixmapPixels)
-                continue;
+            if (!kept(icon)) continue;
             g.icon_width[g.icon_count] = icon.width;
             g.icon_height[g.icon_count] = icon.height;
             copy_bytes(g.pixels[g.icon_count], icon.pixels, icon.width * icon.height * 4);
@@ -634,10 +598,8 @@ void tray_update(const TrayState& state) noexcept {
         ++g.revision;
     }
     Connection* c = session_bus();
-    if (!c || !g.started)
-        return;
-    if (title_changed)
-        connection_emit(c, kItemPath, kItemInterface, "NewTitle", nullptr);
+    if (!c || !g.started) return;
+    if (title_changed) connection_emit(c, kItemPath, kItemInterface, "NewTitle", nullptr);
     if (icons_changed) {
         connection_emit(c, kItemPath, kItemInterface, "NewIcon", nullptr);
         connection_emit(c, kItemPath, kItemInterface, "NewAttentionIcon", nullptr);
@@ -655,8 +617,7 @@ void tray_update(const TrayState& state) noexcept {
 }
 
 void tray_stop() noexcept {
-    if (!g.started)
-        return;
+    if (!g.started) return;
     if (Connection* c = session_bus()) {
         connection_unwatch_name(c, g.watch);
         connection_unexport_object(c, kItemPath);

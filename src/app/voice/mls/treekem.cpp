@@ -10,15 +10,13 @@ constexpr u32 kMaxPrivateNodes = kMlsTreeMaxDepth + 1;
 
 i32 path_slot(const u32* nodes, u32 count, u32 node) noexcept {
     for (u32 i = 0; i != count; ++i)
-        if (nodes[i] == node)
-            return static_cast<i32>(i);
+        if (nodes[i] == node) return static_cast<i32>(i);
     return -1;
 }
 MlsStatus verify_path_key(KdfSha256Workspace& kdf, const u8* path_secret, const u8* expected) noexcept {
     u8 public_key[kMlsPointBytes];
     const auto status = mls_node_key(kdf, path_secret, nullptr, public_key);
-    if (status != MlsStatus::ok)
-        return status;
+    if (status != MlsStatus::ok) return status;
     return mls_equal(public_key, expected, kMlsPointBytes) ? MlsStatus::ok : MlsStatus::crypto_failure;
 }
 // CNG handle for a node we hold a secret for.
@@ -28,20 +26,26 @@ MlsStatus private_key(KdfSha256Workspace& kdf, const MlsTreeKemPrivate& state, u
         return mls_status(p256_import_private(key, P256Kind::ecdh, {state.leaf_private, kMlsScalarBytes},
                                               {state.leaf_public, kMlsPointBytes}));
     const i32 slot = path_slot(state.path_nodes, state.path_count, node);
-    if (slot < 0)
-        return MlsStatus::malformed;
+    if (slot < 0) return MlsStatus::malformed;
     u8 public_key[kMlsPointBytes];
     return mls_node_key(kdf, state.path_secrets[slot], key, public_key);
 }
 bool have_private_key(const MlsTreeKemPrivate& state, u32 node) noexcept {
     return node == state.leaf_index * 2 || path_slot(state.path_nodes, state.path_count, node) >= 0;
 }
-// Records the slot in `fresh` so verify_state can skip the re-derivation.
-MlsStatus set_path_secret(MlsTreeKemPrivate& state, u32 node, const u8* secret, u32* fresh) noexcept {
+// Stores the secret of a path node once it matches the node's public key, and
+// records the slot in `fresh` so verify_state can skip the re-derivation.
+MlsStatus take_path_secret(KdfSha256Workspace& kdf, MlsTreeKemPrivate& state, const MlsTreeIndex& index,
+                           u32 node, const u8* secret, u32* fresh) noexcept {
+    MlsTreeNode tree_node{};
+    auto status = mls_tree_index_node(index, node, &tree_node);
+    if (status == MlsStatus::ok && (!tree_node.present || tree_node.type != kMlsNodeParent))
+        status = MlsStatus::malformed;
+    if (status == MlsStatus::ok) status = verify_path_key(kdf, secret, tree_node.parent.public_key);
+    if (status != MlsStatus::ok) return status;
     i32 slot = path_slot(state.path_nodes, state.path_count, node);
     if (slot < 0) {
-        if (state.path_count >= kMaxPrivateNodes)
-            return MlsStatus::buffer_too_small;
+        if (state.path_count >= kMaxPrivateNodes) return MlsStatus::buffer_too_small;
         slot = static_cast<i32>(state.path_count);
         state.path_nodes[state.path_count++] = node;
     }
@@ -49,23 +53,30 @@ MlsStatus set_path_secret(MlsTreeKemPrivate& state, u32 node, const u8* secret, 
     *fresh |= 1u << slot;
     return MlsStatus::ok;
 }
-// Drops secrets for nodes beyond a shrunk tree.
-void truncate_private(MlsTreeKemPrivate& state, u32 node_count) noexcept {
+// Keeps only the secrets of nodes present in the next tree: a node the tree
+// truncated or blanked takes its old key with it (RFC 9420 7.5, 16.6).
+MlsStatus drop_blank_keys(MlsTreeKemPrivate& state, const MlsTreeIndex& index) noexcept {
     u32 kept = 0;
     for (u32 i = 0; i != state.path_count; ++i) {
-        if (state.path_nodes[i] >= node_count)
-            continue;
+        MlsTreeNode node{};
+        if (state.path_nodes[i] < index.tree->node_count)
+            if (const auto status = mls_tree_index_node(index, state.path_nodes[i], &node);
+                status != MlsStatus::ok)
+                return status;
+        if (!node.present) continue;
         if (kept != i) {
             state.path_nodes[kept] = state.path_nodes[i];
             copy_bytes(state.path_secrets[kept], state.path_secrets[i], kMlsHashBytes);
         }
         ++kept;
     }
-    for (u32 i = kept; i != kMaxPrivateNodes; ++i) {
+    // Slots from path_count on are already zero.
+    for (u32 i = kept; i != state.path_count; ++i) {
         state.path_nodes[i] = 0;
         secure_clear_bytes(state.path_secrets[i], kMlsHashBytes);
     }
     state.path_count = kept;
+    return MlsStatus::ok;
 }
 // Every retained secret must match its public node. Slots in `fresh` were
 // already matched against this tree; `keys`, when given, holds every slot's
@@ -74,22 +85,16 @@ MlsStatus verify_state(KdfSha256Workspace& kdf, const MlsTreeKemPrivate& state, 
                        u32 fresh = 0, const u8 (*keys)[kMlsPointBytes] = nullptr) noexcept {
     MlsTreeNode node{};
     auto status = mls_tree_index_node(index, state.leaf_index * 2, &node);
-    if (status != MlsStatus::ok)
-        return status;
-    if (!node.present || node.type != kMlsNodeLeaf)
-        return MlsStatus::malformed;
+    if (status != MlsStatus::ok) return status;
+    if (!node.present || node.type != kMlsNodeLeaf) return MlsStatus::malformed;
     if (!mls_equal(state.leaf_public, node.leaf.encryption_key, kMlsPointBytes))
         return MlsStatus::crypto_failure;
     u8 public_key[kMlsPointBytes];
     for (u32 i = 0; i != state.path_count; ++i) {
         if (status = mls_tree_index_node(index, state.path_nodes[i], &node); status != MlsStatus::ok)
             return status;
-        if (!node.present)
-            continue;
-        if (node.type != kMlsNodeParent)
-            return MlsStatus::malformed;
-        if ((fresh >> i) & 1)
-            continue;
+        if (!node.present || node.type != kMlsNodeParent) return MlsStatus::malformed;
+        if ((fresh >> i) & 1) continue;
         if (!keys)
             if (status = mls_node_key(kdf, state.path_secrets[i], nullptr, public_key);
                 status != MlsStatus::ok)
@@ -100,40 +105,33 @@ MlsStatus verify_state(KdfSha256Workspace& kdf, const MlsTreeKemPrivate& state, 
     return MlsStatus::ok;
 }
 inline bool is_joiner(ConstSlice<u32> joiners, u32 node) noexcept {
-    if (!mls_tree_is_leaf(node))
-        return false;
+    if (!mls_tree_is_leaf(node)) return false;
     for (u32 i = 0; i != joiners.count; ++i)
-        if (joiners[i] == node >> 1)
-            return true;
+        if (joiners[i] == node >> 1) return true;
     return false;
 }
 MlsStatus validate_joiners(ConstSlice<u32> joiners, u32 leaf_count, u32 receiver) noexcept {
     for (u32 i = 0; i != joiners.count; ++i) {
-        if (joiners[i] >= leaf_count || joiners[i] == receiver)
-            return MlsStatus::invalid_argument;
+        if (joiners[i] >= leaf_count || joiners[i] == receiver) return MlsStatus::invalid_argument;
         for (u32 prior = 0; prior != i; ++prior)
-            if (joiners[prior] == joiners[i])
-                return MlsStatus::invalid_argument;
+            if (joiners[prior] == joiners[i]) return MlsStatus::invalid_argument;
     }
     return MlsStatus::ok;
 }
-// Index plus resolution scratch carved from one caller buffer.
 MlsStatus index_scratch(const MlsRatchetTree& tree, const Slice<u8>& scratch, MlsTreeIndex* index,
                         Slice<u32>* resolution) noexcept {
     const u32 index_bytes = mls_tree_index_bytes(tree);
-    if (scratch.count < mls_treekem_scratch_bytes(tree))
-        return MlsStatus::buffer_too_small;
+    if (scratch.count < mls_treekem_scratch_bytes(tree)) return MlsStatus::buffer_too_small;
     *resolution = {reinterpret_cast<u32*>(scratch.data + index_bytes), tree.leaf_count + 1};
     return mls_tree_index_init(index, tree, {scratch.data, index_bytes});
 }
 u32 filter_joiners(Slice<u32> resolution, u32 count, ConstSlice<u32> joiners) noexcept {
     u32 kept = 0;
     for (u32 i = 0; i != count; ++i)
-        if (!is_joiner(joiners, resolution[i]))
-            resolution[kept++] = resolution[i];
+        if (!is_joiner(joiners, resolution[i])) resolution[kept++] = resolution[i];
     return kept;
 }
-} // namespace
+}
 
 u32 mls_treekem_scratch_bytes(const MlsRatchetTree& tree) noexcept {
     return (tree.node_count + tree.leaf_count + 1) * 4;
@@ -161,18 +159,15 @@ MlsStatus mls_treekem_joiner_init(KdfSha256Workspace& kdf, MlsTreeKemPrivate* st
         bool has_node = false;
         if (const auto status = mls_tree_next(iterator, &node, &has_node); status != MlsStatus::ok)
             return status;
-        if (!has_node)
-            break;
+        if (!has_node) break;
         if (node.present && node.type == kMlsNodeLeaf && node.content.count == package.leaf_node.count &&
             mls_equal(node.content.data, package.leaf_node.data, node.content.count)) {
-            if (found)
-                return MlsStatus::malformed;
+            if (found) return MlsStatus::malformed;
             candidate.leaf_index = node.index >> 1;
             found = true;
         }
     }
-    if (!found || candidate.leaf_index == signer)
-        return MlsStatus::malformed;
+    if (!found || candidate.leaf_index == signer) return MlsStatus::malformed;
     if (path_secret) {
         // The Welcome path secret belongs to the lowest common ancestor of the
         // joiner and committer; derive upward through non-blank nodes.
@@ -194,29 +189,23 @@ MlsStatus mls_treekem_joiner_init(KdfSha256Workspace& kdf, MlsTreeKemPrivate* st
             bool has_node = false;
             if (const auto status = mls_tree_next(iterator, &node, &has_node); status != MlsStatus::ok)
                 return status;
-            if (!has_node)
-                break;
+            if (!has_node) break;
             const i32 slot = path_slot(nodes, count, node.index);
-            if (slot < 0 || !node.present)
-                continue;
+            if (slot < 0 || !node.present) continue;
             present[slot] = true;
             copy_bytes(keys[slot],
                        node.type == kMlsNodeLeaf ? node.leaf.encryption_key : node.parent.public_key,
                        kMlsPointBytes);
         }
-        u8 secret[kMlsHashBytes], next[kMlsHashBytes];
-        MlsWipe secret_wipe{secret, sizeof(secret)}, next_wipe{next, sizeof(next)};
+        u8 secret[kMlsHashBytes];
+        MlsWipe secret_wipe{secret, sizeof(secret)};
         copy_bytes(secret, path_secret, kMlsHashBytes);
         for (u32 i = 0; i != count; ++i) {
-            if (i && present[i]) {
-                if (const auto status = mls_derive_secret(kdf, secret, "path", next);
-                    status != MlsStatus::ok)
+            if (i && present[i])
+                if (const auto status = mls_derive_secret(kdf, secret, "path", secret); status != MlsStatus::ok)
                     return status;
-                copy_bytes(secret, next, kMlsHashBytes);
-            }
             if (!i || present[i]) {
-                if (candidate.path_count >= kMaxPrivateNodes)
-                    return MlsStatus::malformed;
+                if (candidate.path_count >= kMaxPrivateNodes) return MlsStatus::malformed;
                 candidate.path_nodes[candidate.path_count] = nodes[i];
                 copy_bytes(candidate.path_secrets[candidate.path_count++], secret, kMlsHashBytes);
             }
@@ -227,9 +216,7 @@ MlsStatus mls_treekem_joiner_init(KdfSha256Workspace& kdf, MlsTreeKemPrivate* st
         if (const auto status = mls_derive_secret(kdf, secret, "path", candidate.update_secret);
             status != MlsStatus::ok)
             return status;
-        candidate.has_update_secret = true;
     }
-    candidate.initialized = true;
     *state = candidate;
     return MlsStatus::ok;
 }
@@ -240,11 +227,10 @@ MlsStatus mls_treekem_carry_forward(KdfSha256Workspace& kdf, MlsTreeKemPrivate* 
     auto status = mls_tree_index_init(&index, tree, scratch);
     if (status == MlsStatus::ok) {
         *next = current;
-        truncate_private(*next, tree.node_count);
-        status = verify_state(kdf, *next, index);
+        status = drop_blank_keys(*next, index);
     }
-    if (status != MlsStatus::ok)
-        secure_clear_bytes(next, sizeof(*next));
+    // On failure the callers' callers wipe *next with their staged commit (mls_group_cancel_pending).
+    if (status == MlsStatus::ok) status = verify_state(kdf, *next, index);
     return status;
 }
 MlsStatus mls_treekem_update_prepare(KdfSha256Workspace& kdf, MlsTreeKemPrivate* next,
@@ -262,8 +248,7 @@ MlsStatus mls_treekem_update_prepare(KdfSha256Workspace& kdf, MlsTreeKemPrivate*
     MlsWipe candidate_wipe{&candidate, sizeof(candidate)};
     MlsTreeNode current_leaf{};
     auto status = mls_tree_leaf_at(proposal_tree, current.leaf_index, &current_leaf);
-    if (status != MlsStatus::ok)
-        return status;
+    if (status != MlsStatus::ok) return status;
     u8 signature_public[kMlsPointBytes];
     if (!p256_export_public(signing, {signature_public, kMlsPointBytes}).ok())
         return MlsStatus::crypto_failure;
@@ -277,8 +262,8 @@ MlsStatus mls_treekem_update_prepare(KdfSha256Workspace& kdf, MlsTreeKemPrivate*
         return status;
     // RFC 9420 7.4: leaf from DeriveSecret(leaf_secret, "node"); each path
     // secret is DeriveSecret(previous, "path").
-    u8 secret[kMlsHashBytes], derived[kMlsHashBytes];
-    MlsWipe secret_wipe{secret, sizeof(secret)}, derived_wipe{derived, sizeof(derived)};
+    u8 secret[kMlsHashBytes];
+    MlsWipe secret_wipe{secret, sizeof(secret)};
     copy_bytes(secret, leaf_secret, kMlsHashBytes);
     P256Key leaf_key{};
     status = mls_node_key(kdf, secret, &leaf_key, candidate.leaf_public);
@@ -287,20 +272,17 @@ MlsStatus mls_treekem_update_prepare(KdfSha256Workspace& kdf, MlsTreeKemPrivate*
         status = MlsStatus::crypto_failure;
     u8 keys[kMlsTreeMaxDepth][kMlsPointBytes], hashes[kMlsTreeMaxDepth][kMlsHashBytes];
     for (u32 i = 0; status == MlsStatus::ok && i != filtered_count; ++i) {
-        status = mls_derive_secret(kdf, secret, "path", derived);
+        status = mls_derive_secret(kdf, secret, "path", secret);
         if (status == MlsStatus::ok) {
-            copy_bytes(secret, derived, kMlsHashBytes);
             candidate.path_nodes[i] = filtered[i];
             copy_bytes(candidate.path_secrets[i], secret, kMlsHashBytes);
             status = mls_node_key(kdf, secret, nullptr, keys[i]);
         }
     }
-    if (status == MlsStatus::ok)
-        status = mls_derive_secret(kdf, secret, "path", candidate.update_secret);
+    if (status == MlsStatus::ok) status = mls_derive_secret(kdf, secret, "path", candidate.update_secret);
     if (status == MlsStatus::ok) {
         candidate.leaf_index = current.leaf_index;
         candidate.path_count = filtered_count;
-        candidate.has_update_secret = candidate.initialized = true;
         status = mls_tree_parent_hash_chain(kdf, proposal_tree, current.leaf_index, keys, filtered_count,
                                             hashes);
     }
@@ -312,8 +294,7 @@ MlsStatus mls_treekem_update_prepare(KdfSha256Workspace& kdf, MlsTreeKemPrivate*
                                 proposal_tree.group_id, current.leaf_index, {leaf_node, sizeof(leaf_node)},
                                 &leaf_bytes);
     p256_release(&leaf_key);
-    if (status != MlsStatus::ok)
-        return status;
+    if (status != MlsStatus::ok) return status;
     const u32 node_bytes = 2 + kMlsPointBytes + 1, nodes_bytes = filtered_count * node_bytes;
     MlsWriter writer{stub};
     writer.bytes(leaf_node, leaf_bytes);
@@ -322,26 +303,19 @@ MlsStatus mls_treekem_update_prepare(KdfSha256Workspace& kdf, MlsTreeKemPrivate*
         writer.vector(keys[i], kMlsPointBytes);
         writer.varint(0);
     }
-    if (!writer.ok())
-        return writer.status;
+    if (!writer.ok()) return writer.status;
     u32 parsed = 0;
     status = mls_update_path_parse(nullptr, {stub.data, writer.used}, proposal_tree.group_id,
                                    current.leaf_index, stub_path, &parsed);
-    if (status == MlsStatus::ok && parsed != writer.used)
-        status = MlsStatus::malformed;
+    if (status == MlsStatus::ok && parsed != writer.used) status = MlsStatus::malformed;
     if (status == MlsStatus::ok)
         status = mls_tree_merge_update_path(kdf, proposal_tree, current.leaf_index, *stub_path, scratch,
                                             tree_output, tree_bytes, merged, tree_hash);
     // The merged tree has at most proposal_tree's nodes; scratch holds its validation.
     MlsTreeIndex index{};
-    if (status == MlsStatus::ok)
-        status = mls_tree_index_init(&index, *merged, scratch);
-    if (status == MlsStatus::ok)
-        status = verify_state(kdf, candidate, index, 0, keys);
+    if (status == MlsStatus::ok) status = mls_tree_index_init(&index, *merged, scratch);
+    if (status == MlsStatus::ok) status = verify_state(kdf, candidate, index, 0, keys);
     if (status != MlsStatus::ok) {
-        secure_clear_bytes(stub.data, minimum(writer.used, stub.count));
-        if (*tree_bytes)
-            secure_clear_bytes(tree_output.data, *tree_bytes);
         *stub_bytes = *tree_bytes = 0;
         reset_value(stub_path);
         reset_value(merged);
@@ -354,19 +328,16 @@ MlsStatus mls_treekem_update_prepare(KdfSha256Workspace& kdf, MlsTreeKemPrivate*
 MlsStatus mls_treekem_encap(KdfSha256Workspace& kdf, const MlsTreeKemPrivate& prepared,
                             const MlsRatchetTree& merged, const MlsUpdatePath& stub,
                             ConstSlice<u32> joiners, ConstSlice<u8> group_context, Slice<u8> scratch,
-                            Slice<u8> output, u32* written, MlsUpdatePath* path) noexcept {
+                            Slice<u8> output, u32* written) noexcept {
     *written = 0;
-    reset_value(path);
     constexpr u32 one_ciphertext = 2 + kMlsPointBytes + 1 + kMlsPathSecretCiphertextBytes;
     constexpr u32 public_key_bytes = 2 + kMlsPointBytes;
     MlsTreeIndex index{};
     Slice<u32> resolution{};
     auto status = validate_joiners(joiners, merged.leaf_count, prepared.leaf_index);
-    if (status == MlsStatus::ok)
-        status = index_scratch(merged, scratch, &index, &resolution);
+    if (status == MlsStatus::ok) status = index_scratch(merged, scratch, &index, &resolution);
     MlsTreeNode node{};
-    if (status == MlsStatus::ok)
-        status = mls_tree_index_node(index, prepared.leaf_index * 2, &node);
+    if (status == MlsStatus::ok) status = mls_tree_index_node(index, prepared.leaf_index * 2, &node);
     if (status == MlsStatus::ok &&
         (node.content.count != stub.leaf_node.count ||
          !mls_equal(node.content.data, stub.leaf_node.data, stub.leaf_node.count)))
@@ -375,19 +346,15 @@ MlsStatus mls_treekem_encap(KdfSha256Workspace& kdf, const MlsTreeKemPrivate& pr
     if (status == MlsStatus::ok)
         status = mls_tree_copath(prepared.leaf_index * 2, merged.leaf_count, {copath, kMlsTreeMaxDepth},
                                  &copath_count);
-    if (status != MlsStatus::ok)
-        return status;
-    // First pass sizes the path and checks the stub against the merged tree.
+    if (status != MlsStatus::ok) return status;
     u32 nodes_bytes = 0, path_index = 0, stub_offset = 0, current = prepared.leaf_index * 2;
     for (u32 c = 0; c != copath_count; ++c) {
         u32 parent = 0, resolution_count = 0;
         if (status = mls_tree_parent(current, &parent); status == MlsStatus::ok)
             status = mls_tree_resolution(index, copath[c], resolution, &resolution_count);
         current = parent;
-        if (status != MlsStatus::ok)
-            return status;
-        if (!resolution_count)
-            continue;
+        if (status != MlsStatus::ok) return status;
+        if (!resolution_count) continue;
         if (path_index >= prepared.path_count || prepared.path_nodes[path_index] != parent)
             return MlsStatus::malformed;
         MlsUpdatePathNode stub_node{};
@@ -395,18 +362,15 @@ MlsStatus mls_treekem_encap(KdfSha256Workspace& kdf, const MlsTreeKemPrivate& pr
         if (status = mls_update_path_node_next(stub.nodes, &stub_offset, &stub_node, &has_stub);
             status != MlsStatus::ok)
             return status;
-        if (!has_stub || stub_node.ciphertext_count)
-            return MlsStatus::malformed;
-        if (status = mls_tree_index_node(index, parent, &node); status != MlsStatus::ok)
-            return status;
+        if (!has_stub || stub_node.ciphertext_count) return MlsStatus::malformed;
+        if (status = mls_tree_index_node(index, parent, &node); status != MlsStatus::ok) return status;
         if (!node.present || node.type != kMlsNodeParent ||
             !mls_equal(node.parent.public_key, stub_node.public_key, kMlsPointBytes))
             return MlsStatus::malformed;
         const u32 recipients = filter_joiners(resolution, resolution_count, joiners);
         const u32 encrypted = recipients * one_ciphertext;
         nodes_bytes += public_key_bytes + mls_varint_size(encrypted) + encrypted;
-        if (nodes_bytes > kMlsMaxUpdatePathBytes)
-            return MlsStatus::malformed;
+        if (nodes_bytes > kMlsMaxUpdatePathBytes) return MlsStatus::malformed;
         ++path_index;
     }
     {
@@ -419,10 +383,8 @@ MlsStatus mls_treekem_encap(KdfSha256Workspace& kdf, const MlsTreeKemPrivate& pr
             return MlsStatus::malformed;
     }
     const u32 required = stub.leaf_node.count + mls_varint_size(nodes_bytes) + nodes_bytes;
-    if (required > kMlsMaxUpdatePathBytes)
-        return MlsStatus::malformed;
-    if (output.count < required)
-        return MlsStatus::buffer_too_small;
+    if (required > kMlsMaxUpdatePathBytes) return MlsStatus::malformed;
+    if (output.count < required) return MlsStatus::buffer_too_small;
     MlsWriter writer{output};
     writer.bytes(stub.leaf_node.data, stub.leaf_node.count);
     writer.varint(nodes_bytes);
@@ -434,18 +396,15 @@ MlsStatus mls_treekem_encap(KdfSha256Workspace& kdf, const MlsTreeKemPrivate& pr
         if (status = mls_tree_parent(current, &parent); status == MlsStatus::ok)
             status = mls_tree_resolution(index, copath[c], resolution, &resolution_count);
         current = parent;
-        if (status != MlsStatus::ok || !resolution_count)
-            continue;
+        if (status != MlsStatus::ok || !resolution_count) continue;
         // update_prepare matched every path key to its secret and the first
         // pass matched the stub to these nodes.
         const u32 recipients = filter_joiners(resolution, resolution_count, joiners);
-        if (status = mls_tree_index_node(index, parent, &node); status != MlsStatus::ok)
-            break;
+        if (status = mls_tree_index_node(index, parent, &node); status != MlsStatus::ok) break;
         writer.vector(node.parent.public_key, kMlsPointBytes);
         writer.varint(recipients * one_ciphertext);
         for (u32 r = 0; status == MlsStatus::ok && r != recipients; ++r) {
-            if (status = mls_tree_index_node(index, resolution[r], &node); status != MlsStatus::ok)
-                break;
+            if (status = mls_tree_index_node(index, resolution[r], &node); status != MlsStatus::ok) break;
             const u8* recipient = !node.present                 ? nullptr
                                   : node.type == kMlsNodeLeaf   ? node.leaf.encryption_key
                                   : node.type == kMlsNodeParent ? node.parent.public_key
@@ -467,21 +426,11 @@ MlsStatus mls_treekem_encap(KdfSha256Workspace& kdf, const MlsTreeKemPrivate& pr
         }
         ++path_index;
     }
-    if (status == MlsStatus::ok)
-        status = writer.status;
+    if (status == MlsStatus::ok) status = writer.status;
+    // Every byte of the path comes from the parsed stub or from this loop: it is not parsed back.
     if (status == MlsStatus::ok && (path_index != prepared.path_count || writer.used != required))
         status = MlsStatus::malformed;
-    u32 consumed = 0;
-    if (status == MlsStatus::ok)
-        status = mls_update_path_parse(nullptr, {output.data, required}, merged.group_id,
-                                       prepared.leaf_index, path, &consumed);
-    if (status == MlsStatus::ok && consumed != required)
-        status = MlsStatus::malformed;
-    if (status != MlsStatus::ok) {
-        secure_clear_bytes(output.data, minimum(writer.used, output.count));
-        reset_value(path);
-        return status;
-    }
+    if (status != MlsStatus::ok) return status;
     *written = required;
     return MlsStatus::ok;
 }
@@ -489,25 +438,21 @@ MlsStatus mls_treekem_decap(KdfSha256Workspace& kdf, MlsTreeKemPrivate* next,
                             const MlsTreeKemPrivate& current, const MlsRatchetTree& merged,
                             const MlsUpdatePath& path, u32 committer, ConstSlice<u32> joiners,
                             ConstSlice<u8> group_context, Slice<u8> scratch) noexcept {
-    if (committer >= merged.leaf_count)
-        return MlsStatus::invalid_argument;
+    if (committer >= merged.leaf_count) return MlsStatus::invalid_argument;
     reset_value(next);
     MlsTreeKemPrivate candidate{};
     MlsWipe candidate_wipe{&candidate, sizeof(candidate)};
     MlsTreeIndex index{};
     Slice<u32> resolution{};
     auto status = validate_joiners(joiners, merged.leaf_count, current.leaf_index);
-    if (status == MlsStatus::ok)
-        status = index_scratch(merged, scratch, &index, &resolution);
-    if (status != MlsStatus::ok)
-        return status;
+    if (status == MlsStatus::ok) status = index_scratch(merged, scratch, &index, &resolution);
+    if (status != MlsStatus::ok) return status;
     candidate = current;
-    truncate_private(candidate, merged.node_count);
+    if (status = drop_blank_keys(candidate, index); status != MlsStatus::ok) return status;
     MlsTreeNode node{};
     if (status = mls_tree_index_node(index, candidate.leaf_index * 2, &node); status != MlsStatus::ok)
         return status;
-    if (!node.present || node.type != kMlsNodeLeaf)
-        return MlsStatus::malformed;
+    if (!node.present || node.type != kMlsNodeLeaf) return MlsStatus::malformed;
     if (!mls_equal(candidate.leaf_public, node.leaf.encryption_key, kMlsPointBytes))
         return MlsStatus::crypto_failure;
     u32 copath[kMlsTreeMaxDepth], copath_count = 0;
@@ -515,7 +460,6 @@ MlsStatus mls_treekem_decap(KdfSha256Workspace& kdf, MlsTreeKemPrivate* next,
             mls_tree_copath(committer * 2, merged.leaf_count, {copath, kMlsTreeMaxDepth}, &copath_count);
         status != MlsStatus::ok)
         return status;
-    // Find the lowest path node above us and a ciphertext we can open.
     u32 current_node = committer * 2, path_offset = 0, overlap = 0, decrypt_node = 0, selected = 0;
     bool has_overlap = false;
     ConstSlice<u8> ciphertexts{};
@@ -524,20 +468,16 @@ MlsStatus mls_treekem_decap(KdfSha256Workspace& kdf, MlsTreeKemPrivate* next,
         if (status = mls_tree_parent(current_node, &parent); status == MlsStatus::ok)
             status = mls_tree_resolution(index, copath[c], resolution, &resolution_count);
         current_node = parent;
-        if (status != MlsStatus::ok)
-            return status;
-        if (!resolution_count)
-            continue;
+        if (status != MlsStatus::ok) return status;
+        if (!resolution_count) continue;
         MlsUpdatePathNode path_node{};
         bool has_node = false;
         if (status = mls_update_path_node_next(path.nodes, &path_offset, &path_node, &has_node);
             status != MlsStatus::ok)
             return status;
-        if (!has_node)
-            return MlsStatus::malformed;
+        if (!has_node) return MlsStatus::malformed;
         const u32 recipients = filter_joiners(resolution, resolution_count, joiners);
-        if (path_node.ciphertext_count != recipients)
-            return MlsStatus::malformed;
+        if (path_node.ciphertext_count != recipients) return MlsStatus::malformed;
         if (!has_overlap && mls_tree_is_below(candidate.leaf_index * 2, parent)) {
             overlap = parent;
             for (u32 r = 0; r != recipients; ++r)
@@ -547,8 +487,7 @@ MlsStatus mls_treekem_decap(KdfSha256Workspace& kdf, MlsTreeKemPrivate* next,
                     has_overlap = true;
                     break;
                 }
-            if (!has_overlap)
-                return MlsStatus::malformed;
+            if (!has_overlap) return MlsStatus::malformed;
             ciphertexts = path_node.ciphertexts;
         }
     }
@@ -558,8 +497,7 @@ MlsStatus mls_treekem_decap(KdfSha256Workspace& kdf, MlsTreeKemPrivate* next,
         if (status = mls_update_path_node_next(path.nodes, &path_offset, &extra, &has_extra);
             status != MlsStatus::ok)
             return status;
-        if (has_extra || !has_overlap)
-            return MlsStatus::malformed;
+        if (has_extra || !has_overlap) return MlsStatus::malformed;
     }
     MlsHpkeCiphertext ciphertext{};
     u32 cipher_offset = 0;
@@ -568,32 +506,23 @@ MlsStatus mls_treekem_decap(KdfSha256Workspace& kdf, MlsTreeKemPrivate* next,
         if (status = mls_hpke_ciphertext_next(ciphertexts, &cipher_offset, &ciphertext, &has);
             status != MlsStatus::ok)
             return status;
-        if (!has)
-            return MlsStatus::malformed;
+        if (!has) return MlsStatus::malformed;
     }
-    u8 path_secret[kMlsHashBytes], derived[kMlsHashBytes];
-    MlsWipe secret_wipe{path_secret, sizeof(path_secret)}, derived_wipe{derived, sizeof(derived)};
+    u8 path_secret[kMlsHashBytes];
+    MlsWipe secret_wipe{path_secret, sizeof(path_secret)};
     P256Key key{};
     status = private_key(kdf, candidate, decrypt_node, &key);
     if (status == MlsStatus::ok) {
         const auto opened = mls_decrypt_with_label(
             kdf, key, text_bytes("UpdatePathNode"), group_context, {ciphertext.kem_output, kMlsPointBytes},
             {ciphertext.ciphertext, kMlsPathSecretCiphertextBytes}, {path_secret, kMlsHashBytes});
-        if (!opened.ok())
-            status = MlsStatus::crypto_failure;
-        else if (opened.bytes != kMlsHashBytes)
-            status = MlsStatus::malformed;
+        if (!opened.ok()) status = MlsStatus::crypto_failure;
+        else if (opened.bytes != kMlsHashBytes) status = MlsStatus::malformed;
     }
     p256_release(&key);
     u32 fresh = 0;
     if (status == MlsStatus::ok)
-        status = set_path_secret(candidate, overlap, path_secret, &fresh);
-    if (status == MlsStatus::ok)
-        status = mls_tree_index_node(index, overlap, &node);
-    if (status == MlsStatus::ok && (!node.present || node.type != kMlsNodeParent))
-        status = MlsStatus::malformed;
-    if (status == MlsStatus::ok)
-        status = verify_path_key(kdf, path_secret, node.parent.public_key);
+        status = take_path_secret(kdf, candidate, index, overlap, path_secret, &fresh);
     if (status == MlsStatus::ok)
         status = mls_tree_copath(overlap, merged.leaf_count, {copath, kMlsTreeMaxDepth}, &copath_count);
     current_node = overlap;
@@ -602,29 +531,16 @@ MlsStatus mls_treekem_decap(KdfSha256Workspace& kdf, MlsTreeKemPrivate* next,
         if (status = mls_tree_parent(current_node, &parent); status == MlsStatus::ok)
             status = mls_tree_resolution(index, copath[c], resolution, &resolution_count);
         current_node = parent;
-        if (status != MlsStatus::ok || !resolution_count)
-            continue;
-        status = mls_derive_secret(kdf, path_secret, "path", derived);
-        if (status == MlsStatus::ok) {
-            copy_bytes(path_secret, derived, kMlsHashBytes);
-            status = set_path_secret(candidate, parent, path_secret, &fresh);
-        }
+        if (status != MlsStatus::ok || !resolution_count) continue;
+        status = mls_derive_secret(kdf, path_secret, "path", path_secret);
         if (status == MlsStatus::ok)
-            status = mls_tree_index_node(index, parent, &node);
-        if (status == MlsStatus::ok && (!node.present || node.type != kMlsNodeParent))
-            status = MlsStatus::malformed;
-        if (status == MlsStatus::ok)
-            status = verify_path_key(kdf, path_secret, node.parent.public_key);
+            status = take_path_secret(kdf, candidate, index, parent, path_secret, &fresh);
     }
     if (status == MlsStatus::ok)
         status = mls_derive_secret(kdf, path_secret, "path", candidate.update_secret);
-    if (status == MlsStatus::ok) {
-        candidate.has_update_secret = true;
-        status = verify_state(kdf, candidate, index, fresh);
-    }
-    if (status != MlsStatus::ok)
-        return status;
+    if (status == MlsStatus::ok) status = verify_state(kdf, candidate, index, fresh);
+    if (status != MlsStatus::ok) return status;
     *next = candidate;
     return MlsStatus::ok;
 }
-} // namespace maicord
+}

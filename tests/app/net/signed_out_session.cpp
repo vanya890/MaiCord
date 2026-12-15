@@ -1,16 +1,9 @@
-// Offline fixture: the signed-out login page's state (fingerprint and cookie
-// jar), how signed-out requests reach it and how sign-in hands it to the
-// account. Part of rest_client_fixtures.cpp.
 #include "../../support/rest_client_probe.hpp"
-#include "../../support/test_output.hpp"
+#include "../../support/test_check.hpp"
 #include "maicord/app/net/signed_out_session.hpp"
 
 namespace maicord {
 namespace signed_out_session_test {
-u32 failures;
-void check(bool pass, const char* label) noexcept {
-    test_check(&failures, pass, label);
-}
 
 u32 run() noexcept {
     char fingerprint[kRestUserFingerprintMaximumBytes];
@@ -24,8 +17,6 @@ u32 run() noexcept {
     check(signed_out_claim_page_load() && !signed_out_claim_page_load(),
           "signed out: the login page's requests go out once, not on every QR refresh");
 
-    // A signed-out request sends and stores into the page's jar, matched
-    // against its own static target.
     static RestClientRuntime auth;
     auth.user_auth_mode = true;
     auth.command.auth_target = kUserAuthLoginTarget;
@@ -43,9 +34,23 @@ u32 run() noexcept {
     static CookieJar account;
     check(!signed_out_adopt_cookies(42, &account) && account.count == 0,
           "signed out: no account adopts the page's cookies before a sign-in");
+    char installation[kRestUserInstallationMaximumBytes];
+    constexpr auto installed = utf8_literal("1436551184213917697.QmV0dGVyVGhhbkFGaW5nZXJwcmludA");
+    check(!installation_id_copy({installation, sizeof(installation)}) && !installation_id_adopt({}) &&
+              !installation_id_adopt(utf8_literal("a b")) && installation_id_adopt(installed) &&
+              !installation_id_adopt(utf8_literal("1436551184213917698.QXBleA")) &&
+              installation_id_copy({installation, sizeof(installation)}) == installed.bytes &&
+              bytes_equal(installation, installed.data, installed.bytes) && !installation_id_copy({installation, 8}),
+          "installation: the first ID Discord gives is kept for good; a later one is ignored");
     signed_out_signed_in(42);
-    check(!signed_out_fingerprint({fingerprint, sizeof(fingerprint)}) && signed_out_claim_page_load(),
-          "signed out: sign-in drops the fingerprint and the next login page loads afresh");
+    // The add-account page belongs to the signed-in app: it loads no login page, so it mints no fingerprint.
+    signed_out_set_add_account(true);
+    const bool add_account_page = signed_out_add_account() && !signed_out_claim_page_load();
+    signed_out_set_add_account(false);
+    check(add_account_page && !signed_out_add_account(), "signed out: the add-account page loads no login page");
+    check(!signed_out_fingerprint({fingerprint, sizeof(fingerprint)}) && signed_out_claim_page_load() &&
+              installation_id_copy({installation, sizeof(installation)}) == installed.bytes,
+          "signed out: sign-in drops the fingerprint and the next login page loads afresh; the installation ID stays");
     check(!signed_out_adopt_cookies(7, &account) && account.count == 0 && signed_out_adopt_cookies(42, &account) &&
               account.count == 2 && !signed_out_adopt_cookies(42, &account),
           "signed out: only the account that signed in adopts the cookies, once, session ones included");
@@ -56,7 +61,7 @@ u32 run() noexcept {
     check(bytes == sizeof(expected) - 1 && bytes_equal(sent, expected, bytes) && signed_out_cookies()->count == 2,
           "signed out: the account sends the device cookies the login used; the page keeps them too");
     secure_clear_bytes(sent, sizeof(sent));
-    return failures;
+    return g_failures;
 }
 } // namespace signed_out_session_test
 } // namespace maicord

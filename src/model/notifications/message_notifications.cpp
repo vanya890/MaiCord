@@ -2,13 +2,21 @@
 #include "maicord/core/deadline.hpp"
 #include "maicord/core/heap_sort.hpp"
 #include "maicord/core/memory.hpp"
+#include "maicord/core/stable_storage.hpp"
 #include "maicord/model/chat/sorted_search.hpp"
 namespace maicord {
 namespace {
+#if defined(MAICORD_TOUCH_SHELL)
+constexpr u16 all_fields = 1023;
+bool valid(const MessageNotificationSetting& s) noexcept {
+    return !(s.fields & ~all_fields) && static_cast<u8>(s.level) <= 3 && s.notify_highlights <= 2;
+}
+#else
 constexpr u16 all_fields = 255;
 bool valid(const MessageNotificationSetting& s) noexcept {
     return !(s.fields & ~all_fields) && static_cast<u8>(s.level) <= 3;
 }
+#endif
 MessageNotificationSetting baseline() noexcept {
     MessageNotificationSetting s{}; s.fields=all_fields; s.level=MessageNotificationLevel::inherit;
     s.mobile_push=true; return s;
@@ -22,6 +30,10 @@ MessageNotificationSetting merge(MessageNotificationSetting a, const MessageNoti
     if(b.fields&notification_mobile_push)a.mobile_push=b.mobile_push;
     if(b.fields&notification_flags)a.flags=b.flags;
     if(b.fields&notification_hide_muted)a.hide_muted_channels=b.hide_muted_channels;
+#if defined(MAICORD_TOUCH_SHELL)
+    if(b.fields&notification_highlights)a.notify_highlights=b.notify_highlights;
+    if(b.fields&notification_mute_events)a.mute_scheduled_events=b.mute_scheduled_events;
+#endif
     a.fields|=b.fields; return a;
 }
 bool has_guild(ConstSlice<MessageNotificationGuildSetting> s,u64 id) noexcept {
@@ -38,10 +50,16 @@ bool private_type(u8 type) noexcept {return type==1||type==3;}
 bool override_before(const MessageNotificationOverride& o,u64 guild,u64 channel) noexcept {
     return o.guild_id!=guild?o.guild_id<guild:o.channel_id<channel;
 }
+// The banks back the first g, o and t rows; a zero count asks for nothing.
+bool reserve(MessageNotificationStore* s,u32 g,u32 o,u32 t) noexcept {
+    const u32 counts[]{g,o,t};
+    for(u32 i=0;i<3&&s->banks;++i)if(counts[i]&&!stable_storage_reserve(&s->banks[i],counts[i]))return false;
+    return true;
+}
 }
 void message_notifications_initialize(MessageNotificationStore* s,Slice<MessageNotificationGuildSetting>g,
-    Slice<MessageNotificationOverride>o,Slice<MessageNotificationThreadSetting>t,MessageNotificationReserve r,void*c) noexcept {
-    reset_value(s);s->guilds=g;s->overrides=o;s->threads=t;s->reserve=r;s->reserve_context=c;
+    Slice<MessageNotificationOverride>o,Slice<MessageNotificationThreadSetting>t,StableStorage* banks) noexcept {
+    reset_value(s);s->guilds=g;s->overrides=o;s->threads=t;s->banks=banks;
 }
 const MessageNotificationGuildSetting* message_notifications_guild(const MessageNotificationStore&s,u64 id) noexcept {
     const u32 at=sorted_lower_bound(s.guild_count,[&](u32 i) noexcept {return s.guilds[i].guild_id<id;});
@@ -66,7 +84,7 @@ MessageNotificationApplyError message_notifications_apply_settings(MessageNotifi
     if(partial){for(u32 i=0;i<s->guild_count;++i)if(!has_guild(g,s->guilds[i].guild_id))++ng;
         for(u32 i=0;i<s->override_count;++i)if(!has_guild(g,s->overrides[i].guild_id))++no;}
     if(ng>s->guilds.count||no>s->overrides.count)return E::capacity;
-    if(s->reserve&&!s->reserve(s->reserve_context,ng,no,s->thread_count))return E::capacity;
+    if(!reserve(s,ng,no,s->thread_count))return E::capacity;
     // Guild values must merge before old rows are compacted; every incoming ID
     // appears exactly once and there are no remaining failure paths.
     if(!partial){s->guild_count=0;s->override_count=0;}
@@ -86,7 +104,7 @@ MessageNotificationApplyError message_notifications_upsert_thread(MessageNotific
     using E=MessageNotificationApplyError;if(!t.thread_id||!t.guild_id||!valid(t.setting))return E::input;
     u32 at=0;while(at<s->thread_count&&s->threads[at].thread_id!=t.thread_id)++at;
     if(at==s->thread_count){if(at>=s->threads.count||
-        (s->reserve&&!s->reserve(s->reserve_context,s->guild_count,s->override_count,at+1)))return E::capacity;
+        !reserve(s,s->guild_count,s->override_count,at+1))return E::capacity;
         s->threads[at]={t.guild_id,t.thread_id,{}};++s->thread_count;}
     s->threads[at].guild_id=t.guild_id;s->threads[at].setting=merge(s->threads[at].setting,t.setting);++s->revision;return E::none;
 }
@@ -121,6 +139,9 @@ void message_notifications_apply_global(MessageNotificationGlobal*a,const Messag
     if(b.fields&notification_focus_expiry)a->focus_expires_ms=b.focus_expires_ms;
     if(b.fields&notification_status)a->status=b.status;
     if(b.fields&notification_status_expiry)a->status_expires_ms=b.status_expires_ms;a->fields|=b.fields;
+#if defined(MAICORD_TOUCH_SHELL)
+    if(b.reactions!=MessageNotificationReactions::unknown)a->reactions=b.reactions;
+#endif
 }
 MessageNotificationGlobal message_notification_effective_global(const MessageNotificationGlobal& value,u64 now,bool connected) noexcept {
     auto g=value;
@@ -195,13 +216,9 @@ MessageNotificationReason message_notification_admit(const MessageNotificationPo
     const bool vocal=i.channel_type==2||i.channel_type==13;
     if(scope.level==L::all&&(!vocal||i.current_voice_channel))return R::eligible;
     bool mentioned=i.direct_mention||(i.everyone_mention&&!scope.suppress_everyone);
-    if(!mentioned&&!scope.suppress_roles&&i.mention_roles.count){if(!i.roles_known)return R::unknown;
-        for(u32 m=0;m<i.mention_roles.count;++m)for(u32 r=0;r<i.self_roles.count;++r)if(i.mention_roles[m]==i.self_roles[r])mentioned=true;}
+    if(!mentioned&&!scope.suppress_roles&&i.role_mention){if(!i.roles_known)return R::unknown;mentioned=i.self_role_mention;}
     if(mentioned)return R::eligible;
     return R::not_mentioned;
-}
-MessageNotificationReason message_notification_admit(const MessageNotificationPolicyInput&i) noexcept {
-    return message_notification_admit(i,i.required_gates);
 }
 MessageReadBadge message_read_badge(const MessageNotificationPolicyInput& i,
                                     bool mention_on_all_messages) noexcept {
@@ -221,10 +238,7 @@ MessageReadBadge message_read_badge(const MessageNotificationPolicyInput& i,
         const bool suppress_everyone=guild&&guild->setting.suppress_everyone;
         const bool suppress_roles=guild&&guild->setting.suppress_roles;
         mentioned|=i.everyone_mention&&!suppress_everyone;
-        if(!suppress_roles&&i.roles_known)
-            for(u32 m=0;m<i.mention_roles.count;++m)
-                for(u32 r=0;r<i.self_roles.count;++r)
-                    mentioned|=i.mention_roles[m]==i.self_roles[r];
+        if(!suppress_roles&&i.roles_known)mentioned|=i.self_role_mention;
     }
     const bool scope_muted=(guild&&message_notification_muted(guild->setting,i.now_ms))||
         (parent&&message_notification_muted(parent->setting,i.now_ms))||

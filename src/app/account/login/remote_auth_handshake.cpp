@@ -7,15 +7,10 @@
 #include "maicord/protocol/encoding/base64url.hpp"
 #include "maicord/protocol/auth/remote_auth.hpp"
 
-
 namespace maicord {
 u64 remote_auth_handshake_next_wake(const RemoteAuthHandshake& handshake) noexcept {
-    if (handshake.expires_at_ms == 0) {
-        return handshake.next_heartbeat_at_ms;
-    }
-    if (handshake.next_heartbeat_at_ms == 0) {
-        return handshake.expires_at_ms;
-    }
+    if (handshake.expires_at_ms == 0) return handshake.next_heartbeat_at_ms;
+    if (handshake.next_heartbeat_at_ms == 0) return handshake.expires_at_ms;
     return minimum(handshake.expires_at_ms, handshake.next_heartbeat_at_ms);
 }
 
@@ -36,23 +31,6 @@ RemoteAuthHandshakeResult fail(RemoteAuthHandshake* handshake, Arguments... argu
     return result(arguments...);
 }
 
-bool constant_time_equal(ConstSlice<u8> first, ConstSlice<u8> second) noexcept {
-    if (first.count != second.count) // the one caller compares two arrays
-        return false;
-    u8 difference = 0;
-    for (u32 index = 0; index < first.count; ++index) {
-        difference |= first[index] ^ second[index];
-    }
-    return difference == 0;
-}
-
-bool valid_user_payload(ConstSlice<u8> payload) noexcept {
-    RemoteAuthUserPreview preview{};
-    return remote_auth_parse_user_preview(
-               Utf8View{reinterpret_cast<const char*>(payload.data), payload.count}, &preview)
-        .ok();
-}
-
 RemoteAuthHandshakeResult crypto_failure(
     RemoteAuthHandshake* handshake, RemoteAuthCryptoError error,
     RemoteAuthHandshakeStage stage = RemoteAuthHandshakeStage::none) noexcept {
@@ -60,10 +38,9 @@ RemoteAuthHandshakeResult crypto_failure(
                 Base64Error::none, stage);
 }
 
-} // namespace
+}
 
 RemoteAuthHandshakeResult remote_auth_handshake_initialize(RemoteAuthHandshake* handshake) noexcept {
-    // The one caller (the remote auth worker) gives the fresh handshake of a new runtime.
     const RemoteAuthCryptoResult initialized = remote_auth_crypto_initialize(&handshake->crypto);
     if (!initialized.ok()) {
         reset_value<RemoteAuthHandshake>(handshake);
@@ -74,12 +51,11 @@ RemoteAuthHandshakeResult remote_auth_handshake_initialize(RemoteAuthHandshake* 
     u8 fingerprint[kRemoteAuthSha256Bytes];
     const RemoteAuthCryptoResult fingerprinted = remote_auth_crypto_fingerprint(
         handshake->crypto, Slice<u8>{fingerprint, static_cast<u32>(sizeof(fingerprint))});
-    const Base64UrlResult encoded =
+    const Base64Result encoded =
         fingerprinted.ok()
             ? base64url_encode(ConstSlice<u8>{fingerprint, static_cast<u32>(sizeof(fingerprint))},
                                Slice<char>{handshake->fingerprint, kRemoteAuthFingerprintEncodedBytes})
-            : Base64UrlResult{};
-    secure_clear_bytes(fingerprint, sizeof(fingerprint));
+            : Base64Result{};
     if (!fingerprinted.ok() || !encoded.ok() || encoded.bytes != kRemoteAuthFingerprintEncodedBytes) {
         const RemoteAuthCryptoError crypto_error = fingerprinted.error;
         remote_auth_crypto_release(&handshake->crypto);
@@ -102,21 +78,17 @@ RemoteAuthHandshakeResult remote_auth_handshake_handle(RemoteAuthHandshake* hand
     if (handshake->phase == RemoteAuthHandshakePhase::empty ||
         handshake->phase == RemoteAuthHandshakePhase::authenticated ||
         handshake->phase == RemoteAuthHandshakePhase::cancelled ||
-        handshake->phase == RemoteAuthHandshakePhase::failed) {
+        handshake->phase == RemoteAuthHandshakePhase::failed)
         return result(RemoteAuthHandshakeError::invalid_state);
-    }
     reset_value<RemoteAuthHandshakeEvent>(event);
     char packet_text[kRemoteAuthMaximumTicketBytes];
     RemoteAuthPacket packet{};
     const RemoteAuthDecodeResult decoded = remote_auth_decode_server_packet(
         body, structural_scratch, maximum_depth,
         Slice<char>{packet_text, static_cast<u32>(sizeof(packet_text))}, &packet);
-    if (!decoded.ok()) {
-        return fail(handshake, RemoteAuthHandshakeError::protocol, 0, decoded.error);
-    }
-    if (handshake->expires_at_ms != 0 && now_ms >= handshake->expires_at_ms) {
+    if (!decoded.ok()) return fail(handshake, RemoteAuthHandshakeError::protocol, 0, decoded.error);
+    if (handshake->expires_at_ms != 0 && now_ms >= handshake->expires_at_ms)
         return fail(handshake, RemoteAuthHandshakeError::session_timeout);
-    }
 
     if (packet.kind == RemoteAuthPacketKind::cancel) {
         handshake->phase = RemoteAuthHandshakePhase::cancelled;
@@ -124,18 +96,16 @@ RemoteAuthHandshakeResult remote_auth_handshake_handle(RemoteAuthHandshake* hand
         return result(RemoteAuthHandshakeError::none);
     }
     if (packet.kind == RemoteAuthPacketKind::heartbeat_ack) {
-        if (handshake->heartbeat_interval_ms == 0) {
+        if (handshake->heartbeat_interval_ms == 0)
             return fail(handshake, RemoteAuthHandshakeError::unexpected_packet);
-        }
         handshake->heartbeat_unacknowledged = false;
         event->next_wake_at_ms = remote_auth_handshake_next_wake(*handshake);
         return result(RemoteAuthHandshakeError::none);
     }
 
     if (packet.kind == RemoteAuthPacketKind::hello) {
-        if (handshake->phase != RemoteAuthHandshakePhase::awaiting_hello) {
+        if (handshake->phase != RemoteAuthHandshakePhase::awaiting_hello)
             return fail(handshake, RemoteAuthHandshakeError::unexpected_packet);
-        }
         u8 spki[kRemoteAuthPublicSpkiMaximumBytes];
         char encoded_spki[432];
         const RemoteAuthCryptoResult exported = remote_auth_crypto_export_spki(
@@ -144,23 +114,18 @@ RemoteAuthHandshakeResult remote_auth_handshake_handle(RemoteAuthHandshake* hand
             exported.ok() ? base64_encode(ConstSlice<u8>{spki, exported.bytes},
                                           Slice<char>{encoded_spki, static_cast<u32>(sizeof(encoded_spki))})
                           : Base64Result{};
-        secure_clear_bytes(spki, sizeof(spki));
-        if (!exported.ok()) {
-            return crypto_failure(handshake, exported.error);
-        }
-        if (!encoded.ok()) {
-            return fail(handshake, RemoteAuthHandshakeError::protocol);
-        }
+        if (!exported.ok()) return crypto_failure(handshake, exported.error);
+        if (!encoded.ok()) return fail(handshake, RemoteAuthHandshakeError::protocol);
         const RemoteAuthWriteResult written =
             remote_auth_write_init(Utf8View{encoded_spki, encoded.bytes}, command);
-        secure_clear_bytes(encoded_spki, sizeof(encoded_spki));
         if (!written.ok()) {
             return fail(handshake, written.error == RemoteAuthWriteError::output_too_small
                                        ? RemoteAuthHandshakeError::output_too_small
                                        : RemoteAuthHandshakeError::protocol,
                                    written.bytes);
         }
-        handshake->expires_at_ms = deadline_after(now_ms, packet.timeout_ms);
+        // A hello without timeout_ms sets no session expiry.
+        handshake->expires_at_ms = packet.timeout_ms ? deadline_after(now_ms, packet.timeout_ms) : 0;
         handshake->heartbeat_interval_ms = packet.heartbeat_interval_ms;
         handshake->next_heartbeat_at_ms = deadline_after(
             now_ms, static_cast<u32>((static_cast<u64>(packet.heartbeat_interval_ms) * handshake->first_heartbeat_fraction) >> 32));
@@ -173,9 +138,8 @@ RemoteAuthHandshakeResult remote_auth_handshake_handle(RemoteAuthHandshake* hand
     }
 
     if (packet.kind == RemoteAuthPacketKind::nonce_proof) {
-        if (handshake->phase != RemoteAuthHandshakePhase::awaiting_nonce) {
+        if (handshake->phase != RemoteAuthHandshakePhase::awaiting_nonce)
             return fail(handshake, RemoteAuthHandshakeError::unexpected_packet);
-        }
         u8 ciphertext[kRemoteAuthRsaBytes];
         u8 nonce[kRemoteAuthMaximumUserPayloadBytes];
         char encoded_nonce[256];
@@ -195,13 +159,11 @@ RemoteAuthHandshakeResult remote_auth_handshake_handle(RemoteAuthHandshake* hand
                                                                   : RemoteAuthHandshakeError::crypto,
                                    0, RemoteAuthError::none, decrypted.error);
         }
-        const Base64UrlResult encoded =
+        const Base64Result encoded =
             base64url_encode(ConstSlice<u8>{nonce, decrypted.bytes},
                              Slice<char>{encoded_nonce, static_cast<u32>(sizeof(encoded_nonce))});
         secure_clear_bytes(nonce, sizeof(nonce));
-        if (!encoded.ok()) {
-            return fail(handshake, RemoteAuthHandshakeError::invalid_nonce);
-        }
+        if (!encoded.ok()) return fail(handshake, RemoteAuthHandshakeError::invalid_nonce);
         const RemoteAuthWriteResult written =
             remote_auth_write_nonce_proof(Utf8View{encoded_nonce, encoded.bytes}, command);
         secure_clear_bytes(encoded_nonce, sizeof(encoded_nonce));
@@ -219,15 +181,12 @@ RemoteAuthHandshakeResult remote_auth_handshake_handle(RemoteAuthHandshake* hand
     }
 
     if (packet.kind == RemoteAuthPacketKind::pending_remote_init) {
-        if (handshake->phase != RemoteAuthHandshakePhase::awaiting_fingerprint) {
+        if (handshake->phase != RemoteAuthHandshakePhase::awaiting_fingerprint)
             return fail(handshake, RemoteAuthHandshakeError::unexpected_packet);
-        }
-        if (!constant_time_equal(
-                ConstSlice<u8>{reinterpret_cast<const u8*>(packet_text), packet.text_bytes},
-                ConstSlice<u8>{reinterpret_cast<const u8*>(handshake->fingerprint),
-                               kRemoteAuthFingerprintEncodedBytes})) {
+        // The fingerprint is public (the QR code shows it): a plain comparison.
+        if (packet.text_bytes != kRemoteAuthFingerprintEncodedBytes ||
+            !bytes_equal(packet_text, handshake->fingerprint, kRemoteAuthFingerprintEncodedBytes))
             return fail(handshake, RemoteAuthHandshakeError::fingerprint_mismatch);
-        }
         if (!copy_bytes(data.data, data.count, handshake->fingerprint,
                         kRemoteAuthFingerprintEncodedBytes)) {
             return fail(handshake, RemoteAuthHandshakeError::output_too_small,
@@ -241,9 +200,8 @@ RemoteAuthHandshakeResult remote_auth_handshake_handle(RemoteAuthHandshake* hand
     }
 
     if (packet.kind == RemoteAuthPacketKind::pending_ticket) {
-        if (handshake->phase != RemoteAuthHandshakePhase::awaiting_mobile) {
+        if (handshake->phase != RemoteAuthHandshakePhase::awaiting_mobile)
             return fail(handshake, RemoteAuthHandshakeError::unexpected_packet);
-        }
         u8 ciphertext[kRemoteAuthRsaBytes];
         u8 plaintext[kRemoteAuthMaximumUserPayloadBytes];
         const Base64Result cipher =
@@ -259,28 +217,27 @@ RemoteAuthHandshakeResult remote_auth_handshake_handle(RemoteAuthHandshake* hand
             secure_clear_bytes(plaintext, sizeof(plaintext));
             return crypto_failure(handshake, decrypted.error);
         }
-        if (!valid_user_payload(ConstSlice<u8>{plaintext, decrypted.bytes})) {
-            secure_clear_bytes(plaintext, sizeof(plaintext));
-            return fail(handshake, RemoteAuthHandshakeError::invalid_user_payload);
-        }
-        if (!copy_bytes(data.data, data.count, plaintext, decrypted.bytes)) {
-            secure_clear_bytes(plaintext, sizeof(plaintext));
-            return fail(handshake, RemoteAuthHandshakeError::output_too_small, decrypted.bytes);
-        }
+        RemoteAuthUserPreview user{};
+        const bool parsed = remote_auth_parse_user_preview(
+            Utf8View{reinterpret_cast<const char*>(plaintext), decrypted.bytes}, &user);
+        const bool copied = parsed && copy_bytes(data.data, data.count, user.username.data, user.username.bytes);
         secure_clear_bytes(plaintext, sizeof(plaintext));
+        if (!copied) {
+            return parsed ? fail(handshake, RemoteAuthHandshakeError::output_too_small, user.username.bytes)
+                          : fail(handshake, RemoteAuthHandshakeError::invalid_user_payload);
+        }
         event->kind = RemoteAuthHandshakeEventKind::user_pending;
-        event->data_bytes = decrypted.bytes;
+        event->data_bytes = user.username.bytes;
+        event->user_id = user.user_id;
         event->next_wake_at_ms = remote_auth_handshake_next_wake(*handshake);
-        return result(RemoteAuthHandshakeError::none, decrypted.bytes);
+        return result(RemoteAuthHandshakeError::none, user.username.bytes);
     }
 
     if (packet.kind == RemoteAuthPacketKind::pending_login) {
-        if (handshake->phase != RemoteAuthHandshakePhase::awaiting_mobile) {
+        if (handshake->phase != RemoteAuthHandshakePhase::awaiting_mobile)
             return fail(handshake, RemoteAuthHandshakeError::unexpected_packet);
-        }
-        if (!copy_bytes(data.data, data.count, packet_text, packet.text_bytes)) {
+        if (!copy_bytes(data.data, data.count, packet_text, packet.text_bytes))
             return fail(handshake, RemoteAuthHandshakeError::output_too_small, packet.text_bytes);
-        }
         handshake->phase = RemoteAuthHandshakePhase::ticket_ready;
         event->kind = RemoteAuthHandshakeEventKind::ticket_ready;
         event->data_bytes = packet.text_bytes;
@@ -288,7 +245,9 @@ RemoteAuthHandshakeResult remote_auth_handshake_handle(RemoteAuthHandshake* hand
         return result(RemoteAuthHandshakeError::none, packet.text_bytes);
     }
 
-    return fail(handshake, RemoteAuthHandshakeError::unexpected_packet);
+    // An op this client does not know (kind none): ignored, as by the desktop client.
+    event->next_wake_at_ms = remote_auth_handshake_next_wake(*handshake);
+    return result(RemoteAuthHandshakeError::none);
 }
 
 RemoteAuthHandshakeResult remote_auth_handshake_tick(RemoteAuthHandshake* handshake, u64 now_ms,
@@ -296,20 +255,16 @@ RemoteAuthHandshakeResult remote_auth_handshake_tick(RemoteAuthHandshake* handsh
                                                      RemoteAuthHandshakeEvent* event) noexcept {
     // The caller (tick_handshake) ticks only from awaiting_nonce to ticket_ready, with the clock and a local buffer.
     reset_value<RemoteAuthHandshakeEvent>(event);
-    if (handshake->expires_at_ms != 0 && now_ms >= handshake->expires_at_ms) {
+    if (handshake->expires_at_ms != 0 && now_ms >= handshake->expires_at_ms)
         return fail(handshake, RemoteAuthHandshakeError::session_timeout);
-    }
     if (handshake->next_heartbeat_at_ms == 0 || now_ms < handshake->next_heartbeat_at_ms) {
         event->next_wake_at_ms = remote_auth_handshake_next_wake(*handshake);
         return result(RemoteAuthHandshakeError::none);
     }
-    if (handshake->heartbeat_unacknowledged) {
+    if (handshake->heartbeat_unacknowledged)
         return fail(handshake, RemoteAuthHandshakeError::heartbeat_timeout);
-    }
     const RemoteAuthWriteResult written = remote_auth_write_heartbeat(command);
-    if (!written.ok()) {
-        return fail(handshake, RemoteAuthHandshakeError::output_too_small, written.bytes);
-    }
+    if (!written.ok()) return fail(handshake, RemoteAuthHandshakeError::output_too_small, written.bytes);
     handshake->heartbeat_unacknowledged = true;
     handshake->next_heartbeat_at_ms = deadline_after(now_ms, handshake->heartbeat_interval_ms);
     event->kind = RemoteAuthHandshakeEventKind::send_command;
@@ -322,10 +277,9 @@ RemoteAuthHandshakeResult remote_auth_handshake_finish_ticket(RemoteAuthHandshak
                                                               Slice<u32> structural_scratch,
                                                               u32 maximum_depth,
                                                               SecureBuffer* token) noexcept {
-    if (handshake->phase != RemoteAuthHandshakePhase::ticket_ready || !token->data || !token->locked ||
-        token->capacity == 0) {
+    if (handshake->phase != RemoteAuthHandshakePhase::ticket_ready || !token->data ||
+        token->capacity == 0)
         return result(RemoteAuthHandshakeError::invalid_state);
-    }
     // A new ticket attempt replaces the output credential. Erase it before
     // parsing too, so shape/encoding failures cannot leave an older token live.
     secure_buffer_clear(token);
@@ -373,4 +327,4 @@ RemoteAuthHandshakeResult remote_auth_handshake_finish_ticket(RemoteAuthHandshak
                   RemoteAuthHandshakeStage::ticket_complete);
 }
 
-} // namespace maicord
+}

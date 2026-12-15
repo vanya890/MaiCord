@@ -22,18 +22,15 @@ constexpr LevelTable make_levels() noexcept {
 constexpr LevelTable kLevels = make_levels();
 constexpr u32 kFramerSamples = kVoiceFramerFrames * kVoiceFrameSamples;
 constexpr u32 kFloorShift = 5, kFloorMargin = 18, kAutoMinimum = 20, kAutoMaximum = 80;
-} // namespace
+}
 
 u32 voice_level_from_energy(u64 mean_square) noexcept {
     u32 low = 0, high = kVoiceLevelMaximum;
-    if (mean_square < kLevels.energy[0])
-        return 0;
+    if (mean_square < kLevels.energy[0]) return 0;
     while (low < high) {
         const u32 middle = (low + high + 1) / 2;
-        if (kLevels.energy[middle] <= mean_square)
-            low = middle;
-        else
-            high = middle - 1;
+        if (kLevels.energy[middle] <= mean_square) low = middle;
+        else high = middle - 1;
     }
     return low;
 }
@@ -52,14 +49,12 @@ MAICORD_HASWELL u32 voice_level(ConstSlice<i16> pcm) noexcept {
     const __v4du lanes = static_cast<__v4du>(squares);
     u64 sum = lanes[0] + lanes[1] + lanes[2] + lanes[3];
 #pragma clang loop vectorize(disable) unroll(disable)
-    for (; i < pcm.count; ++i)
-        sum += static_cast<u64>(static_cast<i32>(pcm[i]) * static_cast<i32>(pcm[i]));
+    for (; i < pcm.count; ++i) sum += static_cast<u64>(static_cast<i32>(pcm[i]) * static_cast<i32>(pcm[i]));
     return voice_level_from_energy(sum / pcm.count);
 }
 
 MAICORD_HASWELL void voice_apply_gain(Slice<i16> pcm, u32 gain_percent) noexcept {
-    if (gain_percent == 100)
-        return;
+    if (gain_percent == 100) return;
     const i32 gain = static_cast<i32>(minimum(gain_percent, 200u));
     i16* samples = pcm.data;
     const u32 count = pcm.count;
@@ -86,18 +81,8 @@ MAICORD_HASWELL void voice_apply_gain(Slice<i16> pcm, u32 gain_percent) noexcept
     }
 }
 
-void voice_framer_push(VoiceFramer* framer, ConstSlice<i16> interleaved, u8 channels) noexcept {
-    if (!interleaved.data || !interleaved.count || (channels != 1 && channels != 2) ||
-        interleaved.count % channels)
-        return;
-    if (framer->channels != channels) {
-        // A source can change layout only after its old buffered frames are discarded.
-        framer->read = framer->count = 0;
-        framer->next_due_us = 0;
-        framer->channels = channels;
-    }
-    const u32 input_frames = interleaved.count / channels;
-    for (u32 at = 0; at < input_frames;) {
+void voice_framer_push(VoiceFramer* framer, ConstSlice<i16> mono) noexcept {
+    for (u32 at = 0; at < mono.count;) {
         if (framer->count == kFramerSamples) {
             // Stalled consumer: drop the oldest frame and keep time moving.
             framer->read = (framer->read + kVoiceFrameSamples) % kFramerSamples;
@@ -105,47 +90,42 @@ void voice_framer_push(VoiceFramer* framer, ConstSlice<i16> interleaved, u8 chan
             ++framer->index;
         }
         const u32 write = (framer->read + framer->count) % kFramerSamples;
-        const u32 take = minimum(minimum(input_frames - at, kFramerSamples - framer->count),
-                                 kFramerSamples - write);
-        copy_bytes(framer->samples + write * channels, interleaved.data + at * channels,
-                   take * channels * static_cast<u32>(sizeof(i16)));
+        const u32 take = minimum(minimum(mono.count - at, kFramerSamples - framer->count), kFramerSamples - write);
+        copy_bytes(framer->samples + write, mono.data + at, take * static_cast<u32>(sizeof(i16)));
         framer->count += take;
         at += take;
     }
 }
 
-bool voice_framer_pop(VoiceFramer* framer, u64 now_us, Slice<i16> frame, u64* index, u64* wake_us) noexcept {
+i16* voice_framer_pop(VoiceFramer* framer, u64 now_us, u64* index, u64* wake_us) noexcept {
     *wake_us = 0;
-    const u32 channels = framer->channels ? framer->channels : 1;
-    const u32 samples = kVoiceFrameSamples * channels;
-    if (framer->count < kVoiceFrameSamples || !frame.data || frame.count < samples)
-        return false;
+    if (framer->count < kVoiceFrameSamples) return nullptr;
     const u32 waiting = framer->count / kVoiceFrameSamples;
     // Re-anchor after a pause so a stale schedule cannot release a burst.
     if (!framer->next_due_us || now_us > framer->next_due_us + kVoiceFramerBacklog * kVoiceFrameUs)
         framer->next_due_us = now_us;
     if (waiting <= kVoiceFramerBacklog && now_us + kVoicePacingToleranceUs < framer->next_due_us) {
         *wake_us = framer->next_due_us;
-        return false;
+        return nullptr;
     }
-    // Frames sit on 960-frame boundaries of the ring, so one never wraps.
-    copy_bytes(frame.data, framer->samples + framer->read * channels, samples * static_cast<u32>(sizeof(i16)));
+    // Frames sit on 960-sample boundaries of the ring (read only ever advances by one frame), so one never wraps. A
+    // push writes the freed frame again only after every other free sample.
+    i16* frame = framer->samples + framer->read;
     framer->read = (framer->read + kVoiceFrameSamples) % kFramerSamples;
     framer->count -= kVoiceFrameSamples;
     *index = framer->index;
     ++framer->index;
     framer->next_due_us += kVoiceFrameUs;
-    return true;
+    return frame;
 }
 
 bool voice_activity_update(VoiceActivity* activity, u32 level, u8 sensitivity, bool automatic) noexcept {
-    const u32 scaled = minimum(level, kVoiceLevelMaximum) << kFloorShift;
+    const u32 scaled = level << kFloorShift;
     if (!activity->floor_ready || scaled < activity->floor_scaled) {
         // Fast attack downward, but not to a single dropped-out frame.
         activity->floor_scaled = activity->floor_ready ? activity->floor_scaled - (activity->floor_scaled - scaled) / 2 : scaled;
         activity->floor_ready = true;
-    } else
-        ++activity->floor_scaled;
+    } else ++activity->floor_scaled;
     u32 threshold = minimum<u32>(sensitivity, kVoiceLevelMaximum);
     if (automatic) {
         threshold = (activity->floor_scaled >> kFloorShift) + kFloorMargin;
@@ -156,10 +136,8 @@ bool voice_activity_update(VoiceActivity* activity, u32 level, u8 sensitivity, b
         activity->active = true;
         activity->hangover = kVoiceActivityHangoverFrames;
     } else if (activity->active) {
-        if (activity->hangover)
-            --activity->hangover;
-        else
-            activity->active = false;
+        if (activity->hangover) --activity->hangover;
+        else activity->active = false;
     }
     return activity->active;
 }
@@ -169,8 +147,7 @@ bool voice_push_to_talk_update(VoicePushToTalk* ptt, bool key_down, u64 now_us, 
         ptt->active = true;
         ptt->release_us = 0;
     } else if (ptt->active) {
-        if (ptt->down || !ptt->release_us)
-            ptt->release_us = now_us + u64{release_ms} * 1000;
+        if (ptt->down || !ptt->release_us) ptt->release_us = now_us + u64{release_ms} * 1000;
         if (now_us >= ptt->release_us) {
             ptt->active = false;
             ptt->release_us = 0;
@@ -185,8 +162,7 @@ VoiceTransmitAction voice_transmit_next(VoiceTransmitter* transmitter, bool want
     if (want) {
         t.talking = true;
         t.tail = 0;
-        if (t.announced)
-            return VoiceTransmitAction::voice;
+        if (t.announced) return VoiceTransmitAction::voice;
         t.announced = true;
         return VoiceTransmitAction::start;
     }
@@ -194,17 +170,13 @@ VoiceTransmitAction voice_transmit_next(VoiceTransmitter* transmitter, bool want
         t.talking = false;
         t.tail = kVoiceSilenceTailFrames;
     }
-    if (!t.tail)
-        return VoiceTransmitAction::idle;
-    if (--t.tail)
-        return VoiceTransmitAction::silence;
+    if (!t.tail) return VoiceTransmitAction::idle;
+    if (--t.tail) return VoiceTransmitAction::silence;
     t.announced = false;
     return VoiceTransmitAction::tail_end;
 }
 
-void voice_transmit_reset(VoiceTransmitter* transmitter) noexcept {
-    reset_value(transmitter);
-}
+void voice_transmit_reset(VoiceTransmitter* transmitter) noexcept { reset_value(transmitter); }
 
 void voice_rtp_header(u8* output, u16 sequence, u32 timestamp, u32 ssrc) noexcept {
     output[0] = 0x80;
@@ -214,4 +186,4 @@ void voice_rtp_header(u8* output, u16 sequence, u32 timestamp, u32 ssrc) noexcep
     byte_store_be32(output + 4, timestamp);
     byte_store_be32(output + 8, ssrc);
 }
-} // namespace maicord
+}

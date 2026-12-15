@@ -1,4 +1,3 @@
-#include "maicord/core/win32_process.hpp"
 #include "maicord/app/voice/dave/receive_sender.hpp"
 #include "maicord/app/voice/mls/exporter.hpp"
 
@@ -8,7 +7,7 @@
 namespace maicord {
 struct DaveReceiveNode {
     DaveReceiveNode* older;
-    u64 revision, expiry_ms;
+    u64 expiry_ms;
     DaveReceiveEpoch epoch;
 };
 namespace {
@@ -17,14 +16,13 @@ inline u64 deadline(u64 now, u64 duration) noexcept {
     return duration > never - now ? never : now + duration;
 }
 void destroy(DaveReceiveNode* node) noexcept {
+    // The epoch's secrets live in its storage, which the release wipes; the node keeps replay counters.
     dave_receive_epoch_release(&node->epoch);
-    secure_clear_bytes(node, sizeof(*node));
     pages_release(node);
 }
 void collect(DaveReceiveSender& sender, u64 now) noexcept {
     sender.last_now_ms = now;
-    if (now <= sender.next_expiry_ms)
-        return;
+    if (now <= sender.next_expiry_ms) return;
     sender.next_expiry_ms = never;
     auto** link = &sender.newest;
     while (*link) {
@@ -42,19 +40,13 @@ void collect(DaveReceiveSender& sender, u64 now) noexcept {
 void refresh(DaveReceiveSender& sender, u64 expires) noexcept {
     // Authorized transitions renew grace for live previous epochs. This is
     // distinct from the non-extending old-generation deadlines within an epoch.
-    for (auto* node = sender.newest; node; node = node->older)
-        node->expiry_ms = expires;
+    for (auto* node = sender.newest; node; node = node->older) node->expiry_ms = expires;
     sender.next_expiry_ms = sender.newest ? expires : never;
 }
-DaveSenderOpenResult fail(DaveSenderError error) noexcept {
-    DaveSenderOpenResult result{};
-    result.error = error;
-    return result;
+DaveSenderOpenResult fail(DaveSenderError error) noexcept { return {DaveEpochError::none, 0, 0, 0, error}; }
 }
-} // namespace
 DaveSenderError dave_receive_sender_initialize(DaveReceiveSender* sender, u64 user_id, u64 now) noexcept {
-    if (!user_id)
-        return DaveSenderError::invalid_input;
+    if (!user_id) return DaveSenderError::invalid_input;
     sender->user_id = user_id;
     sender->last_now_ms = now;
     sender->next_expiry_ms = never;
@@ -68,80 +60,63 @@ void dave_receive_sender_release(DaveReceiveSender* sender) noexcept {
     }
     reset_value(sender);
 }
-DaveSenderTransitionResult dave_receive_sender_transition(DaveReceiveSender& sender, u64 revision,
-                                                          ConstSlice<u8> seed, u64 now, u64 grace) noexcept {
-    if (now < sender.last_now_ms)
-        return {{}, 0, DaveSenderError::invalid_time};
-    if (!revision || revision <= sender.latest_revision)
-        return {{}, 0, DaveSenderError::stale_transition};
-    auto* node = static_cast<DaveReceiveNode*>(
-        commit_pages(sizeof(DaveReceiveNode)));
-    if (!node)
-        return {{}, thread_last_error(), DaveSenderError::storage};
-    const auto initialized = dave_receive_epoch_initialize(&node->epoch, seed, now);
-    if (!initialized.ok()) {
+DaveSenderError dave_receive_sender_transition(DaveReceiveSender& sender, u64 revision, ConstSlice<u8> seed,
+                                               u64 now, u64 grace) noexcept {
+    if (now < sender.last_now_ms) return DaveSenderError::invalid_time;
+    if (!revision || revision <= sender.latest_revision) return DaveSenderError::stale_transition;
+    auto* node = static_cast<DaveReceiveNode*>(commit_pages(sizeof(DaveReceiveNode)));
+    if (!node) return DaveSenderError::storage;
+    if (!dave_receive_epoch_initialize(&node->epoch, seed, now)) {
         destroy(node);
-        return {initialized, 0, DaveSenderError::epoch_initialize};
+        return DaveSenderError::epoch_initialize;
     }
     collect(sender, now);
     refresh(sender, deadline(now, grace));
     node->older = sender.newest;
-    node->revision = revision;
     node->expiry_ms = never;
     sender.newest = node;
     ++sender.count;
     sender.latest_revision = revision;
-    return {};
+    return DaveSenderError::none;
 }
-DaveSenderTransitionResult dave_receive_sender_transition_exporter(
-    DaveReceiveSender& sender, u64 revision, KdfSha256Workspace& workspace, ConstSlice<u8> exporter_secret,
-    u64 now, u64 grace) noexcept {
-    if (now < sender.last_now_ms)
-        return {{}, 0, DaveSenderError::invalid_time};
-    if (!revision || revision <= sender.latest_revision)
-        return {{}, 0, DaveSenderError::stale_transition};
+DaveSenderError dave_receive_sender_transition_exporter(DaveReceiveSender& sender, u64 revision,
+                                                        KdfSha256Workspace& workspace,
+                                                        ConstSlice<u8> media_secret, u64 now,
+                                                        u64 grace) noexcept {
     u8 seed[16];
-    const auto exported = dave_export_media_seed(workspace, exporter_secret, sender.user_id, {seed, 16});
-    auto result = exported.ok() ? dave_receive_sender_transition(sender, revision, {seed, 16}, now, grace)
-                                : DaveSenderTransitionResult{exported, 0, DaveSenderError::epoch_export};
+    const auto result = dave_export_media_seed(workspace, media_secret, sender.user_id, {seed, 16}).ok()
+                            ? dave_receive_sender_transition(sender, revision, {seed, 16}, now, grace)
+                            : DaveSenderError::epoch_export;
     secure_clear_bytes(seed, sizeof(seed));
     return result;
 }
 DaveSenderError dave_receive_sender_retire(DaveReceiveSender& sender, u64 revision, u64 now,
                                            u64 grace) noexcept {
-    if (now < sender.last_now_ms)
-        return DaveSenderError::invalid_time;
-    if (!revision || revision <= sender.latest_revision)
-        return DaveSenderError::stale_transition;
+    if (now < sender.last_now_ms) return DaveSenderError::invalid_time;
+    if (!revision || revision <= sender.latest_revision) return DaveSenderError::stale_transition;
     collect(sender, now);
     refresh(sender, deadline(now, grace));
     sender.latest_revision = revision;
     return DaveSenderError::none;
 }
 DaveSenderError dave_receive_sender_collect(DaveReceiveSender& sender, u64 now) noexcept {
-    if (now < sender.last_now_ms)
-        return DaveSenderError::invalid_time;
+    if (now < sender.last_now_ms) return DaveSenderError::invalid_time;
     collect(sender, now);
     return DaveSenderError::none;
 }
 DaveSenderOpenResult dave_receive_sender_open(DaveReceiveSender& sender, KdfSha256Workspace& workspace,
-                                              ConstSlice<u8> frame, u64 now, Slice<u8> scratch,
-                                              Slice<u8> output) noexcept {
-    if (now < sender.last_now_ms)
-        return fail(DaveSenderError::invalid_time);
+                                              ConstSlice<u8> frame, u64 now, Slice<u8> output) noexcept {
+    if (now < sender.last_now_ms) return fail(DaveSenderError::invalid_time);
     DaveClearRange ranges[kDaveMaximumClearRanges];
     DaveFrameView view{};
-    if (!dave_frame_parse(frame, {ranges, kDaveMaximumClearRanges}, &view).ok())
-        return fail(DaveSenderError::invalid_frame);
+    if (!dave_frame_parse(frame, ranges, &view)) return fail(DaveSenderError::invalid_frame);
     collect(sender, now);
     auto result = fail(sender.newest ? DaveSenderError::rejected : DaveSenderError::no_epoch);
     for (auto* node = sender.newest; node; node = node->older) {
         ++result.epochs_tried;
-        result.epoch =
-            dave_receive_epoch_open(node->epoch, workspace, view, now, scratch.data, output.data);
+        result.epoch = dave_receive_epoch_open(node->epoch, workspace, view, now, output.data);
         result.crypto_attempts += dave_epoch_attempted(result.epoch) ? 1u : 0u;
         if (result.epoch == DaveEpochError::none) {
-            result.revision = node->revision;
             result.bytes = view.body_bytes;
             result.error = DaveSenderError::none;
             return result;
@@ -149,4 +124,4 @@ DaveSenderOpenResult dave_receive_sender_open(DaveReceiveSender& sender, KdfSha2
     }
     return result;
 }
-} // namespace maicord
+}

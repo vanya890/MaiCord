@@ -3,6 +3,7 @@
 
 #include "../../account/account_presentation.hpp"
 #include "mutation_source.hpp"
+#include "history.hpp"
 #include "../../shell/state.hpp"
 #include "../threads/actions.hpp"
 #include "../composer/reply_draft.hpp"
@@ -14,15 +15,13 @@
 #include "maicord/model/chat/message_store.hpp"
 #include "maicord/ui/shell/navigation_view.hpp"
 
-
 namespace maicord::app_detail {
 namespace {
 MessageMutationSource delete_source;
 TextFormOwnerKey delete_confirmation;
 
 const MessageRecord* deletable_record(u64 message_id) noexcept {
-    if (!g_app.account_ui || !message_id || g_app.message_delete.message_id != 0)
-        return nullptr;
+    if (!g_app.account_ui || !message_id || g_app.message_delete.message_id != 0) return nullptr;
     const MessageRecord* record = application_message_record(message_id);
     return record && record->channel_id == g_app.account_ui->active_channel_id && message_can_delete(*record)
                ? record
@@ -38,24 +37,25 @@ bool confirmation_valid(TextFormOwnerKey key) noexcept {
 
 bool confirmation_save(TextFormOwnerKey key, Utf8View) noexcept {
     // Closing is correct when the message vanished while the dialog was open.
-    if (!confirmation_valid(key))
-        return true;
+    if (!confirmation_valid(key)) return true;
     reset_value(&delete_confirmation);
     return queue_message_delete(key.item);
 }
-} // namespace
+}
 
 bool application_message_delete_request(u64 message_id, bool skip_confirmation) noexcept {
     const MessageRecord* record = deletable_record(message_id);
-    if (!record)
-        return false;
-    if (skip_confirmation)
-        return queue_message_delete(message_id);
+    if (!record) return false;
+    if (skip_confirmation) return queue_message_delete(message_id);
     const auto found = message_store_find(g_app.message_view.store, message_id);
     const auto* author = user_store_find(g_app.account_ui->user_store, record->author_id);
     const auto* rich = message_rich_store_find(g_app.account_ui->message_rich_store, message_id);
     constexpr Utf8View lead = utf8_literal("This can\xE2\x80\x99t be undone.\n\n");
+#if defined(MAICORD_TOUCH_SHELL)
+    constexpr Utf8View tip = utf8_literal("");
+#else
     constexpr Utf8View tip = utf8_literal("\n\nHold Shift when deleting to skip this confirmation.");
+#endif
     char context[lead.bytes + 512 + tip.bytes];
     copy_bytes(context, lead.data, lead.bytes);
     const u32 preview = message_delete_preview_format(
@@ -90,9 +90,8 @@ void reset_message_delete() noexcept {
 bool message_can_delete(const MessageRecord& record) noexcept {
     // The message store holds no record with a zero ID, channel or author.
     if (!g_app.account_ui || record.delivery != MessageDeliveryState::authoritative ||
-        !application_thread_actions_channel_readable(record.channel_id)) {
+        !application_thread_actions_channel_readable(record.channel_id))
         return false;
-    }
     // These service messages cannot be deleted, even by their author or a moderator.
     switch (record.type) {
     case 1: // Recipient added
@@ -109,33 +108,26 @@ bool message_can_delete(const MessageRecord& record) noexcept {
         return false;
     }
     // Auto moderation actions require Manage Messages even when authored by self.
-    if (record.type != 24 && record.author_id == g_app.account_ui->chat_state.self_user_id) {
-        return true;
-    }
+    if (record.type != 24 && record.author_id == g_app.account_ui->chat_state.self_user_id) return true;
     const ChannelViewRow* channel =
         navigation_view_find_channel(g_app.account_ui->navigation_view, record.channel_id);
     return channel && (channel->actions & channel_action_manage_messages) != 0;
 }
 
 bool queue_message_delete(u64 message_id) noexcept {
-    if (!g_app.account_ui || message_id == 0 || g_app.message_delete.message_id != 0) {
-        return false;
-    }
+    if (!g_app.account_ui || message_id == 0 || g_app.message_delete.message_id != 0) return false;
     const MessageStoreResult found = message_store_find(g_app.message_view.store, message_id);
     const MessageRecord* record =
         found.ok() ? message_store_resolve(g_app.message_view.store, found.handle) : nullptr;
-    if (!record || !message_can_delete(*record)) {
-        return false;
-    }
+    if (!record || !message_can_delete(*record)) return false;
     g_app.message_delete.channel_id = record->channel_id;
     g_app.message_delete.message_id = record->id;
     g_app.message_delete.retry_at_ms = 0;
     delete_source = message_mutation_source_capture(found.handle, *record);
     application_message_mutation_notice_begin(ApplicationMessageMutationKind::erase, record->channel_id,
                                               record->id);
-    if (g_app.window) {
-        window_wake(g_app.window);
-    }
+    // The account pump sends the request in this turn: nothing else wakes it for a queued delete.
+    pump_message_history();
     return true;
 }
 bool application_message_delete_pending_available() noexcept {
@@ -145,9 +137,7 @@ bool application_message_delete_pending_available() noexcept {
 }
 
 bool accept_message_delete_response(const RestClientResponse& response) noexcept {
-    if (!g_app.account_ui || g_app.message_delete.message_id == 0) {
-        return false;
-    }
+    if (!g_app.account_ui || g_app.message_delete.message_id == 0) return false;
     const auto failed = [&]() noexcept {
         application_message_mutation_notice_failed(ApplicationMessageMutationKind::erase,
                                                    g_app.message_delete.channel_id,
@@ -186,4 +176,4 @@ bool accept_message_delete_response(const RestClientResponse& response) noexcept
     return refresh_account_frame();
 }
 
-} // namespace maicord::app_detail
+}

@@ -4,11 +4,6 @@
 
 namespace maicord {
 
-// Once per probe: compiled for size.
-__attribute__((minsize)) bool aead_openssl_available() noexcept {
-    return openssl::crypto() != nullptr;
-}
-
 // A new context for each packet: its init call fixes its direction, key and nonce. A failure after the init,
 // including a tag mismatch, erases the attempted output prefix (and, when encrypting, the tag), returns zero bytes
 // and is never valid plaintext. The voice and Go Live packets it seals fit in a datagram, far below INT_MAX.
@@ -16,11 +11,9 @@ AeadResult aead_openssl_chacha_crypt(const u8* key, ConstSlice<u8> nonce, ConstS
                                      Slice<u8> output, u8* tag, bool encrypt) noexcept {
     u32 failure = 0;
     const openssl::Crypto* library = openssl::crypto(&failure);
-    if (!library)
-        return aead_result(AeadError::platform_failure, 0, openssl::library_status(failure));
+    if (!library) return aead_result(AeadError::platform_failure, 0, openssl::library_status(failure));
     void* context = library->EVP_CIPHER_CTX_new();
-    if (!context)
-        return aead_result(AeadError::platform_failure, 0, openssl::error_status(*library));
+    if (!context) return aead_result(AeadError::platform_failure, 0, openssl::error_status(*library));
     const void* cipher = library->EVP_chacha20_poly1305();
     const bool keyed = encrypt ? library->EVP_EncryptInit_ex(context, cipher, nullptr, key, nonce.data) == 1
                                : library->EVP_DecryptInit_ex(context, cipher, nullptr, key, nonce.data) == 1;
@@ -64,8 +57,7 @@ AeadResult aead_openssl_chacha_crypt(const u8* key, ConstSlice<u8> nonce, ConstS
             result = authentic ? aead_result(AeadError::platform_failure, 0, status)
                                : aead_result(AeadError::authentication_failed);
             secure_clear_bytes(output.data, input.count);
-            if (encrypt)
-                secure_clear_bytes(tag, 16);
+            if (encrypt) secure_clear_bytes(tag, 16);
         }
     }
     // EVP_CIPHER_CTX_free cleanses the key schedule it holds.

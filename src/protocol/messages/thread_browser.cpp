@@ -93,7 +93,6 @@ bool thread_field(void* opaque, JsonString name, JsonValue value) noexcept {
     else if (bit == 256) {
         valid = value.kind == JsonValueKind::array &&
             read_ok(page, json_visit_indexed_array(page.document, value, 32, applied_tag, &thread));
-        thread.post.fields |= thread_browser_post_tags;
         if (!valid) return page.error != ThreadBrowserError::none ? false
             : reject(page, ThreadBrowserError::field);
     } else if (bit == 512 || bit == 1024 || bit == 4096) {
@@ -107,10 +106,7 @@ bool thread_field(void* opaque, JsonString name, JsonValue value) noexcept {
             thread.post.flags = static_cast<u32>(number);
             thread.post.fields |= thread_browser_post_flags;
         }
-    } else if (bit == 2048) {
-        valid = json_value_to_snowflake(value, &thread.post.owner_id);
-        thread.post.fields |= thread_browser_post_owner;
-    }
+    } else if (bit == 2048) valid = json_value_to_snowflake(value, &thread.post.owner_id);
     else if (bit == 32 || bit == 128) {
         valid = value.kind == JsonValueKind::object;
         if (bit == 32) thread.metadata = value;
@@ -411,9 +407,7 @@ bool visit_member(void* opaque, u32 index, JsonValue value) noexcept {
 } // namespace
 
 bool thread_browser_request_valid(const ThreadBrowserRequest& request) noexcept {
-    if (!request.parent_id || !request.guild_id || request.parent_id == request.guild_id ||
-        static_cast<u8>(request.mode) > static_cast<u8>(ThreadBrowserMode::active)) return false;
-    for (u8 byte : request.reserved) if (byte) return false;
+    if (!request.parent_id || !request.guild_id || request.parent_id == request.guild_id) return false;
     if (request.mode == ThreadBrowserMode::search) return !request.offset && valid_name(request.name, true);
     return !request.name.bytes && request.offset <= kThreadBrowserMaximumOffset &&
         request.offset % kThreadBrowserArchivedLimit == 0;
@@ -464,8 +458,7 @@ ThreadBrowserResult decode(
     // Search does not expose pagination even if an unknown future server adds
     // has_more. The name-search action consumes one complete result.
     const bool paged = page.request.mode != ThreadBrowserMode::search;
-    if (paged && page.has_more && !page.count)
-        return {0, ThreadBrowserError::field};
+    if (paged && page.has_more && !page.count) return {0, ThreadBrowserError::field};
     // The last reachable page still contains usable rows when the server has
     // more than 10,000 results. Stop local offset pagination without losing it.
     const bool continuation_reachable = paged &&

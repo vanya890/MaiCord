@@ -1,4 +1,5 @@
 #pragma once
+#include "maicord/ui/plugins/render.hpp"
 #include "maicord/ui/widgets/badge.hpp"
 #include "maicord/core/memory.hpp"
 #include "maicord/ui/widgets/icon.hpp"
@@ -61,7 +62,7 @@ inline u32 g_ui_plugin_slot_surfaces = ~0u;
 // Whether a query is installed and the application holds nodes for the surface: row scenes test this before
 // they measure anything for a plugin badge.
 inline bool ui_plugin_slot_surface_active(u32 surface) noexcept {
-    return g_ui_plugin_slot_query && (g_ui_plugin_slot_surfaces & (1u << surface));
+    return kUiPlugins && g_ui_plugin_slot_query && (g_ui_plugin_slot_surfaces & (1u << surface));
 }
 inline u32 ui_plugin_slots(u32 surface, u64 channel_id, u64 message_id, u64 user_id, u64 guild_id,
                            const Slice<UiPluginSlotNode>& output) noexcept {
@@ -144,15 +145,14 @@ inline UiIcon ui_plugin_slot_icon(const UiPluginSlotNode& node) noexcept {
     return node.icon < static_cast<u16>(UiIcon::count) ? static_cast<UiIcon>(node.icon) : UiIcon::puzzle;
 }
 // Right-aligns the target's badge inside line (header title, member row).
-inline bool ui_plugin_slot_line_badge(u32 surface, u64 channel_id, u64 message_id, u64 user_id, UiWidgetHandle owner,
-                                      const UiRect& line, UiTextMeasureCache* cache, UiPluginSlotBadge* out) noexcept {
-    if (!ui_plugin_slot_badge(surface, channel_id, message_id, user_id, owner, out)) return false;
+inline bool ui_plugin_slot_line_badge(u32 surface, u64 user_id, UiWidgetHandle owner, const UiRect& line,
+                                      UiTextMeasureCache* cache, UiPluginSlotBadge* out) noexcept {
+    if (!ui_plugin_slot_badge(surface, 0, 0, user_id, owner, out)) return false;
     out->badge.rectangle = ui_badge_layout(cache, out->badge.label, line, true, out->badge.style).outer;
     if (ui_rect_width(out->badge.rectangle) >= 40) return true;
     reset_value(out);
     return false;
 }
-// Paints the badge frame and its leading icon (or a tone marker) in theme colours.
 inline bool ui_plugin_slot_badge_paint(const UiPluginSlotBadge& slot, const UiWidgetManager& widgets,
                                        const Theme& theme, PaintStream* paint) noexcept {
     if (!slot.badge.label.bytes) return true;

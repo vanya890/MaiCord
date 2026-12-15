@@ -54,29 +54,11 @@ enum class JpegIccDisposition : u8 {
     unsupported_ignored,
 };
 
-enum class JpegIccCurveKind : u8 {
-    identity,
-    parametric,
-    table,
-};
+enum class JpegIccCurveKind : u8 { identity, parametric, table };
 
-enum class JpegIccTransformKind : u8 {
-    none,
-    matrix_trc,
-    gray_trc,
-    lut,
-};
+enum class JpegIccTransformKind : u8 { none, matrix_trc, gray_trc, lut };
 
-enum class JpegIccPcs : u8 {
-    xyz,
-    lab,
-};
-
-enum class JpegIccDataColorSpace : u8 {
-    gray,
-    rgb,
-    cmyk,
-};
+enum class JpegIccPcs : u8 { xyz, lab };
 
 struct JpegIccCurve {
     // ICC parametric curves are normalized to the skcms-compatible form:
@@ -101,7 +83,6 @@ struct JpegIccLut {
     u32 clut_entry_count;
     u8 grid_points[kJpegIccInputChannelMaximum];
     u8 input_channels;
-    u8 output_channels;
     // One for mft1 and two for mft2. This also selects the specified
     // modern versus legacy normalized PCSLAB encoding.
     u8 precision_bytes;
@@ -115,14 +96,10 @@ struct JpegIccProfile {
     float to_linear_srgb[9];
     JpegIccCurve curves[kJpegIccCurveChannelCount];
     JpegIccLut lut;
-    u32 profile_bytes;
     u32 entry_count;
-    u16 chunk_count;
     JpegIccDisposition disposition;
-    u8 major_version;
     JpegIccTransformKind transform_kind;
     JpegIccPcs pcs;
-    JpegIccDataColorSpace data_color_space;
     u8 reserved;
 };
 
@@ -138,6 +115,21 @@ constexpr bool jpeg_orientation_valid(JpegOrientation orientation) noexcept {
 
 constexpr bool jpeg_orientation_swaps_dimensions(JpegOrientation orientation) noexcept {
     return static_cast<u8>(orientation) >= static_cast<u8>(JpegOrientation::left_top);
+}
+
+// Where the pixel at (x, y) of a stored w x h picture goes in the displayed picture.
+constexpr void jpeg_oriented_position(JpegOrientation orientation, u32 w, u32 h, u32 x, u32 y, u32* dx,
+                                      u32* dy) noexcept {
+    switch (orientation) {
+    case JpegOrientation::top_right: *dx = w - 1 - x; *dy = y; break;
+    case JpegOrientation::bottom_right: *dx = w - 1 - x; *dy = h - 1 - y; break;
+    case JpegOrientation::bottom_left: *dx = x; *dy = h - 1 - y; break;
+    case JpegOrientation::left_top: *dx = y; *dy = x; break;
+    case JpegOrientation::right_top: *dx = h - 1 - y; *dy = x; break;
+    case JpegOrientation::right_bottom: *dx = h - 1 - y; *dy = w - 1 - x; break;
+    case JpegOrientation::left_bottom: *dx = y; *dy = w - 1 - x; break;
+    default: *dx = x; *dy = y; break;
+    }
 }
 
 enum class JpegError : u8 {
@@ -258,9 +250,7 @@ struct JpegCoefficientWorkspace {
     u8 bytes[kJpegCoefficientBlockMaximum * (sizeof(u32) + sizeof(JpegCoefficientBlock))];
 };
 
-constexpr u32 jpeg_coefficient_row_offset(u32 blocks) noexcept {
-    return (blocks * 4u + 15u) & ~15u;
-}
+constexpr u32 jpeg_coefficient_row_offset(u32 blocks) noexcept { return (blocks * 4u + 15u) & ~15u; }
 
 // The bytes of a workspace a decode of `blocks` blocks may write (every row stored).
 constexpr u32 jpeg_coefficient_workspace_bytes(u32 blocks) noexcept {
@@ -290,18 +280,14 @@ struct JpegParseResult {
     u32 scans;
     JpegError error;
 
-    constexpr bool ok() const noexcept {
-        return error == JpegError::none;
-    }
+    constexpr bool ok() const noexcept { return error == JpegError::none; }
 };
 
 struct JpegDecodeResult {
     JpegParseResult parse;
     JpegError error;
 
-    constexpr bool ok() const noexcept {
-        return error == JpegError::none;
-    }
+    constexpr bool ok() const noexcept { return error == JpegError::none; }
 };
 
 JpegParseResult jpeg_parse(ConstSlice<u8> encoded, JpegImage* image, JpegWorkspace* workspace) noexcept;
@@ -346,8 +332,8 @@ static_assert(sizeof(JpegComponent) == 20);
 static_assert(sizeof(JpegImage) == 128);
 static_assert(sizeof(JpegIccCurve) == 36);
 static_assert(sizeof(JpegIccLut) == 268);
-static_assert(sizeof(JpegIccProfile) == 440);
-static_assert(sizeof(JpegIccWorkspace) == 451'000);
+static_assert(sizeof(JpegIccProfile) == 432);
+static_assert(sizeof(JpegIccWorkspace) == 450'992);
 static_assert(sizeof(JpegCoefficientBlock) == 128);
 static_assert(sizeof(JpegCoefficientWorkspace) == 2'162'704);
 static_assert(jpeg_coefficient_workspace_bytes(kJpegCoefficientBlockMaximum) == sizeof(JpegCoefficientWorkspace));

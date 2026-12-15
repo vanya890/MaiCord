@@ -44,8 +44,8 @@ void test_user_settings_proto(void (*check)(bool, const char*) noexcept) noexcep
     const auto ex = extract_raw({kProto, sizeof(kProto)}, {extracted, sizeof(extracted)});
     const ConstSlice<u8> message{extracted, ex.bytes};
     const auto text = user_settings_proto_group(message, 6);
-    check(ex.ok() && ex.present_mask == ((1u << 1) | (1u << 6) | (1u << 8) | (1u << 13)) &&
-              !user_settings_proto_group(message, 3).count && !user_settings_proto_group(message, 11).count &&
+    check(ex.ok() && ex.present_mask == ((1u << 1) | (1u << 6) | (1u << 8) | (1u << 11) | (1u << 13)) &&
+              !user_settings_proto_group(message, 3).count && user_settings_proto_group(message, 11).count &&
               text.count == sizeof(kText) + sizeof(kText2) && bytes_equal(text.data, kText, sizeof(kText)) &&
               bytes_equal(text.data + sizeof(kText), kText2, sizeof(kText2)),
           "user settings: extraction keeps stored groups only and merges repeated groups in order");
@@ -222,7 +222,73 @@ void test_user_settings_proto(void (*check)(bool, const char*) noexcept) noexcep
     pinned = true;
     check(user_settings_store_begin(store, {patch, sizeof(patch)}, &required, &pinned) && !required && !pinned,
           "user settings: live edits send no required_data_version");
+    // Guild folders save a whole group: it goes beside field edits, a 429 sends it again and a newer layout wins.
+    user_settings_store_complete(store, UserSettingsOutcome::saved, {}, 0);
+    const u8 layout[]{10, 2, 8, 1}, newer[]{10, 2, 8, 2};
+    u32 whole_bytes = 0;
+    const auto sent_group = [&](const u8* expected) noexcept {
+        whole_bytes = user_settings_store_begin(store, {patch, sizeof(patch)}, &required, &pinned);
+        const auto group = user_settings_proto_group({patch, whole_bytes}, 14);
+        return whole_bytes && group.count == sizeof(layout) && bytes_equal(group.data, expected, sizeof(layout)) &&
+               store->inflight_groups == 1u << 14 && !store->dirty_groups;
+    };
+    check(user_settings_store_replace_group(store, 14, {layout, sizeof(layout)}, 700) &&
+              user_settings_store_set(store, hour_cycle, user_settings_number(2), 700) &&
+              user_settings_store_due(*store, 700) && sent_group(layout) &&
+              user_settings_proto_group({patch, whole_bytes}, 13).count,
+          "user settings: a whole-group edit is due at once and goes beside the field edits");
+    user_settings_store_complete(store, UserSettingsOutcome::rate_limited, {}, 900);
+    check(store->dirty_groups == 1u << 14 && store->due_ms == 900 && sent_group(layout),
+          "user settings: a 429 sends the whole group again");
+    user_settings_store_replace_group(store, 14, {newer, sizeof(newer)}, 1000);
+    user_settings_store_complete(store, UserSettingsOutcome::rate_limited, {}, 1100);
+    check(sent_group(newer), "user settings: a newer whole-group edit replaces the one in flight");
+    auto settled = user_settings_store_complete(store, UserSettingsOutcome::failed, {}, 0);
+    check(settled.settled == 1u << 14 && settled.rolled_back && !store->dirty_groups && !store->inflight_groups &&
+              !user_settings_store_due(*store, ~u64{0}) &&
+              !user_settings_store_replace_group(store, 1, {layout, sizeof(layout)}, 0) &&
+              !user_settings_store_replace_group(store, 32, {layout, sizeof(layout)}, 0),
+          "user settings: a settled whole-group edit leaves nothing due, and only groups 2 to 31 take one");
+    // The status group (11) beside the folders: two slots, one PATCH, both settle; the server's group shows again.
+    const u8 status[]{10, 6, 10, 4, 'i', 'd', 'l', 'e'};
+    check(user_settings_store_replace_group(store, 11, {status, sizeof(status)}, 0) &&
+              user_settings_store_replace_group(store, 14, {layout, sizeof(layout)}, 0) &&
+              !user_settings_store_replace_group(store, 12, {layout, sizeof(layout)}, 0) &&
+              user_settings_store_group(*store, 11).count == sizeof(status),
+          "user settings: two groups take whole-group edits, a third waits for a free slot");
+    whole_bytes = user_settings_store_begin(store, {patch, sizeof(patch)}, &required, &pinned);
+    settled = user_settings_store_complete(store, UserSettingsOutcome::failed, {}, 0);
+    check(user_settings_proto_group({patch, whole_bytes}, 11).count == sizeof(status) &&
+              user_settings_proto_group({patch, whole_bytes}, 14).count == sizeof(layout) &&
+              settled.settled == (1u << 11 | 1u << 14) && !user_settings_store_group(*store, 11).count,
+          "user settings: both whole-group edits go in one PATCH and settle with it");
     pages_release(store);
+}
+
+// The settings-proto/2 copy on disk (kept between starts): its layout is a persisted format.
+void test_frecency_copy(void (*check)(bool, const char*) noexcept) noexcept {
+    // versions {1, 5, 42} and emoji frecency (6) holding one byte string; extracted form.
+    constexpr u8 kMessage[]{10, 6, 8, 1, 16, 5, 24, 42, 50, 3, 10, 1, 'x'};
+    constexpr u64 kUser = 0x0123456789ABCDEFull;
+    u8 file[64]{}, out[64]{};
+    const u32 bytes = frecency_copy_encode(kUser, {kMessage, sizeof(kMessage)}, {file, sizeof(file)});
+    constexpr u8 kHeader[]{kFrecencyCopyVersion, 0xEF, 0xCD, 0xAB, 0x89, 0x67, 0x45, 0x23, 0x01};
+    const auto read = frecency_copy_decode({file, bytes}, kUser, {out, sizeof(out)});
+    check(bytes == kFrecencyCopyHeaderBytes + sizeof(kMessage) && bytes_equal(file, kHeader, sizeof(kHeader)) &&
+              read.ok() && read.bytes == sizeof(kMessage) && bytes_equal(out, kMessage, sizeof(kMessage)) &&
+              read.present_mask == (1u << 1 | 1u << 6),
+          "frecency copy: a version byte, the user's ID and the message come back as written");
+    u8 other_version[64]{};
+    copy_bytes(other_version, file, bytes);
+    other_version[0] = kFrecencyCopyVersion + 1;
+    check(frecency_copy_decode({file, bytes}, kUser + 1, {out, sizeof(out)}).error == UserSettingsProtoError::input &&
+              frecency_copy_decode({other_version, bytes}, kUser, {out, sizeof(out)}).error ==
+                  UserSettingsProtoError::input &&
+              frecency_copy_decode({file, kFrecencyCopyHeaderBytes}, kUser, {out, sizeof(out)}).error ==
+                  UserSettingsProtoError::input &&
+              frecency_copy_decode({file, bytes - 2}, kUser, {out, sizeof(out)}).error ==
+                  UserSettingsProtoError::protobuf,
+          "frecency copy: another user's, another version's, an empty and a cut copy are refused");
 }
 
 // Per-server privacy lists: privacy.restricted_guild_ids (3) and friends are
@@ -270,8 +336,7 @@ void test_user_settings_guild_lists(void (*check)(bool, const char*) noexcept) n
         target = swap;
     }
     bool tag = false;
-    for (u32 i = 0; i < bytes; ++i)
-        tag = tag || source[i] == 26;
+    for (u32 i = 0; i < bytes; ++i) tag = tag || source[i] == 26;
     check(bytes != ~0u && !tag && user_settings_proto_contains({source, bytes}, requests, c),
           "user settings: an emptied list is omitted");
     const u32 converted = user_settings_proto_rewrite(group, requests, user_settings_member(a, true), {out, sizeof(out)});
@@ -517,6 +582,27 @@ void test_account_settings_rest(void (*check)(bool, const char*) noexcept) noexc
               written(AccountSettingsOperation::totp_disable, {}, 0, 0, utf8_literal("/api/v9/users/@me/mfa/totp/disable"),
                       {}, RestMethod::post),
           "account settings: backup codes, MFA verification and turning the app off");
+    // An account without MFA confirms with its password (docs.discord.food/authentication#mfa-verification); the
+    // password goes as a JSON string, its quote and backslash escaped.
+    const Utf8View password[]{utf8_literal("tk"), utf8_literal("password"), utf8_literal("p\"a\\ss w")};
+    check(written(AccountSettingsOperation::mfa_finish, {password, 3}, 0, 0, utf8_literal("/api/v9/mfa/finish"),
+                  utf8_literal("{\"ticket\":\"tk\",\"mfa_type\":\"password\",\"data\":\"p\\\"a\\\\ss w\"}"),
+                  RestMethod::post),
+          "account settings: MFA verification with the account password");
+    // SMS: the verification asks Discord to text a code for its ticket, then sends the code; a security key sends its
+    // credential JSON as the data string.
+    const Utf8View sms[]{utf8_literal("tk"), utf8_literal("sms"), utf8_literal("123456")};
+    const Utf8View assertion[]{utf8_literal("tk"), utf8_literal("webauthn"),
+                               utf8_literal("{\"id\":\"cred\",\"type\":\"public-key\"}")};
+    check(written(AccountSettingsOperation::mfa_sms_send, {sms, 1}, 0, 0, utf8_literal("/api/v9/auth/mfa/sms/send"),
+                  utf8_literal("{\"ticket\":\"tk\"}"), RestMethod::post) &&
+              written(AccountSettingsOperation::mfa_finish, {sms, 3}, 0, 0, utf8_literal("/api/v9/mfa/finish"),
+                      utf8_literal("{\"ticket\":\"tk\",\"mfa_type\":\"sms\",\"data\":\"123456\"}"), RestMethod::post) &&
+              written(AccountSettingsOperation::mfa_finish, {assertion, 3}, 0, 0, utf8_literal("/api/v9/mfa/finish"),
+                      utf8_literal("{\"ticket\":\"tk\",\"mfa_type\":\"webauthn\",\"data\":"
+                                   "\"{\\\"id\\\":\\\"cred\\\",\\\"type\\\":\\\"public-key\\\"}\"}"),
+                      RestMethod::post),
+          "account settings: MFA verification by SMS (the code sent first) and by a security key");
     const Utf8View key_name[]{utf8_literal("Desk key")};
     check(written(AccountSettingsOperation::security_key_create, {}, 0, 0,
                   utf8_literal("/api/v9/users/@me/mfa/webauthn/credentials"), utf8_literal("{}"), RestMethod::post) &&
@@ -592,7 +678,6 @@ void test_account_settings_rest(void (*check)(bool, const char*) noexcept) noexc
               !account_settings_request_valid(header) && !account_settings_request_valid(empty),
           "account settings: a missing text, no backends, a header-breaking MFA token or an empty password is refused");
 
-    // The answers of the account flows.
     constexpr char challenge[] = "{\"message\":\"Two factor is required for this operation\",\"code\":60003,\"mfa\":"
                                  "{\"ticket\":\"tk\",\"methods\":[{\"type\":\"webauthn\",\"challenge\":\"{\\\"publicKey\\\""
                                  ":{}}\"},{\"type\":\"totp\",\"backup_codes_allowed\":true},{\"type\":\"sms\"}]}}";
@@ -649,6 +734,12 @@ void test_account_settings_rest(void (*check)(bool, const char*) noexcept) noexc
     const u32 plain_reason = account_settings_error_message({plain, sizeof(plain) - 1}, {structurals, 512}, {reason, 64});
     check(field_ok && utf8_equal({reason, plain_reason}, utf8_literal("Missing Access")),
           "account settings: errors report the field's message, else the body's");
+    // A refused /mfa/finish (a wrong password or code, code 60008): the dialog asks again with Discord's reason.
+    constexpr char wrong[] = "{\"message\":\"Invalid two-factor code\",\"code\":60008}";
+    const u32 wrong_reason = account_settings_error_message({wrong, sizeof(wrong) - 1}, {structurals, 512}, {reason, 64});
+    check(utf8_equal({reason, wrong_reason}, utf8_literal("Invalid two-factor code")) &&
+              account_settings_error_code({wrong, sizeof(wrong) - 1}, {structurals, 512}) == 60008,
+          "account settings: a refused MFA verification gives Discord's reason");
     constexpr char authenticators[] = "{\"username\":\"rob\",\"mfa_enabled\":true,\"flags\":16,\"authenticator_types\":[2,1]}";
     check(account_settings_decode_self({authenticators, sizeof(authenticators) - 1}, {structurals, 512}, &user) &&
               user.mfa_enabled &&
@@ -659,14 +750,13 @@ void test_account_settings_rest(void (*check)(bool, const char*) noexcept) noexc
 
 namespace {
 maicord::u32 failures = 0;
-void check(bool success, const char* name) noexcept {
-    maicord::test_check(&failures, success, name);
-}
+void check(bool success, const char* name) noexcept { maicord::test_check(&failures, success, name); }
 } // namespace
 
 MAICORD_TEST_ENTRY(maicord_user_settings_tests_entry) {
     maicord::test_user_settings_proto(check);
     maicord::test_user_settings_guild_lists(check);
     maicord::test_account_settings_rest(check);
+    maicord::test_frecency_copy(check);
     maicord::test_exit(failures, "user settings");
 }

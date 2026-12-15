@@ -17,10 +17,17 @@ inline constexpr u32 kVoiceDaveOutbox = 16;
 // reconnects with a fresh session, as the official client does (close 4803).
 inline constexpr u8 kVoiceDaveInvalidLimit = 5;
 // Official client close codes for unrecoverable DAVE state; both reconnect
-// with a fresh session on a 1-10 s backoff (its MLS failure backoff).
+// with a fresh session (on the reconnect backoff below).
 inline constexpr u16 kVoiceCloseRepeatedMlsInvalid = 4803;
 inline constexpr u16 kVoiceCloseDaveDowngradeRefused = 4804;
-inline constexpr u64 kVoiceDaveReconnectMinimumMs = 1'000, kVoiceDaveReconnectMaximumMs = 10'000;
+// The official clients' reconnect policy: 1 s doubling to 10 s between attempts, a resume (op 7) for the first
+// kVoiceResumeAttempts of a lost session and then a new one, and the call ends when it stayed down past the limit.
+inline constexpr u64 kVoiceReconnectMinimumMs = 1'000, kVoiceReconnectMaximumMs = 10'000;
+inline constexpr u64 kVoiceReconnectLimitMs = 300'000;
+inline constexpr u8 kVoiceResumeAttempts = 3;
+// 4014 and 4022 also end the socket of a voice server move. As in Phoenix, the call waits this long for the main
+// Gateway's next VOICE_SERVER_UPDATE before it fails (a kick or an ended call gets none).
+inline constexpr u64 kVoiceServerMoveWaitMs = 5'000;
 inline constexpr u32 kVoiceSinkWantsMaximum = 32;
 enum class VoiceConnectionError : u8 {
     none,
@@ -61,10 +68,12 @@ struct VoiceConnection {
     u64 ready_revision, udp_revision;
     u64 protocol_deadline_ms;
     u64 reconnect_deadline_ms;
+    u64 reconnect_since_ms; // When the first of reconnect_attempts was planned.
     // DAVE E2EE for this call. Gateway callbacks may not send, so replies are
     // queued as complete WebSocket payloads and flushed by drive in order.
+    // They are public MLS messages and transition replies, each in pages of its own.
     DaveSession dave_session;
-    SecureBuffer dave_outbox[kVoiceDaveOutbox];
+    Slice<u8> dave_outbox[kVoiceDaveOutbox];
     bool dave_outbox_binary[kVoiceDaveOutbox];
     u64 dave_group_id, dave_user_id;
     u32 dave_outbox_head, dave_outbox_count, dave_external_sender_bytes;
@@ -93,6 +102,7 @@ struct VoiceConnection {
     bool identify_submitted;
     bool reconnect_pending; // The closed socket is replaced after reconnect_deadline_ms.
     bool resumed;           // The current socket authenticated with Resume (op 7).
+    bool socket_retired;    // The ended socket's reconnect was planned (or the owner stopped it).
     // Per-join RTC connection id (Select Protocol), kept across reconnects of
     // the same credential generation.
     u64 rtc_connection_generation;
@@ -119,7 +129,9 @@ struct VoiceConnection {
     RtcpTransportFeedbackState transport_feedback;
     u16 rtp_extension_ids;
 };
-inline constexpr u8 kVoiceReconnectAttempts = 3;
+// The voice Gateway socket as the call shows it. A resume keeps the session, its UDP transport and keys, so the call
+// stays connected while one is pending or under way, as in the official client, until the server refuses it.
+VoiceSocketPhase voice_connection_socket_phase(const VoiceConnection& connection) noexcept;
 // Drive owner commands/timers. Deliver a polled socket completion directly to
 // voice_connection_completion: it cancels a superseded attempt before delivery
 // and starts replacements only afterward. Do not drive between polling and
@@ -174,34 +186,21 @@ VoiceSocketSend voice_connection_video(VoiceConnection* connection, const VoiceV
 // The payload type Select Protocol gave codec (0 when it was not offered).
 u8 voice_connection_video_payload_type(const VoiceConnection& connection, VoiceVideoCodec codec) noexcept;
 // Replace the desired media sink wants; drive sends op 15 once the session is
-// described and the socket is idle. Unchanged wants are not resent. False for
-// invalid input (quality above 100, zero/duplicate SSRC, too many entries).
-bool voice_connection_set_sink_wants(VoiceConnection* connection, u8 any_quality,
+// described and the socket is idle. Unchanged wants are not resent. Invalid
+// input (quality above 100, zero/duplicate SSRC, too many entries) changes nothing.
+void voice_connection_set_sink_wants(VoiceConnection* connection, u8 any_quality,
                                      ConstSlice<VoiceSinkWant> wants) noexcept;
-// DAVE media hooks for the audio pipelines. Decrypt takes the transport-opened
-// payload of a currently mapped RTP packet (its source user selects the
-// sender keys); only a successful result may be decoded. Encrypt seals one
-// Opus packet before RTP/transport encryption. Both pass through only while
-// the negotiated DAVE protocol version is zero.
+// DAVE decrypt hooks (senders seal with dave_session_encrypt*). Decrypt takes the transport-opened payload
+// of a currently mapped RTP packet (its source user selects the sender keys); only a successful result may
+// be decoded. Unmarked frames pass only within the session's passthrough window.
 DaveMediaResult voice_connection_dave_decrypt(VoiceConnection* connection,
                                               const VoiceReceivedPacket& packet, ConstSlice<u8> frame,
-                                              Slice<u8> scratch, Slice<u8> output, u64 now_ms) noexcept;
+                                              Slice<u8> output, u64 now_ms) noexcept;
 // Video: one assembled frame (Annex B after RTP depacketization) from media
 // SSRC ssrc, which must still map to user_id's camera/screen source. Audio and
 // video of a sender share its DAVE epoch, ratchet and replay window.
 DaveMediaResult voice_connection_dave_decrypt_frame(VoiceConnection* connection, u64 user_id, u32 ssrc,
-                                                    ConstSlice<u8> frame, Slice<u8> scratch, Slice<u8> output,
-                                                    u64 now_ms) noexcept;
-DaveSealResult voice_connection_dave_encrypt(VoiceConnection* connection, ConstSlice<u8> opus,
-                                             Slice<u8> output) noexcept;
-// One encoded video frame (dave_session_encrypt_video); prepared and scratch
-// as large as frame.count + frame.count / 4 + 4, output 255 bytes more.
-DaveSealResult voice_connection_dave_encrypt_video(VoiceConnection* connection, DaveVideoCodec codec,
-                                                   ConstSlice<u8> frame, Slice<u8> prepared, Slice<u8> scratch,
-                                                   Slice<u8> output) noexcept;
-// True once DAVE (or negotiated passthrough) permits sending media.
-bool voice_connection_dave_ready(const VoiceConnection& connection) noexcept;
-// Gateway event handler of the voice socket (exposed for scripted tests).
+                                                    ConstSlice<u8> frame, Slice<u8> output, u64 now_ms) noexcept;
 bool voice_connection_event(VoiceConnection* connection, const VoiceSessionEvent& event) noexcept;
 // DAVE signaling steps run from the socket callback: they update the call's
 // session and queue replies (key package, commit/welcome, ready, invalid
@@ -222,4 +221,4 @@ bool voice_connection_dave_flush(VoiceConnection* connection, u64 now_ms) noexce
 void voice_connection_dave_reset(VoiceConnection* connection) noexcept;
 VoiceParticipantsResult voice_connection_participant(VoiceConnection* connection, u8 opcode, JsonValue data,
                                                      Slice<u32> scratch, u32 maximum_depth) noexcept;
-} // namespace maicord
+}

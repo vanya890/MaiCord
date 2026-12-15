@@ -9,13 +9,7 @@
 namespace maicord {
 struct NativeFontSession;
 
-enum class TextShapeError : u8 {
-    none,
-    invalid_input,
-    invalid_utf8,
-    output_too_small,
-    unsupported,
-};
+enum class TextShapeError : u8 { none, invalid_input, invalid_utf8, output_too_small, unsupported };
 
 // Returned in a register: the caller's ShapedText already holds the glyph and
 // run counts.
@@ -23,9 +17,7 @@ struct TextShapeResult {
     u32 utf16_units;
     TextShapeError error;
 
-    constexpr bool ok() const noexcept {
-        return error == TextShapeError::none;
-    }
+    constexpr bool ok() const noexcept { return error == TextShapeError::none; }
 };
 
 struct TextMeasureResult {
@@ -35,10 +27,11 @@ struct TextMeasureResult {
     u32 utf16_units;
     u32 line_count;
     TextShapeError error;
+    // The lines and this measurement stay the same for widths from width_including_trailing_whitespace below this, at
+    // every maximum height at least height. Zero: only at the measured constraint.
+    float reuse_limit;
 
-    constexpr bool ok() const noexcept {
-        return error == TextShapeError::none;
-    }
+    constexpr bool ok() const noexcept { return error == TextShapeError::none; }
 };
 
 struct TextGlyph {
@@ -63,7 +56,6 @@ struct TextRun {
     u32 text_length;
     u32 style_flags;
     u8 bidi_level;
-    bool sideways;
     bool native_font;
 };
 
@@ -120,8 +112,8 @@ struct NativeTextContext;
 // Borrowed policy owned by a prepared renderer typography snapshot. Native
 // contexts hold the code-font declaration (native_text_context_set_code_format).
 struct TextSystemTypography {
-    UiThemeTypography value{};
-    bool code_fixed_weight{};
+    UiThemeTypography value;
+    bool code_fixed_weight;
 };
 struct TextSystem {
     NativeFontSession* native_fonts;

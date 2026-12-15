@@ -27,6 +27,7 @@ enum class MessageMarkdownSemanticKind : u8 {
     user_mention,
     channel_mention,
     role_mention,
+    // <t:seconds:style>: target is the Unix seconds, an i64 (before 1970 negative) stored as u64.
     timestamp,
     custom_emoji,
     regional_flag,
@@ -150,7 +151,8 @@ struct TimestampFormatResult {
 
 using MessageMarkdownResolveEntity = Utf8View (*)(void* context, MessageMarkdownEntityKind kind,
                                                   u64 id) noexcept;
-using MessageMarkdownFormatTimestamp = TimestampFormatResult (*)(void* context, u64 unix_seconds,
+// unix_seconds is negative before 1970.
+using MessageMarkdownFormatTimestamp = TimestampFormatResult (*)(void* context, i64 unix_seconds,
                                                                         char style,
                                                                         Slice<char> output) noexcept;
 using MessageMarkdownSpoilerRevealed = bool (*)(void* context, u32 source_offset) noexcept;
@@ -192,7 +194,6 @@ struct MessageMarkdownOptions {
     MessageMarkdownResolveChannel resolve_channel;
 };
 
-// The TextSize the markdown gives a run with these style flags.
 constexpr u8 message_markdown_text_size(u32 flags, u8 base_size) noexcept {
     return flags & text_style_heading_1   ? u8{text_size_xl}
            : flags & text_style_heading_2 ? u8{text_size_lg}
@@ -219,9 +220,7 @@ struct MessageMarkdownResult {
     bool semantics_truncated;
     MessageMarkdownError error;
 
-    constexpr bool ok() const noexcept {
-        return error == MessageMarkdownError::none;
-    }
+    constexpr bool ok() const noexcept { return error == MessageMarkdownError::none; }
 };
 
 // Produces display UTF-8 with recognized control delimiters removed and a
@@ -253,8 +252,8 @@ bool message_markdown_url_valid(Utf8View value) noexcept;
 // (channel_id is then the thread); the whole value must be the URL.
 bool message_markdown_message_link(Utf8View value, MessageLink* link) noexcept;
 // A CDN attachment URL the chat shows as an attachment chip; the whole value
-// must match. name receives the chip's file name (a view into value).
-bool message_markdown_attachment_link(Utf8View value, Utf8View* name) noexcept;
+// must match. Returns the chip's file name (a view into value), empty when value is not one.
+Utf8View message_markdown_attachment_link(Utf8View value) noexcept;
 
 inline constexpr u32 kInviteCodeMaximumBytes = 32;
 inline constexpr u32 kInviteLinksPerMessage = 10;
@@ -266,9 +265,7 @@ struct InviteLink {
     // both IDs are set and code holds the event ID digits (for de-duplication).
     u64 event_guild_id, event_id;
 };
-constexpr bool invite_link_event(const InviteLink& link) noexcept {
-    return link.event_id != 0;
-}
+constexpr bool invite_link_event(const InviteLink& link) noexcept { return link.event_id != 0; }
 // discord.gg/<code>, discord.com/invite/<code> and discordapp.com/invite/<code>
 // (www., canary. and ptb. hosts too) with an http(s) scheme, and event links
 // on the full hosts. Query and fragment are ignored. The whole value must be

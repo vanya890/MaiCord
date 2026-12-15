@@ -1,5 +1,4 @@
 #pragma once
-// Shared by rest_client.cpp and its parts (rest_client_*.cpp); private to them.
 #include "maicord/app/net/rest_client.hpp"
 #include "request_state.hpp"
 
@@ -7,8 +6,6 @@
 #include "maicord/core/trace_record.hpp"
 #include "maicord/platform/net/tls_stream.hpp"
 #include "maicord/media/compression/deflate.hpp"
-
-#include "maicord/core/win32_kernel.hpp"
 
 namespace maicord {
 namespace rest_client_detail {}
@@ -25,12 +22,12 @@ inline constexpr u32 kEncryptedInputBytes = 128 * 1024;
 inline constexpr u32 kHandshakeOutputBytes = 256 * 1024;
 inline constexpr u32 kRecordOutputBytes = 20 * 1024;
 
+// A signed-out client inflates in its secure storage: its handshake output holds TLS tokens (24 KiB) only.
+inline constexpr u32 kUserAuthHandshakeOutputBytes = 32 * 1024;
 inline constexpr u32 kUserAuthEncryptedInputBytes = 32 * 1024;
 inline constexpr u32 kUserAuthRecordOutputBytes = 20 * 1024;
 
 inline constexpr u32 kRateStructuralCount = 256;
-inline constexpr u32 kRateBucketCount = 32;
-inline constexpr u32 kRateBindingCount = 64;
 inline constexpr u32 kRequestSignalValue = 0x52514553u;
 inline constexpr u32 kCancelSignalValue = 0x43414E43u;
 inline constexpr u32 kRateSignalValue = 0x52415445u;
@@ -44,18 +41,15 @@ struct RestEndpointKey {
 struct RestEndpointLease {
     u16 index, generation; // generation zero means no reservation
 };
-enum class EndpointGateKind : u8 {
-    acquired,
-    waiting,
-    busy,
-    error
-};
+enum class EndpointGateKind : u8 { acquired, waiting, busy, error };
 struct EndpointGateResult {
     EndpointGateKind kind;
     u64 wait_until_ms;
 };
 
 RestEndpointKey endpoint_key(ConstSlice<u8> target) noexcept;
+// Admits a request to its path unless the path or every request is paused (waiting until the later deadline), or
+// a paused path still has requests in flight (busy: after a pause, one probe goes at a time).
 EndpointGateResult endpoint_gate_acquire(RestEndpointGate* gate, RestEndpointKey key, u64 now_ms,
                                          RestEndpointLease* lease) noexcept;
 bool endpoint_gate_release(RestEndpointGate* gate, RestEndpointLease* lease, u64 now_ms,
@@ -90,8 +84,7 @@ struct RestClientRuntime {
     NetworkSignal rate_signal;
     RestClient* owner;
     RestResponse response;
-    RestResponseStep response_step;
-    RestRateScheduler* scheduler;
+    HttpResponseDecoderStep response_step;
     RestEndpointGate* endpoint_gate;
     RestEndpointLease endpoint_lease;
     RestTransaction transaction;
@@ -112,13 +105,15 @@ struct RestClientRuntime {
     SecureBuffer secret_storage;
     Clock clock;
     i64 request_started_counter;
-    i64 phase_counter, first_byte_counter, receive_counter, ready_counter;
+    i64 phase_counter, first_byte_counter, receive_counter;
+    // The request's time in its queue and, on a fresh connection, in DNS, TCP and TLS: the "complete" record's.
+    u64 queue_us, dns_us, tcp_us, tls_us;
     u64 trace_request_id;
     u32 trace_worker_id;
     u8 trace_lane;
     RestClientPhase trace_phase;
-    // Producer-only rejection aggregation, separate from the active command.
-    u64 busy_since_ms, busy_count;
+    // Producer-only: submissions refused busy since the last accepted one (the first is traced).
+    u64 busy_count;
     u8* request_target;
     u8* request_body;
     u8* encrypted_storage;
@@ -146,6 +141,7 @@ struct RestClientRuntime {
     bool draining;
     bool stopping;
     bool user_auth_mode;
+    bool credential_answer;
     bool waiting_for_peer;
     // Written under the shared lock by each admission attempt: true while this worker waits for a peer's release.
     // rate_changed wakes only such a peer.
@@ -162,6 +158,8 @@ struct RestClientRuntime {
     u32 response_capacity;
     u32 request_body_capacity;
     u32 request_head_capacity;
+    // The longest normal request head written into the response input storage since that storage was last erased.
+    u32 request_head_written;
     u32 connection_request_count;
     u32 pending_native_error;
     u32 user_super_properties_bytes;
@@ -174,7 +172,6 @@ struct RestClientRuntime {
     u8 audit_reason[kRestAuditReasonMaximumEncodedBytes];
     u8 extra_headers[kRestExtraHeadersMaximumBytes];
     u8 multipart_boundary[kRestMultipartBoundaryMaximumBytes];
-    // Producer-owned one-shot headers for armed_request_id.
     u8 armed_headers[kRestExtraHeadersMaximumBytes];
     u64 armed_request_id;
     u32 armed_headers_bytes;
@@ -182,19 +179,22 @@ struct RestClientRuntime {
     u8 cookie_header[kCookieHeaderMaximumBytes];
 };
 
+// Whether the answer's body and the bytes it went through are erased: a signed-out client's answers and the
+// credential answers of a signed-in client.
+inline bool answer_holds_credential(const RestClientRuntime* runtime) noexcept {
+    return runtime->user_auth_mode || runtime->credential_answer;
+}
+
 struct RateLock {
     RestSharedState* shared;
     explicit RateLock(RestClientRuntime* runtime) noexcept : shared(runtime->owner->shared) {
-        if (shared)
-            AcquireSRWLockExclusive(shared->lock.native());
+        if (shared) AcquireSRWLockExclusive(shared->lock.native());
     }
     ~RateLock() noexcept {
-        if (shared)
-            ReleaseSRWLockExclusive(shared->lock.native());
+        if (shared) ReleaseSRWLockExclusive(shared->lock.native());
     }
 };
 
-void rate_changed(RestClientRuntime* runtime) noexcept;
 void cancel_rate_lease(RestClientRuntime* runtime) noexcept;
 bool authentication_rejected(const RestClient* client) noexcept;
 AccountRequirement required_action(RestClient* client) noexcept;
@@ -254,5 +254,5 @@ RestClientResult start_client(RestClient* client, SecureBuffer* credential,
                               RestSharedState* shared = nullptr,
                               u32 request_capacity = kUserAuthMaximumRequestBodyBytes) noexcept;
 
-} // namespace rest_client_detail
-} // namespace maicord
+}
+}

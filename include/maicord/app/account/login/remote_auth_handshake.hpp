@@ -46,10 +46,6 @@ enum class RemoteAuthHandshakeError : u8 {
     session_timeout,
 };
 
-// A categorical, secret-free location for handshake failures. This is exposed
-// to diagnostics so the caller can distinguish response shape, wire encoding,
-// RSA-OAEP, and plaintext policy without retaining response or credential
-// bytes.
 enum class RemoteAuthHandshakeStage : u8 {
     none,
     ticket_parse,
@@ -67,9 +63,7 @@ struct RemoteAuthHandshakeResult {
     Base64Error base64_error;
     RemoteAuthHandshakeStage stage;
 
-    constexpr bool ok() const noexcept {
-        return error == RemoteAuthHandshakeError::none;
-    }
+    constexpr bool ok() const noexcept { return error == RemoteAuthHandshakeError::none; }
 };
 
 struct RemoteAuthHandshakeEvent {
@@ -77,6 +71,7 @@ struct RemoteAuthHandshakeEvent {
     u32 command_bytes;
     u32 data_bytes;
     u64 next_wake_at_ms;
+    u64 user_id; // user_pending: the ID of the user in the mobile preview
 };
 
 struct RemoteAuthHandshake {
@@ -98,9 +93,9 @@ void remote_auth_handshake_release(RemoteAuthHandshake* handshake) noexcept;
 u64 remote_auth_handshake_next_wake(const RemoteAuthHandshake& handshake) noexcept;
 
 // Consumes one validated server message. Command receives init, nonce proof,
-// or heartbeat JSON. Data receives the verified fingerprint, decrypted user
-// preview, or one-time login ticket according to event.kind. Both outputs are
-// transactional.
+// or heartbeat JSON. Data receives the verified fingerprint, the username of
+// the mobile preview, or one-time login ticket according to event.kind. Both
+// outputs are transactional.
 RemoteAuthHandshakeResult remote_auth_handshake_handle(RemoteAuthHandshake* handshake, Utf8View body,
                                                        Slice<u32> structural_scratch, u32 maximum_depth,
                                                        u64 now_ms, Slice<char> command, Slice<char> data,
@@ -113,11 +108,11 @@ RemoteAuthHandshakeResult remote_auth_handshake_tick(RemoteAuthHandshake* handsh
                                                      RemoteAuthHandshakeEvent* event) noexcept;
 
 // Handles the unauthenticated ticket-exchange response and decrypts the token
-// directly into caller-owned locked storage. A valid ticket attempt clears
+// directly into caller-owned secure storage. A valid ticket attempt clears
 // that storage before parsing; every unsuccessful attempt leaves it empty.
 RemoteAuthHandshakeResult remote_auth_handshake_finish_ticket(RemoteAuthHandshake* handshake, Utf8View body,
                                                               Slice<u32> structural_scratch,
                                                               u32 maximum_depth,
                                                               SecureBuffer* token) noexcept;
 
-} // namespace maicord
+}

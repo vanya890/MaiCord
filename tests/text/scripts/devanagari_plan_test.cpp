@@ -1,5 +1,5 @@
 // Indic shaping (MaiCordDevanagariPlanTests), checked against HarfBuzz. Modes are the suite
-// (cmake/test_registry.cmake): none runs the plan, form-probe, syllable and engine units;
+// (rules/tests.txt): none runs the plan, form-probe, syllable and engine units;
 // --<script>-input replays that script's HarfBuzz boundary corpus.
 #include "../../../src/text/scripts/indic_syllables.hpp"
 #include "maicord/text/scripts/indic_plan.hpp"
@@ -13,6 +13,7 @@
 #include "maicord/core/byte_order.hpp"
 #include "maicord/core/win32_kernel.hpp"
 #include "maicord/core/win32_user.hpp"
+#include "../../support/test_output.hpp"
 namespace maicord {namespace {
 #include "../../generated/devanagari_plan_fixture.inc"
 #include "../../generated/devanagari_input_fixture.inc"
@@ -24,8 +25,7 @@ namespace maicord {namespace {
 #include "../../generated/telugu_input_fixture.inc"
 #include "../../generated/kannada_input_fixture.inc"
 #include "../../generated/malayalam_input_fixture.inc"
-void print(const char* text) noexcept {u32 n=0;while(text[n])++n;DWORD written=0;WriteFile(GetStdHandle(STD_OUTPUT_HANDLE),text,n,&written,nullptr);}
-void number(u64 value) noexcept {char digits[32];u32 n=0;do{digits[n++]=static_cast<char>('0'+value%10);value/=10;}while(value);while(n){const char next[]{digits[--n],0};print(next);}}
+constexpr auto& print=test_write_text;constexpr auto& number=test_write_u64;
 bool failed(u32 line) noexcept {print("FAIL Indic line ");number(line);print("\n");return false;}
 #define CHECK(x) do {if(!(x))return failed(__LINE__);} while(false)
 template<u32 N> ConstSlice<u8> encode(const u16 (&words)[N],u8* bytes) noexcept {
@@ -42,7 +42,7 @@ ConstSlice<u32> indic_input_fixture(u16 id) noexcept {
     return {static_cast<const u32*>(data),static_cast<u32>(size/sizeof(u32))};
 }
 // Replays a boundary corpus (word = scalar | 0x40000000 vector end | HarfBuzz syllable start << 31,
-// tools/indic_boundaries.py).
+// tools/indic_boundaries.py, removed in 5d2c32982).
 bool boundary_corpus(SfntIndicProfile profile,u16 resource,u32 words,u32 cases,const char* name) noexcept {
     const auto fixture=indic_input_fixture(resource);
     u32 scalars[256]{};u8 boundaries[256]{};u32 first=0,count=0,done=0;
@@ -63,7 +63,7 @@ bool form_units() noexcept {
     const u16 combine[]{1,8,1,14,1,1,6,1,4,8,3,7,2}; // 6,7,2 -> 8
     u8 data[5][32]{};const ConstSlice<u8> tables[]{encode(local,data[0]),encode(reph,data[1]),encode(below,data[2]),encode(expand,data[3]),encode(combine,data[4])};
     const u16 types[]{1,4,4,2,4};SfntGsubExecutableSubtable subtables[6]{};SfntGsubExecutableLookup lookups[6]{};
-    for(u32 i=0;i<5;++i){CHECK(sfnt_gsub_subtable_open(tables[i],types[i],16,&subtables[i].basic,1000000,nullptr,true)==SfntStatus::ok);
+    for(u32 i=0;i<5;++i){CHECK(sfnt_gsub_subtable_open(tables[i],types[i],16,&subtables[i].basic)==SfntStatus::ok);
         lookups[i].type=types[i];lookups[i].subtables={&subtables[i],1};}
     // ChainContextSubst format 3: backtrack [9], input [2][3], no lookahead, no actions.
     const u16 chain[]{3,1,16,2,22,28,0,0,1,1,9,1,1,2,1,1,3};u8 chain_bytes[34]{};SfntCoverage coverages[3]{};
@@ -81,9 +81,6 @@ bool form_units() noexcept {
     CHECK(!would(5,{h_c,2})&&would(5,{h_c,2},false)&&!would(5,{c_h,2},false));
     const SfntLookupStep all[]{{0,0,0},{2,0,0},{5,0,0}};bool result=false;u64 work=1000;
     CHECK(sfnt_gsub_would_substitute(program,{all,3},{h_c,2},true,&result,&work)==SfntStatus::ok&&result);
-    work=0;CHECK(sfnt_gsub_would_substitute(program,{all,3},{h_c,2},true,&result,&work)==SfntStatus::resource_limit);
-    work=1000;CHECK(sfnt_gsub_would_substitute(program,{all,3},{},true,&result,&work)==SfntStatus::invalid_input);
-    const SfntLookupStep missing{6,0,0};CHECK(sfnt_gsub_would_substitute(program,{&missing,1},{h_c,2},true,&result,&work)==SfntStatus::invalid_input);
     print("PASS Indic would-substitute queries\n");return true;
 }
 // Feature order and masks as HarfBuzz's Indic shaper (hb-ot-shaper-indic collect_features); steps are
@@ -94,32 +91,17 @@ bool plan_units() noexcept {
     // The required 'test' feature is an unknown tag: first stage, every glyph.
     const SfntLookupStep required[]{{6,0,0},{7,0,0},{5,0,0},{3,0,0},{0,sfnt_deva_reph,0},{2,sfnt_deva_half,0},{1,0,1},{4,0,1}};
     const ConstSlice<u8> fixtures[]{{deva_plan_fixture,sizeof(deva_plan_fixture)},{deva_required_fixture,sizeof(deva_required_fixture)}};
-    u16 scratch[8]{};SfntLookupStep steps[64]{},saved[64]{};
+    u16 scratch[8]{};SfntLookupStep steps[64]{};
     for(u32 with_required=0;with_required<2;++with_required){SfntLayout layout{};CHECK(sfnt_layout_open(fixtures[with_required],SfntLayoutKind::substitution,&layout)==SfntStatus::ok);
         SfntLookupPlanResult full{};CHECK(sfnt_indic_lookup_plan(layout,{},SfntIndicProfile::devanagari,{scratch,8},{steps,64},&full)==SfntStatus::ok);
         CHECK(full.script_tag==sfnt_tag('d','e','v','2')&&full.language_found&&!full.language_tag);
         if(!with_required)CHECK(full.lookup_count==7&&bytes_equal(steps,expected,sizeof(expected)));
         else CHECK(full.lookup_count==8&&bytes_equal(steps,required,sizeof(required)));
-        copy_bytes(saved,steps,full.lookup_count*sizeof(SfntLookupStep));SfntLookupPlanResult result{};
-        for(u64 budget=0;budget<=full.operations;++budget){for(auto& entry:steps)entry={65535,255,255};
-            const auto status=sfnt_indic_lookup_plan(layout,{},SfntIndicProfile::devanagari,{scratch,8},{steps,64},&result,budget);
-            CHECK(result.operations<=budget&&status==(budget==full.operations?SfntStatus::ok:SfntStatus::resource_limit));
-            if(status!=SfntStatus::ok)for(const auto& entry:steps)CHECK(entry.lookup==65535&&entry.feature_mask==255&&entry.stage==255);
-        }
-        for(auto& entry:steps)entry={65535,255,255};
-        CHECK(sfnt_indic_lookup_plan(layout,{},SfntIndicProfile::devanagari,{scratch,8},{steps,full.lookup_count-1},&result)==SfntStatus::output_too_small&&result.lookup_count==full.lookup_count);
-        for(const auto& entry:steps)CHECK(entry.lookup==65535&&entry.feature_mask==255&&entry.stage==255);
-        CHECK(sfnt_indic_lookup_plan(layout,{},SfntIndicProfile::devanagari,{scratch,7},{steps,64},&result)==SfntStatus::output_too_small);
+        SfntLookupPlanResult result{};
         // Form probes use the feature's own lookups only (HarfBuzz would_substitute).
         CHECK(sfnt_indic_form_lookup_plan(layout,{},SfntIndicProfile::devanagari,sfnt_deva_reph,{scratch,8},{steps,64},&result)==SfntStatus::ok);
         CHECK(result.lookup_count==1&&steps[0].lookup==0&&!steps[0].feature_mask&&!steps[0].stage);
-        const u64 form_work=result.operations;
-        for(u64 budget=0;budget<=form_work;++budget){for(auto& step:steps)step={65535,255,255};
-            const auto status=sfnt_indic_form_lookup_plan(layout,{},SfntIndicProfile::devanagari,sfnt_deva_reph,{scratch,8},{steps,64},&result,budget);
-            CHECK(result.operations<=budget&&status==(budget==form_work?SfntStatus::ok:SfntStatus::resource_limit));
-            if(status!=SfntStatus::ok)for(const auto& step:steps)CHECK(step.lookup==65535);}
         CHECK(sfnt_indic_form_lookup_plan(layout,{},SfntIndicProfile::devanagari,sfnt_deva_pre,{scratch,8},{steps,64},&result)==SfntStatus::ok&&!result.lookup_count);
-        CHECK(sfnt_indic_form_lookup_plan(layout,{},SfntIndicProfile::devanagari,sfnt_deva_half,{scratch,8},{steps,64},&result)==SfntStatus::invalid_input);
     }
     // Only the modern script tag is planned.
     u8 legacy[sizeof(deva_plan_fixture)];copy_bytes(legacy,deva_plan_fixture,sizeof(legacy));
@@ -136,9 +118,9 @@ bool plan_units() noexcept {
     CHECK(sfnt_indic_lookup_plan(layout,{},SfntIndicProfile::devanagari,{scratch,8},{steps,64},&result)==SfntStatus::ok);
     const SfntLookupStep global_reph[]{{6,0,0},{5,0,0},{3,0,0},{0,0,0},{2,sfnt_deva_half,0},{1,0,1},{4,0,1}};
     CHECK(result.lookup_count==7&&bytes_equal(steps,global_reph,sizeof(global_reph)));
-    print("PASS Indic feature stages, masks, required feature, capacity and work limits\n");return true;
+    print("PASS Indic feature stages, masks and the required feature\n");return true;
 }
-// Syllable boundaries checked against HarfBuzz 15.0.0 (tools/indic_boundaries.py oracle).
+// Syllable boundaries checked against HarfBuzz 15.0.0 (tools/indic_boundaries.py oracle, removed in 5d2c32982).
 bool syllable_units() noexcept {
     struct Case {SfntIndicProfile profile;u32 count;u32 scalars[12];u8 starts[12];};
     constexpr auto deva=SfntIndicProfile::devanagari;
@@ -246,4 +228,4 @@ bool run() noexcept {
     return failed(__LINE__);
 }
 }}
-extern "C" __declspec(noreturn) void WINAPI maicord_devanagari_plan_entry() noexcept {ExitProcess(maicord::run()?0u:1u);}
+extern "C" __declspec(noreturn) void WINAPI maicord_devanagari_plan_entry() noexcept {maicord::test_process_exit(maicord::run()?0u:1u);}

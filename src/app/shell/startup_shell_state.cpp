@@ -1,4 +1,5 @@
 #include "maicord/app/shell/startup_shell.hpp"
+#include "maicord/app/chat/channel_memory.hpp"
 
 #include "maicord/core/memory.hpp"
 #include "maicord/model/chat/chat_state.hpp"
@@ -20,15 +21,13 @@ Utf8View text(const StartupShell& shell, StartupShellText value) noexcept {
 
 bool has_user(const StartupShell& shell, u64 id) noexcept {
     for (u32 i = 0; i < shell.user_count; ++i)
-        if (shell.users[i].id == id)
-            return true;
+        if (shell.users[i].id == id) return true;
     return false;
 }
 
 void add_user(StartupShell* shell, const UserStore& users, u64 id) noexcept {
     const UserRecord* user = id ? user_store_find(users, id) : nullptr;
-    if (!user || has_user(*shell, id) || shell->user_count >= kStartupShellUserCapacity)
-        return;
+    if (!user || has_user(*shell, id) || shell->user_count >= kStartupShellUserCapacity) return;
     StartupShellUser& out = shell->users[shell->user_count];
     out.id = id;
     if (startup_shell_add_text(shell, user_store_name(users, *user), &out.name) &&
@@ -44,10 +43,8 @@ bool thread_shown(const ChannelRecord& channel) noexcept {
 
 void add_channel(StartupShell* shell, const ChatStateStore& state, const ChannelRecord& channel) noexcept {
     for (u32 i = 0; i < shell->channel_count; ++i)
-        if (shell->channels[i].id == channel.id)
-            return;
-    if (shell->channel_count >= kStartupShellChannelCapacity)
-        return;
+        if (shell->channels[i].id == channel.id) return;
+    if (shell->channel_count >= kStartupShellChannelCapacity) return;
     StartupShellChannel& out = shell->channels[shell->channel_count];
     out.id = channel.id;
     out.parent_id = channel.parent_id;
@@ -101,9 +98,8 @@ u64 conversation_recency(const ChatStateStore& state, const ChannelRecord& chann
 
 void capture_conversations(StartupShell* shell, const StartupShellStores& stores) noexcept {
     const ChatStateStore& state = *stores.state;
-    if (!state.private_channels)
-        return;
-    // The newest conversations, newest first.
+    if (!state.private_channels) return;
+    // The pinned conversations in their order, then the newest, newest first.
     const ChannelRecord* newest[kStartupShellConversationCapacity];
     u64 keys[kStartupShellConversationCapacity];
     u32 count = 0;
@@ -112,12 +108,11 @@ void capture_conversations(StartupShell* shell, const StartupShellStores& stores
         const ChannelRecord& channel = *listed;
         if (!channel_is_private(channel.type) || !chat_state_store_channel_visible(state, channel))
             continue;
-        const u64 key = conversation_recency(state, channel);
+        const u32 pin = channel_memory_pin_index(stores.pinned_conversations, channel.id);
+        const u64 key = pin < stores.pinned_conversations.count ? ~u64{pin} : conversation_recency(state, channel);
         u32 at = count;
-        while (at && keys[at - 1] < key)
-            --at;
-        if (at >= kStartupShellConversationCapacity)
-            continue;
+        while (at && keys[at - 1] < key) --at;
+        if (at >= kStartupShellConversationCapacity) continue;
         const u32 last = minimum(count, kStartupShellConversationCapacity - 1);
         for (u32 i = last; i > at; --i) {
             newest[i] = newest[i - 1];
@@ -130,8 +125,7 @@ void capture_conversations(StartupShell* shell, const StartupShellStores& stores
     for (u32 i = 0; i < count; ++i) {
         const ChannelRecord& channel = *newest[i];
         const PrivateChannelRecord* metadata = private_channel_store_find(*state.private_channels, channel.id);
-        if (!metadata)
-            continue;
+        if (!metadata) continue;
         StartupShellConversation& out = shell->conversations[shell->conversation_count];
         out.id = channel.id;
         out.owner_id = metadata->owner_id;
@@ -143,8 +137,7 @@ void capture_conversations(StartupShell* shell, const StartupShellStores& stores
         for (u32 r = 0; r < recipients.count && out.recipient_count < kStartupShellConversationRecipients &&
                         shell->recipient_count < kStartupShellRecipientCapacity;
              ++r) {
-            if (!recipients[r])
-                continue;
+            if (!recipients[r]) continue;
             shell->recipients[shell->recipient_count++] = recipients[r];
             ++out.recipient_count;
             add_user(shell, *stores.users, recipients[r]);
@@ -152,8 +145,7 @@ void capture_conversations(StartupShell* shell, const StartupShellStores& stores
         if (startup_shell_add_text(shell, chat_state_store_channel_name(state, channel), &out.name) &&
             startup_shell_add_text(shell, {metadata->icon, metadata->icon_bytes}, &out.icon))
             ++shell->conversation_count;
-        else
-            shell->recipient_count = out.first_recipient;
+        else shell->recipient_count = out.first_recipient;
     }
 }
 
@@ -161,19 +153,16 @@ void capture_authors(StartupShell* shell, const StartupShellStores& stores, cons
     u32 seen = 0;
     for (u32 index = messages.count; index != 0 && seen < kAuthorMessages; --index) {
         const MessageRecord* record = message_store_ordered_record(messages, index - 1);
-        if (!record || record->channel_id != shell->channel_id || !record->author_id)
-            continue;
+        if (!record || record->channel_id != shell->channel_id || !record->author_id) continue;
         ++seen;
         add_user(shell, *stores.users, record->author_id);
-        if (!shell->guild_id || shell->author_count >= kStartupShellAuthorCapacity)
-            continue;
+        if (!shell->guild_id || shell->author_count >= kStartupShellAuthorCapacity) continue;
         bool known = false;
         for (u32 i = 0; i < shell->author_count && !known; ++i)
             known = shell->authors[i].user_id == record->author_id;
         const GuildMemberRecord* member =
             known ? nullptr : guild_member_store_find(*stores.members, shell->guild_id, record->author_id);
-        if (!member)
-            continue;
+        if (!member) continue;
         StartupShellAuthor& out = shell->authors[shell->author_count];
         out.user_id = record->author_id;
         out.role_color = member->role_color;
@@ -182,7 +171,7 @@ void capture_authors(StartupShell* shell, const StartupShellStores& stores, cons
     }
 }
 
-} // namespace
+}
 
 void startup_shell_capture(const StartupShellStores& stores, const MessageStore* messages,
                            StartupShell* shell) noexcept {
@@ -220,15 +209,13 @@ void startup_shell_capture(const StartupShellStores& stores, const MessageStore*
              startup_shell_add_text(shell, chat_state_store_guild_banner_hash(guild), &out.banner)))
             ++s.guild_count;
     }
-    if (s.guild_id)
-        capture_channels(shell, state);
-    else
-        capture_conversations(shell, stores);
-    if (messages && s.channel_id)
-        capture_authors(shell, stores, *messages);
+    if (s.guild_id) capture_channels(shell, state);
+    else capture_conversations(shell, stores);
+    if (messages && s.channel_id) capture_authors(shell, stores, *messages);
 }
 
-bool startup_shell_apply(const StartupShell& s, const StartupShellStores& stores) noexcept {
+bool startup_shell_apply(const StartupShell& s, const StartupShellStores& stores,
+                         bool open_friends_on_startup) noexcept {
     ChatStateStore& state = *stores.state;
     // Each upsert would select the restoration target as soon as it is
     // resident; the saved selection is placed once everything is in.
@@ -245,8 +232,7 @@ bool startup_shell_apply(const StartupShell& s, const StartupShellStores& stores
         input.icon_known = true;
         input.banner_hash = text(s, g.banner);
         input.banner_known = true;
-        if (!chat_state_store_upsert_guild(&state, input).ok())
-            continue;
+        if (!chat_state_store_upsert_guild(&state, input).ok()) continue;
         chat_state_store_set_guild_mute(&state, g.id, (g.flags & startup_shell_guild_muted) != 0);
         chat_state_store_set_guild_hide_muted(&state, g.id, (g.flags & startup_shell_guild_hide_muted) != 0);
         chat_state_store_set_guild_channel_opt_in(&state, g.id, (g.flags & startup_shell_guild_opt_in) != 0);
@@ -256,8 +242,7 @@ bool startup_shell_apply(const StartupShell& s, const StartupShellStores& stores
         for (u32 i = 0; i < s.channel_count; ++i) {
             const StartupShellChannel& c = s.channels[i];
             const bool thread = channel_is_thread(c.type);
-            if (thread != (pass == 1))
-                continue;
+            if (thread != (pass == 1)) continue;
             ChannelInput input{c.id, s.guild_id, c.parent_id, text(s, c.name), c.position, c.flags, c.type};
             input.name_known = true;
             if (thread) {
@@ -312,9 +297,9 @@ bool startup_shell_apply(const StartupShell& s, const StartupShellStores& stores
         if (user_appearance_upsert(&stores.users->appearance, status))
             saturating_increment(stores.users->revision);
     }
-    const bool placed =
-        (s.channel_id && chat_state_store_select_channel(&state, s.channel_id).ok()) ||
-        (s.guild_id && chat_state_store_select_pending_guild(&state, s.guild_id, s.channel_id).ok());
+    const bool placed = open_friends_on_startup ? chat_state_store_select_home(&state).ok() :
+        ((s.channel_id && chat_state_store_select_channel(&state, s.channel_id).ok()) ||
+         (s.guild_id && chat_state_store_select_pending_guild(&state, s.guild_id, s.channel_id).ok()));
     if (!placed) {
         state.restore_channel_id = restore_channel;
         state.restore_guild_id = restore_guild;
@@ -322,4 +307,4 @@ bool startup_shell_apply(const StartupShell& s, const StartupShellStores& stores
     return placed;
 }
 
-} // namespace maicord
+}

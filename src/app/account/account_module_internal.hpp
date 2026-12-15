@@ -1,5 +1,4 @@
 #pragma once
-// Shared by account_module.cpp and its parts (account_module_*.cpp); private to them.
 #include "maicord/app/voice/account_soundboard.hpp"
 #include "maicord/app/voice/account_voice_message.hpp"
 #include "maicord/app/account/account_module_api.hpp"
@@ -16,6 +15,7 @@
 #include "maicord/app/media/account_upload.hpp"
 #include "maicord/app/voice/video_stream_decoders.hpp"
 #include "maicord/app/gateway/go_live_devices.hpp"
+#include "maicord/app/voice/camera_devices.hpp"
 #include "maicord/core/win32_kernel.hpp"
 
 namespace maicord {
@@ -50,7 +50,6 @@ struct AccountModuleRuntime {
     u32 session_save_skips;
     u32 session_save_failures;
     u32 session_native_error;
-    AccountSessionStoreError session_error;
     u64 logout_request_id;
     bool logout_submitted;
     AccountActionCaptcha action_captcha;
@@ -59,9 +58,11 @@ struct AccountModuleRuntime {
     // Go Live producers (capture, encoder, stream audio) on the renderer's
     // device; installed into the current gateway runtime.
     GoLiveDevices go_live;
-    // Soundboard fetch/decode/cache and the effect mixer calls render.
+#if defined(MAICORD_CAMERA_SEND)
+    // The call's camera and its encoder; installed into the current gateway runtime.
+    CameraDevices camera;
+#endif
     AccountSoundboard soundboard;
-    // Voice message recording and preview.
     AccountVoiceMessage voice_message;
     // Views point into this stable owner. REST and replacement Gateway workers
     // share the same launch identity until the authenticated account stops.
@@ -98,8 +99,7 @@ using LaneSubmit = RestClientSubmitResult (*)(RestClient*, const void*, u64) noe
 __declspec(noinline) inline RestClientSubmitResult lane_submit(void* instance, const void* request, u64 request_id,
                                                               LaneSubmit submit) noexcept {
     auto* rest = request_lane(instance, request_id);
-    if (!rest)
-        return kInvalidSubmit;
+    if (!rest) return kInvalidSubmit;
     return request ? submit(rest, request, request_id) : rest_client_cancel_result(rest, request_id);
 }
 
@@ -119,14 +119,11 @@ RestClientSubmitResult module_lane(void* instance, const decltype(lane_request(S
                            });
     } else {
         auto* rest = request_lane(instance, request_id);
-        if (!rest)
-            return kInvalidSubmit;
-        if (!request)
-            return rest_client_cancel_result(rest, request_id);
+        if (!rest) return kInvalidSubmit;
+        if (!request) return rest_client_cancel_result(rest, request_id);
         auto* runtime = static_cast<AccountModuleRuntime*>(instance);
         if constexpr (!kUnset<Admit>)
-            if (!Admit(*runtime, *request))
-                return kInvalidSubmit;
+            if (!Admit(*runtime, *request)) return kInvalidSubmit;
         if constexpr (kUnset<Session>) {
             return Submit(rest, request, request_id);
         } else {
@@ -166,5 +163,5 @@ bool joins_guild(const GuildCommunityRequest& request) noexcept;
 bool accepts_invite(const GuildInviteRequest& request) noexcept;
 bool admit_invite(AccountModuleRuntime&, const GuildInviteRequest& request) noexcept;
 
-} // namespace account_module_detail
-} // namespace maicord
+}
+}

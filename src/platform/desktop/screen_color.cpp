@@ -1,7 +1,6 @@
 #include "maicord/platform/desktop/screen_color.hpp"
 #if defined(_WIN32)
 #include "maicord/core/module.hpp"
-#include "maicord/core/win32_kernel.hpp"
 #include "maicord/core/win32_user.hpp"
 #include "maicord/sys/gdi.hpp"
 #else
@@ -18,8 +17,7 @@ namespace {
 struct Pick {
     ScreenColorState state;
     u32 rgb;
-    void (*settled)(void* context) noexcept;
-    void* context;
+    void (*settled)() noexcept;
 #if defined(_WIN32)
     HHOOK hook;
     WPARAM swallow; // the button release that belongs to the swallowed press
@@ -34,7 +32,7 @@ void settle(ScreenColorState state, u32 rgb = 0) noexcept {
     g_pick.rgb = rgb;
     if (const auto settled = g_pick.settled) {
         g_pick.settled = nullptr;
-        settled(g_pick.context);
+        settled();
     }
 }
 
@@ -52,10 +50,8 @@ LRESULT __stdcall hook(int code, WPARAM message, LPARAM data) noexcept {
             const POINT point = reinterpret_cast<const MSLLHOOKSTRUCT*>(data)->pt;
             const HDC screen = GetDC(nullptr);
             const COLORREF pixel = screen ? GetPixel(screen, point.x, point.y) : CLR_INVALID;
-            if (screen)
-                ReleaseDC(nullptr, screen);
-            if (pixel == CLR_INVALID)
-                settle(ScreenColorState::failed);
+            if (screen) ReleaseDC(nullptr, screen);
+            if (pixel == CLR_INVALID) settle(ScreenColorState::failed);
             else
                 settle(ScreenColorState::picked, (pixel & 0xFF) << 16 | (pixel & 0xFF00) | (pixel >> 16 & 0xFF));
             return 1;
@@ -76,8 +72,7 @@ bool current(void* context) noexcept {
 }
 // The Response's results: {color: (ddd)}, each channel in [0, 1].
 void on_response(void* context, u32 code, dbus::Reader* results) noexcept {
-    if (!current(context))
-        return;
+    if (!current(context)) return;
     if (code == 1) {
         settle(ScreenColorState::cancelled);
         return;
@@ -97,8 +92,7 @@ void on_response(void* context, u32 code, dbus::Reader* results) noexcept {
                         dbus::reader_double(results, &channel);
                 break;
             }
-            if (!dbus::reader_leave(results) || !dbus::reader_leave(results))
-                break;
+            if (!dbus::reader_leave(results) || !dbus::reader_leave(results)) break;
         }
     }
     u32 value = 0;
@@ -112,8 +106,7 @@ void on_response(void* context, u32 code, dbus::Reader* results) noexcept {
     settle(ScreenColorState::picked, value);
 }
 void on_reply(void* context, dbus::Status status, const dbus::Message* reply) noexcept {
-    if (!current(context))
-        return;
+    if (!current(context)) return;
     if (status != dbus::Status::ok) {
         log_write(LogLevel::trace, "screen_color", dbus::reply_error_name(status, reply, "PickColor failed"));
         dbus::portal_request_end(&g_pick.request);
@@ -126,18 +119,16 @@ void on_reply(void* context, dbus::Status status, const dbus::Message* reply) no
 
 } // namespace
 
-bool screen_color_pick_start(void (*settled)(void* context) noexcept, void* context) noexcept {
+bool screen_color_pick_start(void (*settled)() noexcept) noexcept {
     screen_color_pick_end();
 #if defined(_WIN32)
     g_pick.hook = SetWindowsHookExW(WH_MOUSE_LL, hook, module_instance(), 0);
-    if (!g_pick.hook)
-        return false;
+    if (!g_pick.hook) return false;
 #else
     using namespace dbus;
     Connection* c = session_bus_open() ? session_bus() : nullptr;
     void* serial = reinterpret_cast<void*>(++g_pick.serial);
-    if (!c || !portal_request_begin(&g_pick.request, c, on_response, serial))
-        return false;
+    if (!c || !portal_request_begin(&g_pick.request, c, on_response, serial)) return false;
     Builder body;
     builder_init(&body);
     builder_string(&body, portal_parent_window());
@@ -154,30 +145,25 @@ bool screen_color_pick_start(void (*settled)(void* context) noexcept, void* cont
 #endif
     g_pick.state = ScreenColorState::picking;
     g_pick.settled = settled;
-    g_pick.context = context;
     return true;
 }
 
 ScreenColorState screen_color_pick_state(u32* rgb) noexcept {
-    if (g_pick.state == ScreenColorState::picked)
-        *rgb = g_pick.rgb;
+    if (g_pick.state == ScreenColorState::picked) *rgb = g_pick.rgb;
     return g_pick.state;
 }
 
 void screen_color_pick_end() noexcept {
 #if defined(_WIN32)
-    if (g_pick.hook)
-        UnhookWindowsHookEx(g_pick.hook);
+    if (g_pick.hook) UnhookWindowsHookEx(g_pick.hook);
     g_pick.hook = nullptr;
     g_pick.swallow = 0;
 #else
-    if (g_pick.state == ScreenColorState::picking)
-        dbus::portal_request_close(&g_pick.request);
+    if (g_pick.state == ScreenColorState::picking) dbus::portal_request_close(&g_pick.request);
     dbus::portal_request_end(&g_pick.request);
 #endif
     g_pick.state = ScreenColorState::idle;
     g_pick.settled = nullptr;
-    g_pick.context = nullptr;
 }
 
 } // namespace maicord

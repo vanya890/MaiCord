@@ -61,10 +61,9 @@ bool apply_channel(PrivateChannelActionController* c, ChatStateStore* state, Use
             return false;
         u32 cursor = event.state.name_bytes + event.state.icon_bytes, found = 0;
         for (u32 i = 0; i < event.state.recipient_count; ++i) {
-            GatewayClientUserMutation user{};
-            Utf8View name{}, avatar{};
-            if (!gateway_client_user_record(payload, &cursor, &user, &name, &avatar)) return false;
-            for (u32 j = 0; j < request.recipient_count; ++j) found += request.recipients[j] == user.id;
+            GatewayClientUserRecord record;
+            if (!gateway_client_user_record(payload, &cursor, &record)) return false;
+            for (u32 j = 0; j < request.recipient_count; ++j) found += request.recipients[j] == record.user.id;
         }
         if (found != request.recipient_count) return false;
     }
@@ -73,7 +72,7 @@ bool apply_channel(PrivateChannelActionController* c, ChatStateStore* state, Use
     return !select || state->navigation_intent_revision != c->intent_revision ||
            chat_state_store_select_channel(state, event.state.id).ok();
 }
-} // namespace
+}
 
 u32 private_channel_member_count(const ChatStateStore& state, u64 channel_id) noexcept {
     const auto* record = metadata(state, channel_id);
@@ -316,4 +315,4 @@ bool private_call_observe(PrivateCallPrompt* prompt, const ChatStateStore& state
     prompt->channel_id = next;
     return true;
 }
-} // namespace maicord
+}

@@ -14,33 +14,23 @@ namespace maicord {
 namespace {
 
 bool wide_text_equal(const wchar_t* left, const wchar_t* right) noexcept {
-    if (!left || !right) {
-        return left == right;
-    }
+    if (!left || !right) return left == right;
     u32 index = 0;
     while (left[index] != 0 && right[index] != 0) {
-        if (left[index] != right[index]) {
-            return false;
-        }
+        if (left[index] != right[index]) return false;
         ++index;
     }
     return left[index] == right[index];
 }
 
 bool account_profile_test_path(wchar_t* output, u32 capacity) noexcept {
-    if (!output || capacity < 64) {
-        return false;
-    }
+    if (!output || capacity < 64) return false;
     const DWORD prefix = GetTempPathW(capacity, output);
-    if (prefix == 0 || prefix >= capacity) {
-        return false;
-    }
+    if (prefix == 0 || prefix >= capacity) return false;
     constexpr wchar_t name[] = L"MaiCord-account-profile-";
     u32 cursor = prefix;
     for (u32 index = 0; index + 1 < sizeof(name) / sizeof(name[0]); ++index) {
-        if (cursor + 1 >= capacity) {
-            return false;
-        }
+        if (cursor + 1 >= capacity) return false;
         output[cursor++] = name[index];
     }
     u32 process = GetCurrentProcessId();
@@ -50,12 +40,8 @@ bool account_profile_test_path(wchar_t* output, u32 capacity) noexcept {
         digits[digit_count++] = static_cast<wchar_t>(L'0' + process % 10);
         process /= 10;
     } while (process != 0);
-    if (cursor + digit_count + 5 >= capacity) {
-        return false;
-    }
-    while (digit_count != 0) {
-        output[cursor++] = digits[--digit_count];
-    }
+    if (cursor + digit_count + 5 >= capacity) return false;
+    while (digit_count != 0) output[cursor++] = digits[--digit_count];
     output[cursor++] = L'.';
     output[cursor++] = L'b';
     output[cursor++] = L'i';
@@ -87,9 +73,7 @@ void test_account_paths() noexcept {
                wide_text_equal(trailing.profile, L"C:\\Local\\MaiCord\\accounts\\active.profile"),
            "account_paths_trailing_separator");
     wchar_t oversized[kAccountProfileMaximumPathCharacters]{};
-    for (u32 index = 0; index < kAccountProfileMaximumPathCharacters - 1; ++index) {
-        oversized[index] = L'x';
-    }
+    for (u32 index = 0; index < kAccountProfileMaximumPathCharacters - 1; ++index) oversized[index] = L'x';
     expect(account_paths_build_slot(oversized, 0, &trailing).error == AccountPathsError::capacity,
            "account_paths_capacity");
 }
@@ -108,6 +92,33 @@ bool write_message_draft_test_image(const wchar_t* path, Slice<u8> image) noexce
     DWORD written = 0;
     const bool ok = WriteFile(file, image.data, image.count, &written, nullptr) &&
         written == image.count && SetEndOfFile(file) && FlushFileBuffers(file);
+    CloseHandle(file);
+    return ok;
+}
+bool flip_file_byte(const wchar_t* path, i64 offset, DWORD origin, u8 mask) noexcept {
+    const HANDLE file = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                                    FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER at{};
+    at.QuadPart = offset;
+    u8 value = 0;
+    DWORD transferred = 0;
+    bool ok = SetFilePointerEx(file, at, nullptr, origin) && ReadFile(file, &value, 1, &transferred, nullptr) &&
+              transferred == 1;
+    value ^= mask;
+    ok = ok && SetFilePointerEx(file, at, nullptr, origin) && WriteFile(file, &value, 1, &transferred, nullptr) &&
+         transferred == 1 && FlushFileBuffers(file);
+    CloseHandle(file);
+    return ok;
+}
+bool write_file_byte(const wchar_t* path, i64 offset, u8 value) noexcept {
+    const HANDLE file = CreateFileW(path, GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER at{};
+    at.QuadPart = offset;
+    DWORD written = 0;
+    const bool ok = SetFilePointerEx(file, at, nullptr, FILE_BEGIN) && WriteFile(file, &value, 1, &written, nullptr) &&
+                    written == 1 && FlushFileBuffers(file);
     CloseHandle(file);
     return ok;
 }
@@ -138,7 +149,6 @@ void test_message_draft_session(const wchar_t* path, u64 profile_id) noexcept {
         session.persist_at_ms == 1'500,
         "message_draft_session_cleanup_keeps_first_deadline_and_file_until_due");
     message_draft_session_persist(session, drafts, 1'500, false);
-    // A save in flight has its event and no timer.
     const bool queued = session.persist_in_flight && session.persist_at_ms == 0 &&
                         message_draft_session_notification(session) != nullptr;
     message_draft_session_persist(session, drafts, 1'500, true);
@@ -367,9 +377,7 @@ void test_message_draft_persistence() noexcept {
     wchar_t path[kAccountProfileMaximumPathCharacters]{};
     expect(account_profile_test_path(path, kAccountProfileMaximumPathCharacters),
            "message_draft_persistence_test_path");
-    if (path[0] == 0) {
-        return;
-    }
+    if (path[0] == 0) return;
     DeleteFileW(path);
 
     MessageDraftRecord source_records[4]{};
@@ -422,24 +430,7 @@ void test_message_draft_persistence() noexcept {
                restored.clock == source.clock && restored.revision == source.revision,
            "message_draft_persistence_profile_bound_round_trip_and_blank_cleanup");
 
-    HANDLE file = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
-                              FILE_ATTRIBUTE_NORMAL, nullptr);
-    bool tampered = file != INVALID_HANDLE_VALUE;
-    if (tampered) {
-        LARGE_INTEGER end{};
-        end.QuadPart = -1;
-        u8 value = 0;
-        DWORD transferred = 0;
-        tampered = SetFilePointerEx(file, end, nullptr, FILE_END) &&
-                   ReadFile(file, &value, 1, &transferred, nullptr) && transferred == 1;
-        value ^= 0x40u;
-        end.QuadPart = -1;
-        transferred = 0;
-        tampered = tampered && SetFilePointerEx(file, end, nullptr, FILE_END) &&
-                   WriteFile(file, &value, 1, &transferred, nullptr) && transferred == 1 &&
-                   FlushFileBuffers(file);
-        CloseHandle(file);
-    }
+    const bool tampered = flip_file_byte(path, -1, FILE_END, 0x40);
     const u32 unchanged_revision = restored.revision;
     const MessageDraftPersistenceResult corrupted =
         tampered ? message_drafts_load_file(path, profile_id, &restored) : MessageDraftPersistenceResult{};
@@ -449,18 +440,7 @@ void test_message_draft_persistence() noexcept {
 
     expect(message_drafts_save_file(path, profile_id, restored).ok(),
            "message_draft_persistence_restore_fixture");
-    file = CreateFileW(path, GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    bool version_written = file != INVALID_HANDLE_VALUE;
-    if (version_written) {
-        LARGE_INTEGER offset{};
-        offset.QuadPart = 8;
-        const u8 version = kMessageDraftPersistenceVersion + 1;
-        DWORD written = 0;
-        version_written = SetFilePointerEx(file, offset, nullptr, FILE_BEGIN) &&
-                          WriteFile(file, &version, 1, &written, nullptr) && written == 1 &&
-                          FlushFileBuffers(file);
-        CloseHandle(file);
-    }
+    const bool version_written = write_file_byte(path, 8, kMessageDraftPersistenceVersion + 1);
     const MessageDraftPersistenceResult future = version_written
                                                      ? message_drafts_load_file(path, profile_id, &restored)
                                                      : MessageDraftPersistenceResult{};
@@ -495,7 +475,7 @@ void test_account_host_contract() noexcept {
 
     AccountModuleStatus observed{};
     observed.coordinator_phase = 4;
-    observed.gateway_ready = 1;
+    observed.running = true;
     observed.session_saves = 2;
     observed.session_save_failures = 3;
     observed.next_wake_at_ms = 150;
@@ -531,9 +511,7 @@ void test_account_profile() noexcept {
     wchar_t path[kAccountProfileMaximumPathCharacters]{};
     expect(account_profile_test_path(path, kAccountProfileMaximumPathCharacters),
            "account_profile_test_path");
-    if (path[0] == 0) {
-        return;
-    }
+    if (path[0] == 0) return;
     DeleteFileW(path);
 
     SecureBuffer token{};
@@ -541,20 +519,16 @@ void test_account_profile() noexcept {
     expect(secure_buffer_initialize(&token, 64).ok() &&
                secure_buffer_assign(&token, ConstSlice<u8>{token_bytes, sizeof(token_bytes)}).ok(),
            "account_profile_user_token_fixture");
-    if (!token.data) {
-        return;
-    }
+    if (!token.data) return;
 
     const AccountProfileMetadata metadata{0x1122334455667788ull};
-    const AccountProfileResult saved = account_profile_save(path, metadata, token);
+    const AccountFileResult saved = account_profile_save(path, metadata, token);
     AccountProfile loaded{};
-    const AccountProfileResult restored =
-        saved.ok() ? account_profile_load(path, &loaded) : AccountProfileResult{};
-    bool equal = restored.ok() && loaded.metadata.profile_id == metadata.profile_id &&
-                 loaded.credential.locked && loaded.credential.bytes == sizeof(token_bytes);
-    for (u32 index = 0; equal && index < sizeof(token_bytes); ++index) {
-        equal = loaded.credential.data[index] == token_bytes[index];
-    }
+    const AccountFileResult restored =
+        saved.ok() ? account_profile_load(path, &loaded) : AccountFileResult{};
+    const bool equal = restored.ok() && loaded.metadata.profile_id == metadata.profile_id &&
+                       loaded.credential.data && loaded.credential.bytes == sizeof(token_bytes) &&
+                       maicord::bytes_equal(loaded.credential.data, token_bytes, sizeof(token_bytes));
     expect(saved.ok() && saved.bytes >= 48 && saved.bytes <= kAccountProfileMaximumFileBytes && equal,
            "account_profile_user_dpapi_round_trip");
     account_profile_release(&loaded);
@@ -567,9 +541,8 @@ void test_account_profile() noexcept {
         ++failed_path_characters;
     }
     constexpr wchar_t child[] = L"\\child";
-    for (u32 index = 0; index < static_cast<u32>(sizeof(child) / sizeof(child[0])); ++index) {
+    for (u32 index = 0; index < static_cast<u32>(sizeof(child) / sizeof(child[0])); ++index)
         failed_path[failed_path_characters + index] = child[index];
-    }
     AccountProfile promotion_source{};
     const SecureBufferResult promotion_initialized =
         secure_buffer_initialize(&promotion_source.credential, 64);
@@ -594,13 +567,11 @@ void test_account_profile() noexcept {
            "account_profile_promotion_failed_commit_retains_one_shot_credential");
     const AccountProfilePromotionResult retried = account_profile_promotion_commit(&promotion, path);
     AccountProfile promoted{};
-    const AccountProfileResult promoted_loaded =
-        retried.ok() ? account_profile_load(path, &promoted) : AccountProfileResult{};
-    bool promoted_equal = promoted_loaded.ok() && promoted.metadata.profile_id == 0x8877665544332211ull &&
-                          promoted.credential.bytes == sizeof(token_bytes);
-    for (u32 index = 0; promoted_equal && index < sizeof(token_bytes); ++index) {
-        promoted_equal = promoted.credential.data[index] == token_bytes[index];
-    }
+    const AccountFileResult promoted_loaded =
+        retried.ok() ? account_profile_load(path, &promoted) : AccountFileResult{};
+    const bool promoted_equal = promoted_loaded.ok() && promoted.metadata.profile_id == 0x8877665544332211ull &&
+                                promoted.credential.bytes == sizeof(token_bytes) &&
+                                maicord::bytes_equal(promoted.credential.data, token_bytes, sizeof(token_bytes));
     expect(retried.ok() && retried.phase == AccountProfilePromotionPhase::committed &&
                !account_profile_promotion_has_credential(promotion) && promoted_equal &&
                account_profile_promotion_commit(&promotion, path).error ==
@@ -614,50 +585,23 @@ void test_account_profile() noexcept {
            "account_profile_promotion_release_is_terminal_and_empty");
 
     expect(account_profile_save(path, AccountProfileMetadata{0}, token).error ==
-                   AccountProfileError::invalid_input &&
+                   AccountFileError::invalid_input &&
                token.data && token.bytes == sizeof(token_bytes),
            "account_profile_invalid_metadata_preserves_secret");
 
-    HANDLE file = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
-                              FILE_ATTRIBUTE_NORMAL, nullptr);
-    bool tampered = file != INVALID_HANDLE_VALUE;
-    if (tampered) {
-        LARGE_INTEGER offset{};
-        offset.QuadPart = 32;
-        u8 value = 0;
-        DWORD transferred = 0;
-        tampered = SetFilePointerEx(file, offset, nullptr, FILE_BEGIN) &&
-                   ReadFile(file, &value, 1, &transferred, nullptr) && transferred == 1;
-        value ^= 1;
-        transferred = 0;
-        tampered = tampered && SetFilePointerEx(file, offset, nullptr, FILE_BEGIN) &&
-                   WriteFile(file, &value, 1, &transferred, nullptr) && transferred == 1 &&
-                   FlushFileBuffers(file);
-        CloseHandle(file);
-    }
+    const bool tampered = flip_file_byte(path, 32, FILE_BEGIN, 1);
     AccountProfile rejected{};
-    const AccountProfileResult rejected_metadata =
-        tampered ? account_profile_load(path, &rejected) : AccountProfileResult{};
-    expect(tampered && rejected_metadata.error == AccountProfileError::unprotect &&
+    const AccountFileResult rejected_metadata =
+        tampered ? account_profile_load(path, &rejected) : AccountFileResult{};
+    expect(tampered && rejected_metadata.error == AccountFileError::unprotect &&
                !rejected.credential.data,
            "account_profile_reject_bound_profile_tamper");
 
     expect(account_profile_save(path, metadata, token).ok(), "account_profile_rewrite_after_tamper");
-    file = CreateFileW(path, GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    bool version_written = file != INVALID_HANDLE_VALUE;
-    if (version_written) {
-        LARGE_INTEGER offset{};
-        offset.QuadPart = 8;
-        const u8 version = kAccountProfileVersion + 1;
-        DWORD written = 0;
-        version_written = SetFilePointerEx(file, offset, nullptr, FILE_BEGIN) &&
-                          WriteFile(file, &version, 1, &written, nullptr) && written == 1 &&
-                          FlushFileBuffers(file);
-        CloseHandle(file);
-    }
-    const AccountProfileResult rejected_version =
-        version_written ? account_profile_load(path, &rejected) : AccountProfileResult{};
-    expect(version_written && rejected_version.error == AccountProfileError::version,
+    const bool version_written = write_file_byte(path, 8, kAccountProfileVersion + 1);
+    const AccountFileResult rejected_version =
+        version_written ? account_profile_load(path, &rejected) : AccountFileResult{};
+    expect(version_written && rejected_version.error == AccountFileError::version,
            "account_profile_reject_future_version");
 
     account_profile_release(&rejected);
@@ -668,9 +612,7 @@ void test_account_session_store() noexcept {
     wchar_t path[kAccountProfileMaximumPathCharacters]{};
     expect(account_profile_test_path(path, kAccountProfileMaximumPathCharacters),
            "account_user_session_store_test_path");
-    if (path[0] == 0) {
-        return;
-    }
+    if (path[0] == 0) return;
     DeleteFileW(path);
 
     GatewayUserSessionSnapshot snapshot{};
@@ -686,11 +628,11 @@ void test_account_session_store() noexcept {
     snapshot.resume.valid = true;
     snapshot.has_resume = true;
 
-    const AccountSessionStoreResult saved = account_user_session_store_save(path, snapshot);
+    const AccountFileResult saved = account_user_session_store_save(path, snapshot);
     GatewayUserSessionSnapshot restored{};
-    const AccountSessionStoreResult loaded =
+    const AccountFileResult loaded =
         saved.ok() ? account_user_session_store_load(path, snapshot.profile_id, &restored)
-                   : AccountSessionStoreResult{};
+                   : AccountFileResult{};
     expect(saved.ok() && saved.bytes >= 40 && saved.bytes <= kAccountSessionStoreMaximumFileBytes &&
                loaded.ok() && restored.has_resume && restored.profile_id == snapshot.profile_id &&
                restored.self_user_id == snapshot.self_user_id &&
@@ -701,9 +643,9 @@ void test_account_session_store() noexcept {
            "account_user_session_store_resume_round_trip");
 
     GatewayUserSessionSnapshot unchanged = restored;
-    const AccountSessionStoreResult wrong_profile =
+    const AccountFileResult wrong_profile =
         account_user_session_store_load(path, snapshot.profile_id + 1, &unchanged);
-    expect(wrong_profile.error == AccountSessionStoreError::format &&
+    expect(wrong_profile.error == AccountFileError::format &&
                unchanged.profile_id == restored.profile_id &&
                unchanged.resume.sequence == restored.resume.sequence,
            "account_user_session_store_profile_binding");
@@ -713,7 +655,7 @@ void test_account_session_store() noexcept {
     expect(account_user_session_store_save(path, empty).ok(),
            "account_user_session_store_empty_resume_save");
     GatewayUserSessionSnapshot empty_loaded{};
-    const AccountSessionStoreResult empty_result =
+    const AccountFileResult empty_result =
         account_user_session_store_load(path, empty.profile_id, &empty_loaded);
     expect(empty_result.ok() && !empty_loaded.has_resume && !empty_loaded.resume.valid &&
                empty_loaded.profile_id == empty.profile_id,
@@ -721,28 +663,12 @@ void test_account_session_store() noexcept {
 
     expect(account_user_session_store_save(path, snapshot).ok(),
            "account_user_session_store_restore_resume_fixture");
-    HANDLE file = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
-                              FILE_ATTRIBUTE_NORMAL, nullptr);
-    bool tampered = file != INVALID_HANDLE_VALUE;
-    if (tampered) {
-        LARGE_INTEGER offset{};
-        offset.QuadPart = 32;
-        u8 flags = 0;
-        DWORD transferred = 0;
-        tampered = SetFilePointerEx(file, offset, nullptr, FILE_BEGIN) &&
-                   ReadFile(file, &flags, 1, &transferred, nullptr) && transferred == 1;
-        flags ^= 1;
-        transferred = 0;
-        tampered = tampered && SetFilePointerEx(file, offset, nullptr, FILE_BEGIN) &&
-                   WriteFile(file, &flags, 1, &transferred, nullptr) && transferred == 1 &&
-                   FlushFileBuffers(file);
-        CloseHandle(file);
-    }
+    const bool tampered = flip_file_byte(path, 32, FILE_BEGIN, 1);
     GatewayUserSessionSnapshot rejected{};
-    const AccountSessionStoreResult rejected_tamper =
+    const AccountFileResult rejected_tamper =
         tampered ? account_user_session_store_load(path, snapshot.profile_id, &rejected)
-                 : AccountSessionStoreResult{};
-    expect(tampered && rejected_tamper.error == AccountSessionStoreError::unprotect &&
+                 : AccountFileResult{};
+    expect(tampered && rejected_tamper.error == AccountFileError::unprotect &&
                rejected.profile_id == 0,
            "account_user_session_store_reject_bound_header_tamper");
     DeleteFileW(path);
@@ -753,8 +679,7 @@ void test_gateway_route_failure_marker() noexcept {
     u32 structurals[256]{};
     const auto marker = [&](Utf8View wire, GatewayClientEvent* event) noexcept {
         GatewayEnvelope envelope{};
-        if (!gateway_decode_envelope(wire, {structurals, 256}, 16, &envelope).ok())
-            return false;
+        if (!gateway_decode_envelope(wire, {structurals, 256}, 16, &envelope).ok()) return false;
         GatewayClientDispatchRouteResult routed{};
         routed.error = GatewayClientDispatchRouteError::decode;
         routed.event_error = GatewayEventDecodeError::missing_required_field;
@@ -806,14 +731,12 @@ void test_gateway_client_contract() noexcept {
     AccountProfile profile{};
     profile.metadata = AccountProfileMetadata{0x1020304050607080ull};
     expect(secure_buffer_initialize(&profile.credential, 64).ok(), "gateway_client_user_token_initialize");
-    if (!profile.credential.data) {
-        return;
-    }
+    if (!profile.credential.data) return;
 
     const u8 invalid_token[] = {0xFF};
     secure_buffer_assign(&profile.credential, ConstSlice<u8>{invalid_token, sizeof(invalid_token)});
     const GatewayClientResult invalid_token_result =
-        gateway_client_start_user(&client, &profile, &configuration, &endpoint, nullptr);
+        gateway_client_start_user(&client, &profile, &configuration, &endpoint);
     expect(invalid_token_result.error == GatewayClientError::invalid_input && profile.credential.data &&
                !client.runtime && !client.worker.thread,
            "gateway_client_reject_invalid_user_token_without_transfer");
@@ -821,18 +744,10 @@ void test_gateway_client_contract() noexcept {
     const u8 valid_token[] = {'t', 'e', 's', 't'};
     secure_buffer_assign(&profile.credential, ConstSlice<u8>{valid_token, sizeof(valid_token)});
     const GatewayClientResult invalid_configuration_result =
-        gateway_client_start_user(&client, &profile, &invalid_configuration, &endpoint, nullptr);
+        gateway_client_start_user(&client, &profile, &invalid_configuration, &endpoint);
     expect(invalid_configuration_result.error == GatewayClientError::invalid_input &&
                profile.credential.data && !client.runtime,
            "gateway_client_reject_user_configuration_without_transfer");
-
-    GatewayUserSessionSnapshot mismatched_session{};
-    mismatched_session.profile_id = profile.metadata.profile_id + 1;
-    const GatewayClientResult mismatched_session_result =
-        gateway_client_start_user(&client, &profile, &configuration, &endpoint, &mismatched_session);
-    expect(mismatched_session_result.error == GatewayClientError::invalid_input &&
-               profile.credential.data && !client.runtime,
-           "gateway_client_reject_cross_profile_session_without_transfer");
 
     AccountProfile expanded_profile{};
     expanded_profile.metadata = AccountProfileMetadata{9};
@@ -845,7 +760,7 @@ void test_gateway_client_contract() noexcept {
             .ok();
     const GatewayClientResult expanded_result =
         expanded_ready
-            ? gateway_client_start_user(&client, &expanded_profile, &configuration, &endpoint, nullptr)
+            ? gateway_client_start_user(&client, &expanded_profile, &configuration, &endpoint)
             : GatewayClientResult{};
     expect(expanded_ready && expanded_result.error == GatewayClientError::invalid_input &&
                expanded_profile.credential.data &&
@@ -855,7 +770,7 @@ void test_gateway_client_contract() noexcept {
     SecureZeroMemory(expanded_token, sizeof(expanded_token));
 
     const GatewayClientResult started =
-        gateway_client_start_user(&client, &profile, &configuration, &endpoint, nullptr);
+        gateway_client_start_user(&client, &profile, &configuration, &endpoint);
     const bool owner_started = client.worker.thread && client.runtime && !profile.credential.data;
     GatewayUserSessionSnapshot snapshot{};
     const bool snapshot_ok = owner_started && gateway_client_snapshot_user_session(&client, &snapshot) &&

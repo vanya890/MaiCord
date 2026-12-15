@@ -62,7 +62,6 @@ ProgressiveVideoNext failed(ProgressiveVideoFetch& f) noexcept {
 ProgressiveVideoAccept reject(ProgressiveVideoFetch& f) noexcept {
     failed(f); return ProgressiveVideoAccept::failed;
 }
-// Installs the owner into a fresh fetch that starts probing.
 void adopt(ProgressiveVideoFetch* f, SegmentedVideoFetch* s, CdnHost host, bool audio) noexcept {
     progressive_video_fetch_release(f);
     f->segmented = s; f->host = host;
@@ -99,7 +98,7 @@ bool progressive_video_fetch_begin_hls(ProgressiveVideoFetch* f, Utf8View manife
     const bool youtube=live && embed_stream_location(CdnHost::youtube_playlist,manifest);
     const bool vimeo = !live && vimeo_location(manifest, true);
     const bool soundcloud = !live && audio && soundcloud_location(manifest, true);
-    if (!f || !(live ? now && live_location(youtube,manifest,true) : vimeo || soundcloud || twitch_vod_location(manifest, true)) ||
+    if (!(live ? now && live_location(youtube,manifest,true) : vimeo || soundcloud || twitch_vod_location(manifest, true)) ||
         hls_media_playlist(text, &parsed, live ? HlsPlaylistMode::sliding : vimeo || soundcloud ? HlsPlaylistMode::complete_uri : HlsPlaylistMode::complete) != HlsPlaylistError::none ||
         (live && !live_locations(parsed,youtube))) return false;
     u32 leaf = manifest.bytes; while (leaf && manifest.data[leaf - 1] != '/') --leaf;
@@ -131,7 +130,7 @@ bool progressive_video_fetch_begin_hls(ProgressiveVideoFetch* f, Utf8View manife
     return true;
 }
 bool progressive_video_fetch_begin_segments(ProgressiveVideoFetch* f, Utf8View manifest, const DashTrack& track, bool audio) noexcept {
-    if (!f || !steam_manifest_location(manifest) || !track.segment_count || track.segment_count > 8192 ||
+    if (!steam_manifest_location(manifest) || !track.segment_count || track.segment_count > 8192 ||
         !track.timescale || !track.segment_duration) return false;
     u32 leaf = manifest.bytes;
     while (leaf && manifest.data[leaf - 1] != '/') --leaf;
@@ -180,9 +179,8 @@ ProgressiveVideoNext segmented_video_next(ProgressiveVideoFetch* f, bool ahead, 
         return {{}, ProgressiveVideoStep::submit};
     }
     if (ahead && !s.store.pending && f->fragment.loaded && !f->fragment.preparing && !f->fragment.ended &&
-               f->fragment.segment.index + 1 < s.store.count) {
+               f->fragment.segment.index + 1 < s.store.count)
         mp4_segment_store_request(&s.store, f->fragment.segment.index + 1);
-    }
     if (!s.store.pending) return {};
     s.initialization = false; s.number = s.store.demand; s.serial = s.store.request_serial;
     const u32 bytes = f->kind == ProgressiveVideoKind::fragmented_audio ? 1024 * 1024 : 8 * 1024 * 1024;
@@ -191,12 +189,12 @@ ProgressiveVideoNext segmented_video_next(ProgressiveVideoFetch* f, bool ahead, 
 ProgressiveVideoAccept segmented_video_accept(ProgressiveVideoFetch* f, const CdnResponseResult& policy, ConstSlice<u8> body,u64 initial_clock) noexcept {
     auto& s = *f->segmented;
     if (s.refreshing) {
-        HlsMediaPlaylist next{}; HlsPlaylistAdvance update{}; u32 first{}, count{};
+        HlsMediaPlaylist next{}; bool moved{}; u32 first{}, count{};
         if (policy.disposition != CdnResponseDisposition::accept_body || policy.status_code != 200 || policy.body_bytes != body.count ||
             hls_media_playlist({reinterpret_cast<const char*>(body.data), body.count}, &next, HlsPlaylistMode::sliding) != HlsPlaylistError::none ||
             !live_locations(next,s.youtube)) return reject(*f);
-        const auto changed = hls_media_update(s.playlist, next, &update);
-        const u32 interval = update.changed ? next.target_seconds : maximum(1u, next.target_seconds / 2);
+        const auto changed = hls_media_update(s.playlist, next, &moved);
+        const u32 interval = moved ? next.target_seconds : maximum(1u, next.target_seconds / 2);
         s.refresh_at = deadline_after(s.requested_at, interval); s.refreshing = false;
         if (changed == HlsPlaylistError::stale && ++f->transport_failures < kProgressiveVideoMaximumTransportFailures)
             return ProgressiveVideoAccept::ignored;
@@ -248,14 +246,13 @@ void segmented_video_retire(ProgressiveVideoFetch* f) noexcept {
     for (auto& slot : s.store.slots) { slot.bytes = 0; reset_value(&slot.media); reserved_bytes_decommit(&slot.storage); }
 }
 void segmented_video_release(ProgressiveVideoFetch* f) noexcept {
-    if (!f || !f->segmented) return;
+    if (!f->segmented) return;
     mp4_fragment_source_release(&f->fragment); mp4_segment_store_release(&f->segmented->store);
     pages_release(f->segmented); f->segmented = nullptr;
 }
 Mp4DemuxError segmented_video_synchronize(ProgressiveVideoFetch* video, ProgressiveVideoFetch* audio) noexcept {
     using E = Mp4DemuxError;
-    if (!video || !video->segmented || !video->segmented->playlist.input.bytes) return E::none;
-    if (video->segmented->synchronized) return E::none;
+    if (!video->segmented || !video->segmented->playlist.input.bytes || video->segmented->synchronized) return E::none;
     if (!audio || !audio->segmented || !audio->segmented->playlist.input.bytes ||
         video->state != ProgressiveVideoFetchState::ready || audio->state != ProgressiveVideoFetchState::ready ||
         !mp4_fragment_source_valid(video->fragment) || !mp4_fragment_source_valid(audio->fragment)) return E::invalid_input;
@@ -310,4 +307,4 @@ Mp4DemuxError segmented_video_synchronize(ProgressiveVideoFetch* video, Progress
     video->segmented->synchronized = audio->segmented->synchronized = true;
     return E::none;
 }
-} // namespace maicord
+}

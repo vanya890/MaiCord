@@ -6,22 +6,8 @@ namespace maicord {
 struct UiRect;
 
 inline constexpr u32 kUiTransitionFrameMs = 16;
-
-// Borrowed host time, no timer or allocation. The value is always normalized.
-struct UiOpacityTransition {
-    u64 started_ms{};
-    float value{}, from{}, target{};
-    u32 duration_ms{};
-    bool active{};
-};
-
-void ui_opacity_transition_reset(UiOpacityTransition*, float value = 0) noexcept;
-bool ui_opacity_transition_tick(UiOpacityTransition*, float target, u64 now_ms, u32 duration_ms,
-                                bool reduced_motion, bool visible) noexcept;
-u64 ui_opacity_transition_next_wake(const UiOpacityTransition&, u64 now_ms, bool reduced_motion,
-                                    bool visible) noexcept;
-
-static_assert(sizeof(UiOpacityTransition) == 32);
+// The wake of a running animation: due at once in any clock, so the host draws it on the next display frame.
+inline constexpr u64 kUiNextFrame = 1;
 
 // Easing curves. Theme documents name the first five (client_theme_document.cpp); the rest are fixed presets.
 enum class UiMotionCurve : u8 {
@@ -83,6 +69,9 @@ inline constexpr UiMotionStyle kUiMotionHover{170, UiMotionCurve::css_ease};
 inline constexpr UiMotionStyle kUiMotionRowHover{200, UiMotionCurve::css_ease};
 // Height expansion of a collapsible section (folders, expanding rows): 200 ms CSS ease-out.
 inline constexpr UiMotionStyle kUiMotionExpand{200, UiMotionCurve::css_ease_out};
+// Stacked cards parting under the pointer (the official profile card stack: "transition: transform 200ms
+// ease-in-out"); smoothstep stands in for the CSS curve.
+inline constexpr UiMotionStyle kUiMotionCardStack{200, UiMotionCurve::ease_in_out};
 
 // Draw-time pose of a moving surface: multiply its opacity, scale it about its origin and translate it by (x, y)
 // DIPs. Poses change paint only, never layout.
@@ -91,18 +80,16 @@ struct UiMotionPose {
 };
 // The side of its anchor a surface opens on (a popout above its button is `top`).
 enum class UiMotionEdge : u8 { none, top, bottom, left, right };
-constexpr UiMotionPose ui_motion_fade(float value) noexcept {
-    return {value, 1, 0, 0};
-}
+constexpr UiMotionPose ui_motion_fade(float value) noexcept { return {value, 1, 0, 0}; }
 // Fades with value while growing from `from` (scale 1 under reduced motion: pass from = 1).
 constexpr UiMotionPose ui_motion_scale(float value, float from) noexcept {
     return {value, from + (1 - from) * value, 0, 0};
 }
-// Starts `distance` DIPs away from the anchor on `edge` (none: above, as the official popouts do) and slides to
-// rest; fades with value when `fade`.
-constexpr UiMotionPose ui_motion_slide(float value, UiMotionEdge edge, float distance, bool fade) noexcept {
-    const float away = (1 - value) * distance;
-    return {fade ? value : 1, 1, edge == UiMotionEdge::left ? -away : edge == UiMotionEdge::right ? away : 0,
+// Starts kUiMotionPopoutDistance DIPs away from the anchor on `edge` (none: above, as the official popouts do) and
+// slides to rest at full opacity.
+constexpr UiMotionPose ui_motion_slide(float value, UiMotionEdge edge) noexcept {
+    const float away = (1 - value) * kUiMotionPopoutDistance;
+    return {1, 1, edge == UiMotionEdge::left ? -away : edge == UiMotionEdge::right ? away : 0,
             edge == UiMotionEdge::bottom ? away : edge == UiMotionEdge::left || edge == UiMotionEdge::right ? 0 : -away};
 }
 // The edge of `anchor` that `surface` sits on: below, above, then beside it.
@@ -117,11 +104,11 @@ struct UiMotionScope {
 // A copied, normalized paint parameter. Hosts can map it to opacity, color or
 // translation without reflow. No timers, allocation or references to theme data.
 struct UiMotionTransition {
-    UiMotionScope scope{};
-    u64 started_ms{}, sampled_ms{};
-    float value{}, from{}, target{};
+    UiMotionScope scope;
+    u64 started_ms, sampled_ms;
+    float value, from, target;
     UiMotionStyle style{0, UiMotionCurve::linear};
-    bool active{};
+    bool active;
 };
 
 void ui_motion_transition_reset(UiMotionTransition*, const UiMotionScope&, float value = 0) noexcept;
@@ -132,7 +119,7 @@ void ui_motion_transition_cancel(UiMotionTransition*) noexcept;
 // Returns paint-value change, not whether a deadline was started or retired.
 bool ui_motion_transition_tick(UiMotionTransition*, const UiMotionScope&, float target, u64 now_ms,
                                const UiMotionStyle&, bool reduced_motion) noexcept;
-// Absolute deadline anchored to the last tick, never postponed by observation.
+// kUiNextFrame while the transition runs, else 0.
 u64 ui_motion_transition_next_wake(const UiMotionTransition&, UiMotionScope, bool reduced_motion) noexcept;
 
 static_assert(sizeof(UiMotionStyle) == 8);

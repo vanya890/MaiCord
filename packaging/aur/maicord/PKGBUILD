@@ -1,14 +1,17 @@
 # Maintainer: the MaiCord owner <https://github.com/maj113/MaiCord/issues>
 #
-# maicord: MaiCord built from source with Arch's clang, lld and llvm (23.1 today). The project's own builds use LLVM 24 of
-# maj113/llvm-pe; the build contract adds that toolchain's extra code generation options only when the compiler takes them,
-# so this package builds the same program without them, somewhat bigger. A new LLVM major can still break the build until
+# maicord: MaiCord built from source with Arch's clang, lld and llvm (23.1 today). The project's own builds use Zap, an
+# LLVM 24 fork (github.com/maj113/zap); the build tool adds that toolchain's extra code generation options only for
+# that release, so this package builds the same program without them, somewhat bigger. The build tool itself,
+# zap-build, comes from the pinned Zap release: a static program, so it runs on any glibc. A new LLVM major can still break the build until
 # the project follows, and maicord-bin is the package that keeps working. No shader toolchain is needed: the client's shaders are
 # hand-written GLSL that the build packs with python.
 #
-# Per release: set pkgver; `updpkgsums`, `makepkg --printsrcinfo > .SRCINFO`, push to the AUR repository.
+# Per release: set pkgver, and _zap to the tag of tools/llvm_toolchain.json; `updpkgsums`,
+# `makepkg --printsrcinfo > .SRCINFO`, push to the AUR repository.
 pkgname=maicord
-pkgver=0.8.3
+pkgver=0.9.0
+_zap=zap-2026.12.15
 pkgrel=1
 pkgdesc='A lightweight, native Discord client (unofficial), built from source'
 arch=('x86_64')
@@ -17,7 +20,7 @@ license=('MPL-2.0')
 # What the program cannot start without: the C library, OpenSSL for TLS, the Wayland client libraries, xkbcommon for the
 # keyboard, and the EGL/GLESv2 loader (libglvnd). Everything else it opens with dlopen only when it is there.
 depends=('glibc' 'openssl' 'wayland' 'libxkbcommon' 'libglvnd' 'hicolor-icon-theme')
-makedepends=('git' 'cmake' 'ninja' 'python' 'clang' 'lld' 'llvm' 'gcc')
+makedepends=('git' 'python' 'clang' 'lld' 'llvm')
 optdepends=(
     'mesa: OpenGL ES drivers for the GPU (llvmpipe without one); your GPU vendor'\''s driver works too'
     'libpulse: voice, notification and media audio (PulseAudio, or PipeWire with pipewire-pulse)'
@@ -31,9 +34,8 @@ optdepends=(
     'fontconfig: system fonts and the fallback for scripts the bundled fonts lack'
     'noto-fonts-emoji: colour emoji'
     'noto-fonts-cjk: Chinese, Japanese and Korean text'
-    'hunspell: spell checking'
+    'enchant: spell checking'
     'hunspell-en_us: English dictionary for spell checking (any Hunspell dictionary of your language)'
-    'enchant: spell checking through Enchant when Hunspell is not installed'
     'xdg-desktop-portal: file chooser, settings and global shortcut portals'
     'gnome-keyring: Secret Service to keep the sign-in key (KeePassXC and KWallet work too)'
 )
@@ -42,21 +44,23 @@ conflicts=('maicord-bin')
 # tables, its own headers): makepkg's compiler flags and stripping do not apply.
 options=('!buildflags' '!strip' '!debug' '!lto')
 
-source=("git+https://github.com/maj113/MaiCord.git#tag=v$pkgver")
-sha256sums=('SKIP')
+source=("git+https://github.com/maj113/MaiCord.git#tag=v$pkgver"
+        "https://github.com/maj113/zap/releases/download/$_zap/zap-x86_64-linux.tar.xz")
+noextract=('zap-x86_64-linux.tar.xz')
+sha256sums=('SKIP'
+            '54f63bda55e3067f28287aa2d062603cbe2c65240c87484bbd0dbe89df5eba38')
+
+prepare() {
+    # The pinned Zap release where tools/build.sh looks for it, so the script fetches nothing
+    mkdir -p "$srcdir/cache/$_zap"
+    tar -xJf zap-x86_64-linux.tar.xz -C "$srcdir/cache/$_zap"
+}
 
 build() {
     cd MaiCord
-    # The generated sources must be outside the source tree: the build directory is beside it.
-    cmake -S . -B "$srcdir/build" -G Ninja \
-        -DCMAKE_C_COMPILER=clang \
-        -DCMAKE_CXX_COMPILER=clang++ \
-        -DCMAKE_AR=/usr/bin/llvm-ar \
-        -DCMAKE_RANLIB=/usr/bin/llvm-ranlib \
-        -DCMAKE_BUILD_TYPE=Release \
-        -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
-        -DMAICORD_BUILD_TESTS=OFF
-    cmake --build "$srcdir/build" --target MaiCord
+    # Arch's LLVM in /usr/bin compiles; the build tool is the Zap release's zap-build from the cache that prepare() filled.
+    # The cache and the build directory are beside the source tree. The client carries the version of the tag (the checkout's git identity).
+    MAICORD_LLVM_BIN=/usr/bin MAICORD_TOOLCHAIN_CACHE="$srcdir/cache" MAICORD_LINUX_BUILD="$srcdir/build" sh tools/build.sh
 }
 
 package() {

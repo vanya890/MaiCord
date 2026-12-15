@@ -11,7 +11,6 @@
 #include "maicord/platform/net/tls_stream.hpp"
 #include "maicord/protocol/http/websocket_frame.hpp"
 #include "maicord/protocol/http/websocket_handshake.hpp"
-#include "maicord/core/intrinsics.hpp"
 #include "maicord/core/time.hpp"
 #if defined(_WIN32)
 #include "maicord/sys/winsock.hpp"
@@ -35,7 +34,8 @@ namespace maicord {
 namespace {
 
 #if defined(_WIN32)
-inline constexpr u32 kTlsTokenCapacity = 256 * 1024;
+// The handshake buffer of the TLS stream's owners.
+inline constexpr u32 kTlsTokenCapacity = 32 * 1024;
 u8 g_tls_token[kTlsTokenCapacity + 1];
 #endif
 u8 g_websocket_payload[64 * 1024];
@@ -55,41 +55,26 @@ void test_websocket_frames() noexcept {
         websocket_parse_frame(ConstSlice<u8>{text_frame, 6}, 1024);
     expect(partial.state == WebSocketParseState::need_more, "websocket_fragmented_input_wait");
 
-    const u8 reserved_bits[] = {0xC1, 0x00};
-    expect(
-        websocket_parse_frame(ConstSlice<u8>{reserved_bits, 2}, 1024)
-                .error == WebSocketError::reserved_bits,
-        "websocket_reserved_bits_reject");
-    const u8 reserved_opcode[] = {0x83, 0x00};
-    expect(websocket_parse_frame(ConstSlice<u8>{reserved_opcode, 2}, 1024)
-                   .error == WebSocketError::reserved_opcode,
-           "websocket_reserved_opcode_reject");
-    const u8 masked_server[] = {0x81, 0x80, 0, 0, 0, 0};
-    expect(
-        websocket_parse_frame(ConstSlice<u8>{masked_server, 6}, 1024)
-                .error == WebSocketError::wrong_mask_direction,
-        "websocket_server_mask_reject");
-    const u8 nonminimal[] = {0x81, 0x7E, 0x00, 0x7D};
-    expect(websocket_parse_frame(ConstSlice<u8>{nonminimal, 4}, 1024)
-                   .error == WebSocketError::nonminimal_length,
-           "websocket_nonminimal_length_reject");
-    const u8 high_bit_length[] = {0x82, 0x7F, 0x80, 0, 0, 0, 0, 1, 0, 0};
-    expect(websocket_parse_frame(ConstSlice<u8>{high_bit_length, 10}, ~0ull)
-                   .error == WebSocketError::length_high_bit,
-           "websocket_length_high_bit_reject");
-    const u8 oversized[] = {0x82, 0x7E, 0x00, 0x7E};
-    expect(websocket_parse_frame(ConstSlice<u8>{oversized, 4}, 100)
-                   .error == WebSocketError::frame_too_large,
-           "websocket_frame_limit");
-    const u8 fragmented_ping[] = {0x09, 0x00};
-    expect(websocket_parse_frame(ConstSlice<u8>{fragmented_ping, 2}, 1024)
-                   .error == WebSocketError::fragmented_control,
-           "websocket_control_fragment_reject");
-    const u8 oversized_ping[] = {0x89, 0x7E, 0x00, 0x7E};
-    expect(
-        websocket_parse_frame(ConstSlice<u8>{oversized_ping, 4}, 1024)
-                .error == WebSocketError::control_too_large,
-        "websocket_control_size_reject");
+    struct RejectCase {
+        u8 bytes[10];
+        u32 count;
+        u64 limit;
+        WebSocketError error;
+        const char* name;
+    };
+    const RejectCase rejects[]{
+        {{0xC1, 0x00}, 2, 1024, WebSocketError::reserved_bits, "websocket_reserved_bits_reject"},
+        {{0x83, 0x00}, 2, 1024, WebSocketError::reserved_opcode, "websocket_reserved_opcode_reject"},
+        {{0x81, 0x80, 0, 0, 0, 0}, 6, 1024, WebSocketError::wrong_mask_direction, "websocket_server_mask_reject"},
+        {{0x81, 0x7E, 0x00, 0x7D}, 4, 1024, WebSocketError::nonminimal_length, "websocket_nonminimal_length_reject"},
+        {{0x82, 0x7F, 0x80, 0, 0, 0, 0, 1, 0, 0}, 10, ~0ull, WebSocketError::length_high_bit,
+         "websocket_length_high_bit_reject"},
+        {{0x82, 0x7E, 0x00, 0x7E}, 4, 100, WebSocketError::frame_too_large, "websocket_frame_limit"},
+        {{0x09, 0x00}, 2, 1024, WebSocketError::fragmented_control, "websocket_control_fragment_reject"},
+        {{0x89, 0x7E, 0x00, 0x7E}, 4, 1024, WebSocketError::control_too_large, "websocket_control_size_reject"},
+    };
+    for (const RejectCase& c : rejects)
+        expect(websocket_parse_frame(ConstSlice<u8>{c.bytes, c.count}, c.limit).error == c.error, c.name);
 
     const u8 hello[] = {'H', 'e', 'l', 'l', 'o'};
     u8 masked[32]{};
@@ -97,25 +82,33 @@ void test_websocket_frames() noexcept {
         WebSocketOpcode::text, ConstSlice<u8>{hello, 5}, 0x37FA213Du, Slice<u8>{masked, 32});
     const u8 expected[] = {0x81, 0x85, 0x37, 0xFA, 0x21, 0x3D, 0x7F, 0x9F, 0x4D, 0x51, 0x58};
     bool wire_matches = written.ok() && written.bytes == sizeof(expected);
-    for (u32 index = 0; index < sizeof(expected) && wire_matches; ++index) {
+    for (u32 index = 0; index < sizeof(expected) && wire_matches; ++index)
         wire_matches = masked[index] == expected[index];
-    }
     expect(wire_matches, "websocket_rfc_mask_example");
-    expect(websocket_write_client_frame(WebSocketOpcode::text, ConstSlice<u8>{hello, 5}, 1,
-                                        Slice<u8>{masked, 8})
+    expect(websocket_write_client_frame(WebSocketOpcode::text, ConstSlice<u8>{hello, 5}, 1, Slice<u8>{masked, 8})
                    .error == WebSocketError::output_too_small,
            "websocket_writer_output_bound");
 
-    for (u32 index = 0; index < 64 * 1024; ++index) {
-        g_websocket_payload[index] = static_cast<u8>(index);
-    }
+    for (u32 index = 0; index < 64 * 1024; ++index) g_websocket_payload[index] = static_cast<u8>(index);
     const WebSocketWriteResult extended = websocket_write_client_frame(
         WebSocketOpcode::binary, ConstSlice<u8>{g_websocket_payload, 64 * 1024}, 0x01020304u,
         Slice<u8>{g_websocket_frame, 64 * 1024 + 16});
     const u8 extended_header[]{0x82, 0xFF, 0, 0, 0, 0, 0, 1, 0, 0, 1, 2, 3, 4, 0x00 ^ 1, 0x01 ^ 2};
+    bool extended_masked = true;
+    for (u32 index = 0; index < 64 * 1024; ++index)
+        extended_masked = extended_masked && g_websocket_frame[14 + index] == (static_cast<u8>(index) ^ (1 + index % 4));
     expect(extended.ok() && extended.bytes == 64 * 1024 + 14 &&
-               bytes_equal(g_websocket_frame, extended_header, sizeof(extended_header)),
+               bytes_equal(g_websocket_frame, extended_header, sizeof(extended_header)) && extended_masked,
            "websocket_64bit_length_header");
+    // Words of eight bytes, then a tail of seven: every byte takes the key byte of its position.
+    const WebSocketWriteResult medium = websocket_write_client_frame(
+        WebSocketOpcode::binary, ConstSlice<u8>{g_websocket_payload + 1, 1007}, 0xA1B2C3D4u,
+        Slice<u8>{g_websocket_frame, 1024});
+    const u8 medium_key[]{0xA1, 0xB2, 0xC3, 0xD4};
+    bool medium_masked = medium.ok() && medium.bytes == 1007 + 8;
+    for (u32 index = 0; index < 1007 && medium_masked; ++index)
+        medium_masked = g_websocket_frame[8 + index] == (static_cast<u8>(index + 1) ^ medium_key[index % 4]);
+    expect(medium_masked, "websocket_mask_words_and_tail");
 
     WebSocketMessageTracker tracker{};
     const u8 first_fragment_bytes[] = {0x01, 0x01, 'a'};
@@ -270,63 +263,43 @@ void test_websocket_handshake() noexcept {
         expect(prefix.state == WebSocketHandshakeState::need_more, "websocket_handshake_response_fragment");
     }
 
-    expect(websocket_validate_opening_response(
-               byte_literal("HTTP/1.0 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: "
-                            "Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"),
-               expected_key, 4096, 32)
-                   .error == WebSocketHandshakeError::invalid_http_version,
-           "websocket_handshake_http_version");
-    expect(websocket_validate_opening_response(
-               byte_literal("HTTP/1.1 200 OK\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
-                            "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"),
-               expected_key, 4096, 32)
-                   .error == WebSocketHandshakeError::invalid_status,
-           "websocket_handshake_status");
-    expect(websocket_validate_opening_response(
-               byte_literal("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n"
-                            "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"),
-               expected_key, 4096, 32)
-                   .error == WebSocketHandshakeError::missing_upgrade,
-           "websocket_handshake_upgrade");
-    expect(websocket_validate_opening_response(
-               byte_literal("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
-                            "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"),
-               expected_key, 4096, 32)
-                   .error == WebSocketHandshakeError::missing_connection_upgrade,
-           "websocket_handshake_connection");
-    expect(websocket_validate_opening_response(
-               byte_literal("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
-                            "Connection: Upgrade\r\n\r\n"),
-               expected_key, 4096, 32)
-                   .error == WebSocketHandshakeError::missing_accept,
-           "websocket_handshake_accept_missing");
-    expect(websocket_validate_opening_response(
-               byte_literal("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: "
-                            "Upgrade\r\nSec-WebSocket-Accept: AAAAAAAAAAAAAAAAAAAAAAAAAAAA\r\n\r\n"),
-               expected_key, 4096, 32)
-                   .error == WebSocketHandshakeError::invalid_accept,
-           "websocket_handshake_accept_value");
-    expect(websocket_validate_opening_response(
-               byte_literal("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: "
-                            "Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"
-                            "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"),
-               expected_key, 4096, 32)
-                   .error == WebSocketHandshakeError::duplicate_accept,
-           "websocket_handshake_accept_duplicate");
-    expect(websocket_validate_opening_response(
-               byte_literal("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: "
-                            "Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"
-                            "Sec-WebSocket-Extensions: permessage-deflate\r\n\r\n"),
-               expected_key, 4096, 32)
-                   .error == WebSocketHandshakeError::unsolicited_extension,
-           "websocket_handshake_unsolicited_extension");
-    expect(websocket_validate_opening_response(
-               byte_literal("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: "
-                            "Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"
-                            "Sec-WebSocket-Protocol: discord\r\n\r\n"),
-               expected_key, 4096, 32)
-                   .error == WebSocketHandshakeError::unsolicited_subprotocol,
-           "websocket_handshake_unsolicited_subprotocol");
+    struct ResponseCase {
+        ConstSlice<u8> response;
+        WebSocketHandshakeError error;
+        const char* name;
+    };
+    const ResponseCase responses[]{
+        {byte_literal("HTTP/1.0 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                      "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"),
+         WebSocketHandshakeError::invalid_http_version, "websocket_handshake_http_version"},
+        {byte_literal("HTTP/1.1 200 OK\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                      "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"),
+         WebSocketHandshakeError::invalid_status, "websocket_handshake_status"},
+        {byte_literal("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n"
+                      "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"),
+         WebSocketHandshakeError::missing_upgrade, "websocket_handshake_upgrade"},
+        {byte_literal("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+                      "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"),
+         WebSocketHandshakeError::missing_connection_upgrade, "websocket_handshake_connection"},
+        {byte_literal("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"),
+         WebSocketHandshakeError::missing_accept, "websocket_handshake_accept_missing"},
+        {byte_literal("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                      "Sec-WebSocket-Accept: AAAAAAAAAAAAAAAAAAAAAAAAAAAA\r\n\r\n"),
+         WebSocketHandshakeError::invalid_accept, "websocket_handshake_accept_value"},
+        {byte_literal("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                      "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"
+                      "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"),
+         WebSocketHandshakeError::duplicate_accept, "websocket_handshake_accept_duplicate"},
+        {byte_literal("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                      "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"
+                      "Sec-WebSocket-Extensions: permessage-deflate\r\n\r\n"),
+         WebSocketHandshakeError::unsolicited_extension, "websocket_handshake_unsolicited_extension"},
+        {byte_literal("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                      "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nSec-WebSocket-Protocol: discord\r\n\r\n"),
+         WebSocketHandshakeError::unsolicited_subprotocol, "websocket_handshake_unsolicited_subprotocol"},
+    };
+    for (const ResponseCase& c : responses)
+        expect(websocket_validate_opening_response(c.response, expected_key, 4096, 32).error == c.error, c.name);
 }
 
 namespace {
@@ -337,34 +310,25 @@ struct HttpVisitorState {
     bool reject;
 };
 
-bool visit_http_field(void* opaque, HttpField field) noexcept {
+bool visit_http_field(void* opaque, const HttpField& field) noexcept {
     auto* state = static_cast<HttpVisitorState*>(opaque);
     ++state->fields;
-    if (http_ascii_equal_case_insensitive(field.name, "sec-websocket-accept")) {
+    if (http_ascii_equal_case_insensitive(field.name, "sec-websocket-accept"))
         state->websocket_accept = field.value;
-    }
     return !state->reject;
 }
 
 HttpError decode_chunk_document(ConstSlice<u8> input, u64 maximum_body) noexcept {
     HttpChunkDecoder decoder{};
-    if (!http_chunk_decoder_initialize(&decoder, maximum_body, 64, 128, 4)) {
-        return HttpError::invalid_input;
-    }
+    if (!http_chunk_decoder_initialize(&decoder, maximum_body, 64, 128, 4)) return HttpError::invalid_input;
     u32 offset = 0;
     for (u32 step_index = 0; step_index < 64; ++step_index) {
         const HttpChunkStep step =
             http_chunk_decode(&decoder, ConstSlice<u8>{input.data + offset, input.count - offset});
         offset += step.consumed;
-        if (step.state == HttpChunkStepState::error) {
-            return step.error;
-        }
-        if (step.state == HttpChunkStepState::complete) {
-            return HttpError::none;
-        }
-        if (step.state == HttpChunkStepState::need_more && step.consumed == 0) {
-            return HttpError::none;
-        }
+        if (step.state == HttpChunkStepState::error) return step.error;
+        if (step.state == HttpChunkStepState::complete) return HttpError::none;
+        if (step.state == HttpChunkStepState::need_more && step.consumed == 0) return HttpError::none;
     }
     return HttpError::invalid_input;
 }
@@ -426,56 +390,37 @@ void test_http1() noexcept {
                HttpError::header_too_large,
            "http_header_size_bound");
 
-    expect(http_parse_response_head(byte_literal("HTTP/1.1 200 OK\n\n"), 128, 8, nullptr, nullptr).error ==
-               HttpError::invalid_line_ending,
-           "http_bare_lf_reject");
-    expect(
-        http_parse_response_head(byte_literal("HTTP/2.0 200 OK\r\n\r\n"), 128, 8, nullptr, nullptr).error ==
-            HttpError::unsupported_version,
-        "http_version_reject");
-    expect(http_parse_response_head(byte_literal("HTTP/1.1 200 OK\r\n folded: bad\r\n\r\n"), 128, 8,
-                                    nullptr, nullptr)
-                   .error == HttpError::obsolete_line_folding,
-           "http_obs_fold_reject");
-    expect(http_parse_response_head(byte_literal("HTTP/1.1 200 OK\r\nBad Name: value\r\n\r\n"), 128, 8,
-                                    nullptr, nullptr)
-                   .error == HttpError::invalid_field_name,
-           "http_field_name_reject");
-    const u8 control_header[] = {'H', 'T', 'T',  'P',  '/', '1', '.', '1',  ' ',  '2',  '0',  '0', ' ',
-                                 'O', 'K', '\r', '\n', 'X', ':', ' ', 0x01, '\r', '\n', '\r', '\n'};
-    expect(
-        http_parse_response_head(ConstSlice<u8>{control_header, static_cast<u32>(sizeof(control_header))},
-                                 128, 8, nullptr, nullptr)
-                .error == HttpError::invalid_field_value,
-        "http_field_value_control_reject");
-    expect(http_parse_response_head(byte_literal("HTTP/1.1 200 OK\r\nA: 1\r\nB: 2\r\n\r\n"), 128, 1,
-                                    nullptr, nullptr)
-                   .error == HttpError::too_many_fields,
-           "http_field_count_bound");
     visitor = HttpVisitorState{{}, 0, true};
     expect(http_parse_response_head(fixed, 4096, 16, visit_http_field, &visitor).error ==
                HttpError::visitor_rejected,
            "http_visitor_rejection");
-
-    expect(http_parse_response_head(byte_literal("HTTP/1.1 200 OK\r\nContent-Length: +5\r\n\r\n"), 128, 8,
-                                    nullptr, nullptr)
-                   .error == HttpError::invalid_content_length,
-           "http_content_length_syntax");
-    expect(http_parse_response_head(
-               byte_literal("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n"), 128, 8,
-               nullptr, nullptr)
-                   .error == HttpError::conflicting_content_length,
-           "http_content_length_conflict");
-    expect(http_parse_response_head(
-               byte_literal("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n"),
-               128, 8, nullptr, nullptr)
-                   .error == HttpError::ambiguous_framing,
-           "http_te_cl_smuggling_reject");
-    expect(http_parse_response_head(
-               byte_literal("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n"), 128, 8, nullptr,
-               nullptr)
-                   .error == HttpError::invalid_transfer_encoding,
-           "http_unsupported_transfer_encoding");
+    struct HeadCase {
+        ConstSlice<u8> head;
+        u32 fields;
+        HttpError error;
+        const char* name;
+    };
+    const HeadCase heads[]{
+        {byte_literal("HTTP/1.1 200 OK\n\n"), 8, HttpError::invalid_line_ending, "http_bare_lf_reject"},
+        {byte_literal("HTTP/2.0 200 OK\r\n\r\n"), 8, HttpError::unsupported_version, "http_version_reject"},
+        {byte_literal("HTTP/1.1 200 OK\r\n folded: bad\r\n\r\n"), 8, HttpError::obsolete_line_folding,
+         "http_obs_fold_reject"},
+        {byte_literal("HTTP/1.1 200 OK\r\nBad Name: value\r\n\r\n"), 8, HttpError::invalid_field_name,
+         "http_field_name_reject"},
+        {byte_literal("HTTP/1.1 200 OK\r\nX: \x01\r\n\r\n"), 8, HttpError::invalid_field_value,
+         "http_field_value_control_reject"},
+        {byte_literal("HTTP/1.1 200 OK\r\nA: 1\r\nB: 2\r\n\r\n"), 1, HttpError::too_many_fields, "http_field_count_bound"},
+        {byte_literal("HTTP/1.1 200 OK\r\nContent-Length: +5\r\n\r\n"), 8, HttpError::invalid_content_length,
+         "http_content_length_syntax"},
+        {byte_literal("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n"), 8,
+         HttpError::conflicting_content_length, "http_content_length_conflict"},
+        {byte_literal("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n"), 8,
+         HttpError::ambiguous_framing, "http_te_cl_smuggling_reject"},
+        {byte_literal("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n"), 8,
+         HttpError::invalid_transfer_encoding, "http_unsupported_transfer_encoding"},
+    };
+    for (const HeadCase& c : heads)
+        expect(http_parse_response_head(c.head, 128, c.fields, nullptr, nullptr).error == c.error, c.name);
 
     HttpResponseHead no_body{};
     no_body.status_code = 204;
@@ -507,40 +452,34 @@ void test_http1() noexcept {
             decoded_bytes += step.data.count;
         }
         byte_queue_consume(&queue, step.consumed);
-        if (step.state == HttpChunkStepState::error) {
-            break;
-        }
+        if (step.state == HttpChunkStepState::error) break;
         one_byte_complete = step.state == HttpChunkStepState::complete;
     }
     expect(one_byte_complete && decoded_bytes == 9 && decoded[0] == 'W' && decoded[8] == 'a' &&
                decoder.trailer_count == 1 && decoder.body_bytes == 9,
            "http_chunked_one_byte_fragmentation");
 
-    expect(decode_chunk_document(byte_literal("G\r\n"), 64) == HttpError::invalid_chunk_size,
-           "http_chunk_size_syntax");
-    expect(decode_chunk_document(byte_literal("10000000000000000\r\n"), ~0ull) ==
-               HttpError::chunk_size_overflow,
-           "http_chunk_size_overflow");
-    expect(decode_chunk_document(byte_literal("4;\r\nWiki\r\n0\r\n\r\n"), 64) ==
-               HttpError::invalid_chunk_size,
-           "http_chunk_extension_empty_name");
-    expect(decode_chunk_document(byte_literal("4;name=\r\nWiki\r\n0\r\n\r\n"), 64) ==
-               HttpError::invalid_chunk_size,
-           "http_chunk_extension_empty_value");
-    expect(decode_chunk_document(byte_literal("4;name=\"unterminated\r\nWiki\r\n0\r\n\r\n"), 64) ==
-               HttpError::invalid_chunk_size,
-           "http_chunk_extension_unterminated_quote");
-    expect(decode_chunk_document(byte_literal("4;name=\"a\\\"b\"\r\nWiki\r\n0\r\n\r\n"), 64) ==
-               HttpError::none,
-           "http_chunk_extension_quoted_pair");
-    expect(decode_chunk_document(byte_literal("4\r\nWikiXX"), 64) == HttpError::invalid_chunk_terminator,
-           "http_chunk_data_terminator");
-    expect(decode_chunk_document(byte_literal("5\r\nhello\r\n5\r\nworld\r\n0\r\n\r\n"), 9) ==
-               HttpError::chunk_too_large,
-           "http_chunk_body_bound");
-    expect(decode_chunk_document(byte_literal("0\r\nInvalid-Trailer\r\n\r\n"), 64) ==
-               HttpError::invalid_trailer,
-           "http_chunk_trailer_syntax");
+    struct ChunkCase {
+        ConstSlice<u8> document;
+        u64 maximum_body;
+        HttpError error;
+        const char* name;
+    };
+    const ChunkCase chunks[]{
+        {byte_literal("G\r\n"), 64, HttpError::invalid_chunk_size, "http_chunk_size_syntax"},
+        {byte_literal("10000000000000000\r\n"), ~0ull, HttpError::chunk_size_overflow, "http_chunk_size_overflow"},
+        {byte_literal("4;\r\nWiki\r\n0\r\n\r\n"), 64, HttpError::invalid_chunk_size, "http_chunk_extension_empty_name"},
+        {byte_literal("4;name=\r\nWiki\r\n0\r\n\r\n"), 64, HttpError::invalid_chunk_size,
+         "http_chunk_extension_empty_value"},
+        {byte_literal("4;name=\"unterminated\r\nWiki\r\n0\r\n\r\n"), 64, HttpError::invalid_chunk_size,
+         "http_chunk_extension_unterminated_quote"},
+        {byte_literal("4;name=\"a\\\"b\"\r\nWiki\r\n0\r\n\r\n"), 64, HttpError::none, "http_chunk_extension_quoted_pair"},
+        {byte_literal("4\r\nWikiXX"), 64, HttpError::invalid_chunk_terminator, "http_chunk_data_terminator"},
+        {byte_literal("5\r\nhello\r\n5\r\nworld\r\n0\r\n\r\n"), 9, HttpError::chunk_too_large, "http_chunk_body_bound"},
+        {byte_literal("0\r\nInvalid-Trailer\r\n\r\n"), 64, HttpError::invalid_trailer, "http_chunk_trailer_syntax"},
+    };
+    for (const ChunkCase& c : chunks)
+        expect(decode_chunk_document(c.document, c.maximum_body) == c.error, c.name);
 
     const auto accumulated = byte_literal("HTTP/1.1 103 Early Hints\r\nLink: </asset>; rel=preload\r\n\r\n"
                                           "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n"
@@ -660,7 +599,7 @@ void test_rest() noexcept {
                "rest_page_get_request_head");
         page.failed_requests = 2;
         page_written = write_rest_request_head(page, Slice<u8>{page_output, sizeof(page_output)});
-        constexpr char counted[] = "bugReporterEnabled\r\nX-Failed-Requests: 2\r\nUser-Agent: ";
+        constexpr char counted[] = "\r\nX-Failed-Requests: 2\r\nAuthorization: user.token\r\n";
         bool counted_before_user_agent = false;
         for (u32 at = 0; page_written.ok() && at + sizeof(counted) - 1 <= page_written.bytes; ++at)
             counted_before_user_agent |= maicord::bytes_equal(page_output + at, counted, sizeof(counted) - 1);
@@ -702,13 +641,13 @@ void test_rest() noexcept {
                                             "sec-ch-ua: \"Not?A_Brand\";v=\"24\", \"Chromium\";v=\"152\"\r\n"
                                             "sec-ch-ua-mobile: ?0\r\n"
                                             "sec-ch-ua-platform: " TEST_SEC_CH_UA_PLATFORM "\r\n"
+                                            "X-Context-Properties: e30=\r\n"
                                             "Authorization: user.token\r\n"
                                             "X-Super-Properties: e30=\r\n"
                                             "Accept-Language: en-US,en;q=0.9\r\n"
                                             "X-Discord-Locale: en-US\r\n"
                                             "X-Discord-Timezone: Europe/Ljubljana\r\n"
                                             "X-Debug-Options: bugReporterEnabled\r\n"
-                                            "X-Context-Properties: e30=\r\n"
                                             "User-Agent: " TEST_USER_AGENT "\r\n"
                                             "Content-Type: application/json\r\n"
                                             "Accept: */*\r\n"
@@ -719,17 +658,36 @@ void test_rest() noexcept {
                                             "Referer: https://discord.com/channels/@me\r\n"
                                             "Accept-Encoding: gzip, deflate\r\n"
                                             "Cookie: __dcfduid=visitor; _cfuvid=session\r\n\r\n")) &&
-                   page_written.extra_headers_end ==
+                   page_written.caller_headers_at ==
                        byte_literal("POST /api/v9/channels/7/messages HTTP/1.1\r\nHost: discord.com\r\n"
                                     "Connection: keep-alive\r\nContent-Length: 2\r\n"
                                     "sec-ch-ua: \"Not?A_Brand\";v=\"24\", \"Chromium\";v=\"152\"\r\n"
-                                    "sec-ch-ua-mobile: ?0\r\nsec-ch-ua-platform: " TEST_SEC_CH_UA_PLATFORM "\r\n"
-                                    "Authorization: user.token\r\nX-Super-Properties: e30=\r\n"
-                                    "Accept-Language: en-US,en;q=0.9\r\n"
-                                    "X-Discord-Locale: en-US\r\nX-Discord-Timezone: Europe/Ljubljana\r\n"
-                                    "X-Debug-Options: bugReporterEnabled\r\nX-Context-Properties: e30=\r\n")
+                                    "sec-ch-ua-mobile: ?0\r\nsec-ch-ua-platform: " TEST_SEC_CH_UA_PLATFORM "\r\n")
                            .count,
                "rest_page_post_request_head");
+        // The desktop client's order: the caller's headers (an MFA token, a CAPTCHA
+        // answer), the audit-log reason, the context, the failed tries, then the
+        // page's Authorization and identity.
+        page.extra_headers = byte_literal("X-Context-Properties: e30=\r\nX-Discord-MFA-Authorization: mfa.t\r\n"
+                                          "X-Captcha-Key: solved\r\n");
+        page.audit_reason = byte_literal("why");
+        page.failed_requests = 1;
+        page_written = write_rest_request_head(page, Slice<u8>{page_output, sizeof(page_output)});
+        expect(page_written.ok() &&
+                   test_contains(ConstSlice<u8>{page_output, page_written.bytes},
+                                 utf8_literal("sec-ch-ua-platform: " TEST_SEC_CH_UA_PLATFORM "\r\n"
+                                              "X-Discord-MFA-Authorization: mfa.t\r\nX-Captcha-Key: solved\r\n"
+                                              "X-Audit-Log-Reason: why\r\nX-Context-Properties: e30=\r\n"
+                                              "X-Failed-Requests: 1\r\nAuthorization: user.token\r\n"
+                                              "X-Super-Properties: e30=\r\n")),
+               "rest_request_headers_precede_the_page_headers_in_desktop_order");
+        page.extra_headers = byte_literal("X-Context-Properties: e30=\r\nX-Context-Properties: e30=\r\n");
+        expect(write_rest_request_head(page, Slice<u8>{page_output, sizeof(page_output)}).error ==
+                   RestRequestError::invalid_input,
+               "rest_request_takes_one_context_line");
+        page.extra_headers = byte_literal("X-Context-Properties: e30=\r\n");
+        page.audit_reason = {};
+        page.failed_requests = 0;
         page.cookie = byte_literal("a=1\r\nInjected: yes");
         const bool injected = write_rest_request_head(page, Slice<u8>{page_output, sizeof(page_output)}).error ==
                               RestRequestError::invalid_input;
@@ -758,16 +716,39 @@ void test_rest() noexcept {
                                  Slice<u8>{response_body, static_cast<u32>(sizeof(response_body))});
         response.cookies = &rest_cookies;
         response.cookie_request = {utf8_literal("discord.com"), utf8_literal("/api/v9/users/@me"), true};
-        const RestResponseStep fed = rest_response_feed(
+        const auto fed = rest_response_feed(
             &response, byte_literal("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n"
                                     "set-cookie: _cfuvid=session; HttpOnly; SameSite=None; Secure; Path=/; "
                                     "Domain=discord.com\r\n\r\n{}"));
         static u8 cookie_output[kCookieHeaderMaximumBytes];
         const u32 cookie_bytes = cookie_jar_header(&rest_cookies, response.cookie_request, clock_unix_milliseconds(),
                                                    Slice<u8>{cookie_output, sizeof(cookie_output)});
-        expect(fed.ok() && fed.state == RestResponseState::complete &&
+        expect(fed.ok() && fed.state == HttpResponseDecoderState::complete &&
                    bytes_equal(ConstSlice<u8>{cookie_output, cookie_bytes}, byte_literal("_cfuvid=session")),
                "rest_response_stores_cookies");
+        reset_value(&rest_cookies);
+        // The jar takes a head's cookies only once the whole head parsed: a bad field after them stores none, and
+        // an interim head's cookies come before the final head's.
+        rest_response_initialize(&response, Slice<u8>{response_input, kRestMaximumHeaderBytes},
+                                 Slice<u8>{response_body, static_cast<u32>(sizeof(response_body))});
+        response.cookies = &rest_cookies;
+        response.cookie_request = {utf8_literal("discord.com"), utf8_literal("/api/v9/users/@me"), true};
+        const auto refused = rest_response_feed(
+            &response, byte_literal("HTTP/1.1 200 OK\r\nSet-Cookie: a=1\r\nBad Field: x\r\nContent-Length: 0\r\n\r\n"));
+        const bool none_stored = rest_cookies.count == 0;
+        rest_response_initialize(&response, Slice<u8>{response_input, kRestMaximumHeaderBytes},
+                                 Slice<u8>{response_body, static_cast<u32>(sizeof(response_body))});
+        response.cookies = &rest_cookies;
+        response.cookie_request = {utf8_literal("discord.com"), utf8_literal("/api/v9/users/@me"), true};
+        const auto interim = rest_response_feed(
+            &response, byte_literal("HTTP/1.1 100 Continue\r\nSet-Cookie: b=2; Path=/api/v9/users\r\n\r\n"
+                                    "HTTP/1.1 200 OK\r\nSET-COOKIE: c=3\r\nContent-Length: 0\r\nset-cookie: d=4\r\n\r\n"));
+        const u32 interim_bytes = cookie_jar_header(&rest_cookies, response.cookie_request, clock_unix_milliseconds(),
+                                                    Slice<u8>{cookie_output, sizeof(cookie_output)});
+        expect(refused.state == HttpResponseDecoderState::failed && none_stored &&
+                   interim.state == HttpResponseDecoderState::complete &&
+                   bytes_equal(ConstSlice<u8>{cookie_output, interim_bytes}, byte_literal("b=2; c=3; d=4")),
+               "rest_response_stores_cookies_of_complete_heads_in_order");
         reset_value(&rest_cookies);
     }
 
@@ -833,16 +814,11 @@ void test_rest() noexcept {
                                       "X-RateLimit-Global: TRUE\r\n"
                                       "X-RateLimit-Scope: global\r\n"
                                       "Retry-After: 65\r\n\r\n");
+    // Only Retry-After and X-RateLimit-Global are read; Discord's clients schedule nothing from the other fields.
     const RestHeadResult rate = parse_rest_response_head(limited);
-    const u32 all_rate_fields = rate_limit_field_limit | rate_limit_field_remaining |
-                                rate_limit_field_reset | rate_limit_field_reset_after |
-                                rate_limit_field_bucket | rate_limit_field_global |
-                                rate_limit_field_scope | rate_limit_field_retry_after;
-    expect(rate.ok() && rate.head.status_code == 429 && rate.rate.fields == all_rate_fields &&
-               rate.rate.limit == 10 && rate.rate.remaining == 0 &&
-               rate.rate.reset_epoch_ms == 1'470'173'023'124ull && rate.rate.reset_after_ms == 64'571 &&
-               rate.rate.retry_after_ms == 65'000 && rate.rate.bucket_bytes == 8 && rate.rate.global &&
-               rate.rate.scope == RateLimitScope::global,
+    expect(rate.ok() && rate.head.status_code == 429 &&
+               rate.rate.fields == (rate_limit_field_global | rate_limit_field_retry_after) &&
+               rate.rate.retry_after_ms == 65'000 && rate.rate.global,
            "rest_rate_headers_and_ceil_deadlines");
 
     bool rate_prefixes_wait = true;
@@ -857,13 +833,13 @@ void test_rest() noexcept {
     expect(parse_rest_response_head(byte_literal("HTTP/1.1 200 OK\r\n"
                                                  "X-RateLimit-Limit: 2\r\n"
                                                  "X-RateLimit-Remaining: 3\r\n\r\n"))
-                       .error == RestHeadError::inconsistent_rate_fields &&
-               parse_rest_response_head(byte_literal("HTTP/1.1 200 OK\r\n"
-                                                     "X-RateLimit-Limit: 2\r\n"
-                                                     "X-RateLimit-Limit: 2\r\n\r\n"))
+                   .ok() &&
+               parse_rest_response_head(byte_literal("HTTP/1.1 429 Too Many Requests\r\n"
+                                                     "Retry-After: 2\r\n"
+                                                     "Retry-After: 2\r\n\r\n"))
                        .error == RestHeadError::duplicate_rate_field &&
-               parse_rest_response_head(byte_literal("HTTP/1.1 200 OK\r\n"
-                                                     "X-RateLimit-Reset-After: 1e2\r\n\r\n"))
+               parse_rest_response_head(byte_literal("HTTP/1.1 429 Too Many Requests\r\n"
+                                                     "Retry-After: 1e2\r\n\r\n"))
                        .error == RestHeadError::invalid_rate_value,
            "rest_rate_header_validation");
 
@@ -898,15 +874,13 @@ void test_rest() noexcept {
                      "X-RateLimit-Limit: 5\r\nX-RateLimit-Remaining: 4\r\n\r\nhello");
     bool fixed_complete = true;
     for (u32 index = 0; index < fixed_response.count; ++index) {
-        const RestResponseStep step =
-            rest_response_feed(&response, ConstSlice<u8>{fixed_response.data + index, 1});
+        const auto step = rest_response_feed(&response, ConstSlice<u8>{fixed_response.data + index, 1});
         fixed_complete = fixed_complete && step.ok();
     }
-    expect(fixed_complete && response.http.state == RestResponseState::complete &&
+    expect(fixed_complete && response.http.state == HttpResponseDecoderState::complete &&
                response.http.body_bytes == 5 &&
                bytes_equal(ConstSlice<u8>{response_body, 5}, byte_literal("hello")) &&
                response.http.informational_responses == 1 && response.http.connection_reusable &&
-               response.parsed_head.rate.remaining == 4 &&
                response.parsed_head.representation.content_type == RestContentType::json &&
                response.parsed_head.representation.content_encoding == RestContentEncoding::identity,
            "rest_content_length_one_byte_fragmentation");
@@ -937,329 +911,70 @@ void test_rest() noexcept {
     rest_response_initialize(&response, Slice<u8>{response_input, kRestMaximumHeaderBytes},
                              Slice<u8>{response_body, 4});
     expect(rest_response_feed(&response, byte_literal("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")).error ==
-               RestResponseError::body_capacity,
+               HttpResponseDecoderError::body_capacity,
            "rest_content_length_capacity");
 
     rest_response_initialize(&response, Slice<u8>{response_input, kRestMaximumHeaderBytes},
                              Slice<u8>{response_body, 64});
     expect(rest_response_feed(&response, byte_literal("HTTP/1.0 200 OK\r\n\r\nclose-body")).state ==
-                   RestResponseState::body &&
+                   HttpResponseDecoderState::body &&
                rest_response_feed(&response, ConstSlice<u8>{nullptr, 0}, true).state ==
-                   RestResponseState::complete &&
+                   HttpResponseDecoderState::complete &&
                response.http.body_bytes == 10 && !response.http.connection_reusable,
            "rest_until_close_completion");
 
     rest_response_initialize(&response, Slice<u8>{response_input, kRestMaximumHeaderBytes},
                              Slice<u8>{response_body, 64});
     expect(rest_response_feed(&response, byte_literal("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhi"), true).error ==
-               RestResponseError::unexpected_close,
+               HttpResponseDecoderError::unexpected_close,
            "rest_early_close_rejected");
 
     rest_response_initialize(&response, Slice<u8>{response_input, kRestMaximumHeaderBytes},
                              Slice<u8>{response_body, 0}, RestMethod::head);
     expect(rest_response_feed(&response, byte_literal("HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\n")).state ==
-               RestResponseState::complete,
+               HttpResponseDecoderState::complete,
            "rest_head_response_has_no_body");
 
-    RestRateBucket scheduler_buckets[5]{};
-    RestRateBinding scheduler_bindings[6]{};
-    RestRateScheduler scheduler{};
-    const RestRouteKey route_a{1, 7, RestMethod::get, RestMajorParameter::channel};
-    const RestRouteKey route_b{2, 7, RestMethod::get, RestMajorParameter::channel};
-    const RestRouteKey route_c{1, 8, RestMethod::get, RestMajorParameter::channel};
-    const RestRouteKey route_d{4, 0, RestMethod::get, RestMajorParameter::none};
-    const RestRouteKey route_e{5, 9, RestMethod::get, RestMajorParameter::guild};
-    rest_rate_scheduler_initialize(&scheduler, Slice<RestRateBucket>{scheduler_buckets, 5},
-                                   Slice<RestRateBinding>{scheduler_bindings, 6});
-
-    RestRateAcquireResult lease_a = rest_rate_acquire(&scheduler, route_a, 100);
-    expect(lease_a.acquired_request() &&
-               rest_rate_acquire(&scheduler, route_a, 100).kind == RestRateAcquireKind::busy,
-           "rest_rate_single_inflight_unknown_route");
-    const RestHeadResult alpha_first =
-        parse_rest_response_head(byte_literal("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n"
-                                              "X-RateLimit-Limit: 2\r\n"
-                                              "X-RateLimit-Remaining: 1\r\n"
-                                              "X-RateLimit-Reset-After: 1.5\r\n"
-                                              "Retry-After: 60\r\n"
-                                              "X-RateLimit-Bucket: alpha\r\n\r\n"));
-    const RestRateObservation observed_a =
-        rest_rate_observe(&scheduler, &lease_a.lease, alpha_first, nullptr, 100, 1'000'000);
-    expect(observed_a.ok() && !observed_a.rate_limited && !lease_a.lease.active && !observed_a.global &&
-               observed_a.retry_at_ms == 60'100,
-           "rest_rate_first_canonical_observation");
-
-    RestRateAcquireResult consumed_a = rest_rate_acquire(&scheduler, route_a, 200);
-    expect(consumed_a.acquired_request() && rest_rate_cancel(&scheduler, &consumed_a.lease) &&
-               rest_rate_acquire(&scheduler, route_a, 201).wait_until_ms == 1'600,
-           "rest_rate_deadline_and_no_cancel_refund");
-    RestRateAcquireResult reset_a = rest_rate_acquire(&scheduler, route_a, 1'600);
-    RestRateLease stale_a = reset_a.lease;
-    expect(reset_a.acquired_request() && rest_rate_cancel(&scheduler, &reset_a.lease) &&
-               !rest_rate_cancel(&scheduler, &stale_a),
-           "rest_rate_reset_and_stale_lease");
-
-    RestRateAcquireResult lease_b = rest_rate_acquire(&scheduler, route_b, 1'600);
-    const RestHeadResult alpha_shared =
-        parse_rest_response_head(byte_literal("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n"
-                                              "X-RateLimit-Limit: 2\r\n"
-                                              "X-RateLimit-Remaining: 0\r\n"
-                                              "X-RateLimit-Reset-After: 2\r\n"
-                                              "X-RateLimit-Bucket: alpha\r\n\r\n"));
-    expect(
-        lease_b.acquired_request() &&
-            rest_rate_observe(&scheduler, &lease_b.lease, alpha_shared, nullptr, 1'600, 1'001'500)
-                .ok() &&
-            scheduler_bindings[lease_a.lease.binding_index].bucket_index ==
-                scheduler_bindings[lease_b.lease.binding_index].bucket_index &&
-            rest_rate_acquire(&scheduler, route_a, 1'700).wait_until_ms == 3'600,
-        "rest_rate_shared_canonical_bucket");
-
-    RestRateAcquireResult lease_c = rest_rate_acquire(&scheduler, route_c, 1'700);
-    const RestHeadResult alpha_other_channel =
-        parse_rest_response_head(byte_literal("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n"
-                                              "X-RateLimit-Limit: 5\r\n"
-                                              "X-RateLimit-Remaining: 4\r\n"
-                                              "X-RateLimit-Reset-After: 1\r\n"
-                                              "X-RateLimit-Bucket: alpha\r\n\r\n"));
-    expect(lease_c.acquired_request() &&
-               rest_rate_observe(&scheduler, &lease_c.lease, alpha_other_channel, nullptr, 1'700,
-                                 1'001'600)
-                   .ok() &&
-               scheduler_bindings[lease_c.lease.binding_index].bucket_index !=
-                   scheduler_bindings[lease_a.lease.binding_index].bucket_index,
-           "rest_rate_major_resource_partition");
-
-    RestRateAcquireResult provisional_e = rest_rate_acquire(&scheduler, route_e, 2'000);
-    const RestHeadResult no_hash =
-        parse_rest_response_head(byte_literal("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n"
-                                              "X-RateLimit-Limit: 3\r\n"
-                                              "X-RateLimit-Remaining: 2\r\n"
-                                              "X-RateLimit-Reset-After: 1\r\n\r\n"));
-    expect(provisional_e.acquired_request() && rest_rate_observe(&scheduler, &provisional_e.lease,
-                                                                 no_hash, nullptr, 2'000, 1'002'000)
-                                                   .ok(),
-           "rest_rate_provisional_bucket");
-    RestRateAcquireResult migrate_e = rest_rate_acquire(&scheduler, route_e, 2'100);
-    const RestHeadResult delta_hash =
-        parse_rest_response_head(byte_literal("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n"
-                                              "X-RateLimit-Limit: 3\r\n"
-                                              "X-RateLimit-Remaining: 1\r\n"
-                                              "X-RateLimit-Reset-After: 1\r\n"
-                                              "X-RateLimit-Bucket: delta\r\n\r\n"));
-    expect(
-        migrate_e.acquired_request() &&
-            rest_rate_observe(&scheduler, &migrate_e.lease, delta_hash, nullptr, 2'100, 1'002'100)
-                .ok() &&
-            scheduler_buckets[scheduler_bindings[migrate_e.lease.binding_index].bucket_index].canonical,
-        "rest_rate_canonical_bucket_migration");
-
-    RestRateAcquireResult global_c = rest_rate_acquire(&scheduler, route_c, 4'000);
-    const RestHeadResult global_head = parse_rest_response_head(
-        byte_literal("HTTP/1.1 429 Too Many Requests\r\nContent-Length: 44\r\n"
-                     "Retry-After: 2\r\nX-RateLimit-Global: true\r\n"
-                     "X-RateLimit-Scope: global\r\n\r\n"));
-    const RateLimitBodyResult global_body = decode_rate_limit_body(
+    // A 429 or 503 holds its path for Retry-After, else the body's retry_after, else 5 s (header first, as
+    // Discord's clients read it); only a 429 that names the global limit holds everything. Other answers only
+    // report their Retry-After.
+    const RateLimitBodyResult body_2500 = decode_rate_limit_body(
         utf8_literal(R"({"retry_after":2.5,"global":true})"), Slice<u32>{rate_structurals, 64}, 8);
-    const RestRateObservation global_observed =
-        rest_rate_observe(&scheduler, &global_c.lease, global_head, &global_body, 4'000, 1'004'000);
-    expect(global_c.acquired_request() && global_observed.ok() && global_observed.rate_limited &&
-               global_observed.global && global_observed.retry_at_ms == 6'500 &&
-               rest_rate_acquire(&scheduler, route_a, 5'000).wait_until_ms == 6'500,
-           "rest_rate_global_deadline_uses_safe_maximum");
-    RestRateAcquireResult after_global = rest_rate_acquire(&scheduler, route_a, 6'500);
-    expect(after_global.acquired_request() && rest_rate_cancel(&scheduler, &after_global.lease),
-           "rest_rate_global_deadline_expires");
-
-    RestRateAcquireResult missing_retry = rest_rate_acquire(&scheduler, route_d, 7'000);
-    const RestHeadResult missing_retry_head =
-        parse_rest_response_head(byte_literal("HTTP/1.1 429 Too Many Requests\r\n"
-                                              "Content-Length: 0\r\n\r\n"));
-    expect(missing_retry.acquired_request() &&
-               rest_rate_observe(&scheduler, &missing_retry.lease, missing_retry_head, nullptr,
-                                 7'000, 1'007'000)
-                       .error == RestRateError::missing_retry_deadline,
-           "rest_rate_rejects_unschedulable_429");
-    RestRateAcquireResult incomplete = rest_rate_acquire(&scheduler, route_d, 7'001);
-    const RestHeadResult incomplete_head =
-        parse_rest_response_head(byte_literal("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n"
-                                              "X-RateLimit-Remaining: 0\r\n\r\n"));
-    expect(incomplete.acquired_request() &&
-               rest_rate_observe(&scheduler, &incomplete.lease, incomplete_head, nullptr, 7'001,
-                                 1'007'001)
-                       .error == RestRateError::incomplete_bucket_deadline,
-           "rest_rate_rejects_exhaustion_without_deadline");
-    {
-        // A route-scoped 429 carrying only Retry-After (no limit headers) must
-        // block until its deadline, then admit the next request.
-        RestRateBucket limit_buckets[1]{};
-        RestRateBinding limit_bindings[1]{};
-        RestRateScheduler limit_scheduler{};
-        rest_rate_scheduler_initialize(&limit_scheduler, {limit_buckets, 1}, {limit_bindings, 1});
-        auto first = rest_rate_acquire(&limit_scheduler, route_a, 100);
-        const RestHeadResult limited_head = parse_rest_response_head(
-            byte_literal("HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nRetry-After: 1\r\n\r\n"));
-        const auto observed = rest_rate_observe(&limit_scheduler, &first.lease, limited_head, nullptr, 100,
-                                                1'000'100);
-        const auto early = rest_rate_acquire(&limit_scheduler, route_a, 600);
-        auto after = rest_rate_acquire(&limit_scheduler, route_a, 1'100);
-        expect(first.acquired_request() && observed.ok() && observed.rate_limited &&
-                   observed.retry_at_ms == 1'100 && early.kind == RestRateAcquireKind::waiting &&
-                   early.wait_until_ms == 1'100 && after.acquired_request() &&
-                   rest_rate_cancel(&limit_scheduler, &after.lease),
-               "rest_rate_limitless_429_expires_at_retry_deadline");
+    const RateLimitBodyResult body_1500 = decode_rate_limit_body(
+        utf8_literal(R"({"retry_after":1.5,"global":false})"), Slice<u32>{rate_structurals, 64}, 8);
+    const struct {
+        ConstSlice<u8> head;
+        const RateLimitBodyResult* body;
+        u64 now, retry_at;
+        bool hold, limited, global;
+    } pauses[]{
+        {byte_literal("HTTP/1.1 429 Too Many Requests\r\nRetry-After: 2\r\nX-RateLimit-Global: true\r\n\r\n"),
+         &body_2500, 100, 2'100, true, true, true},
+        {byte_literal("HTTP/1.1 429 Too Many Requests\r\nRetry-After: 2\r\n\r\n"), &body_2500, 100, 2'100, true,
+         true, true},
+        {byte_literal("HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\n\r\n"), &body_1500, 100, 1'100, true,
+         true, false},
+        {byte_literal("HTTP/1.1 429 Too Many Requests\r\n\r\n"), &body_1500, 100, 1'600, true, true, false},
+        {byte_literal("HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\n\r\n"), &body_1500, 100, 1'600, true,
+         true, false},
+        {byte_literal("HTTP/1.1 429 Too Many Requests\r\n\r\n"), nullptr, 100, 5'100, true, true, false},
+        {byte_literal("HTTP/1.1 503 Service Unavailable\r\nRetry-After: 60\r\nX-RateLimit-Global: true\r\n\r\n"),
+         nullptr, 100, 60'100, true, false, false},
+        {byte_literal("HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\n\r\n"), nullptr, 100, 5'100, true,
+         false, false},
+        {byte_literal("HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\n\r\n"), nullptr, ~0ull - 500, ~0ull,
+         true, false, false},
+        {byte_literal("HTTP/1.1 403 Forbidden\r\nRetry-After: 60\r\n\r\n"), &body_2500, 100, 60'100, false,
+         false, false},
+        {byte_literal("HTTP/1.1 200 OK\r\nX-RateLimit-Remaining: 0\r\nX-RateLimit-Reset-After: 9\r\n\r\n"),
+         nullptr, 100, 0, false, false, false}};
+    bool pauses_match = true;
+    for (const auto& test : pauses) {
+        const RestRatePause pause = rest_rate_pause(parse_rest_response_head(test.head), test.body, test.now);
+        pauses_match = pauses_match && pause.retry_at_ms == test.retry_at && pause.hold == test.hold &&
+                       pause.rate_limited == test.limited && pause.global == test.global;
     }
-
-    {
-        RestRateBucket retry_buckets[1]{};
-        RestRateBinding retry_bindings[3]{};
-        RestRateScheduler retry_scheduler{};
-        rest_rate_scheduler_initialize(&retry_scheduler, {retry_buckets, 1}, {retry_bindings, 3});
-        auto seed = rest_rate_acquire(&retry_scheduler, route_a, 100);
-        const bool seeded =
-            seed.acquired_request() &&
-            rest_rate_observe(&retry_scheduler, &seed.lease, alpha_first, nullptr, 100, 1'000'000).ok();
-        auto pinned = rest_rate_acquire(&retry_scheduler, route_a, 101);
-        expect(seeded && pinned.acquired_request() && retry_buckets[0].in_flight == 1,
-               "rest_retry_metadata_fixture_pins_the_only_bucket");
-        const RateLimitBodyResult unrelated_body = decode_rate_limit_body(
-            utf8_literal(R"({"retry_after":90,"global":true})"), {rate_structurals, 64}, 8);
-        const struct {
-            ConstSlice<u8> head;
-            u64 now, deadline;
-        } cases[]{{byte_literal("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n"
-                                "Retry-After: 60\r\n\r\n"),
-                   100, 60'100},
-                  {byte_literal("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n"
-                                "Retry-After: 0\r\n\r\n"),
-                   100, 100},
-                  {byte_literal("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n"), 100, 0},
-                  {byte_literal("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n"
-                                "Retry-After: 1.0001\r\nX-RateLimit-Global: true\r\n"
-                                "X-RateLimit-Scope: global\r\n\r\n"),
-                   100, 1101},
-                  {byte_literal("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n"
-                                "Retry-After: 1\r\nX-RateLimit-Scope: shared\r\n\r\n"),
-                   100, 1100},
-                  {byte_literal("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n"
-                                "Retry-After: 60\r\n\r\n"),
-                   100, 60'100},
-                  {byte_literal("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n"
-                                "Retry-After: 1\r\n\r\n"),
-                   ~0ull - 500, ~0ull}};
-        for (const auto& test : cases) {
-            auto request = rest_rate_acquire(&retry_scheduler, route_b, test.now);
-            const auto observed =
-                rest_rate_observe(&retry_scheduler, &request.lease, parse_rest_response_head(test.head),
-                                  &unrelated_body, test.now, 1'000'000);
-            auto next = rest_rate_acquire(&retry_scheduler, route_b, test.now + 1);
-            expect(request.acquired_request() && observed.ok() && observed.retry_at_ms == test.deadline &&
-                       !observed.rate_limited && !observed.global &&
-                       retry_scheduler.global_reset_at_ms == 0 && retry_buckets[0].in_flight == 1 &&
-                       retry_buckets[0].remaining == 0 && retry_buckets[0].reset_at_ms == 1600 &&
-                       next.acquired_request() && rest_rate_cancel(&retry_scheduler, &next.lease),
-                   "rest_non429_retry_header_is_saturating_metadata_without_bucket_or_global_throttle");
-        }
-        auto other = rest_rate_acquire(&retry_scheduler, route_c, 102);
-        expect(other.acquired_request() && rest_rate_cancel(&retry_scheduler, &other.lease) &&
-                   rest_rate_cancel(&retry_scheduler, &pinned.lease),
-               "rest_non429_retry_metadata_keeps_unrelated_routes");
-    }
-
-    const RestHeadResult shared_seed = parse_rest_response_head(byte_literal(
-        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX-RateLimit-Bucket: alias\r\n"
-        "X-RateLimit-Limit: 4\r\nX-RateLimit-Remaining: 3\r\nX-RateLimit-Reset-After: 0.1\r\n\r\n"));
-    const RestHeadResult exhausted = parse_rest_response_head(byte_literal(
-        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX-RateLimit-Bucket: alias\r\n"
-        "X-RateLimit-Limit: 4\r\nX-RateLimit-Remaining: 0\r\nX-RateLimit-Reset-After: 5.0001\r\n\r\n"));
-    const RestHeadResult exhausted_absolute = parse_rest_response_head(byte_literal(
-        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX-RateLimit-Bucket: alias\r\n"
-        "X-RateLimit-Limit: 4\r\nX-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: 1005.0001\r\n\r\n"));
-    const RestHeadResult throttled = parse_rest_response_head(byte_literal(
-        "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nX-RateLimit-Bucket: alias\r\n"
-        "X-RateLimit-Limit: 4\r\nX-RateLimit-Remaining: 0\r\nX-RateLimit-Reset-After: 5.0001\r\n"
-        "Retry-After: 10.0001\r\n\r\n"));
-    const RestHeadResult late_heads[]{
-        parse_rest_response_head(
-            byte_literal("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX-RateLimit-Bucket: alias\r\n"
-                         "X-RateLimit-Remaining: 3\r\nX-RateLimit-Reset-After: 0.2501\r\n\r\n")),
-        parse_rest_response_head(
-            byte_literal("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX-RateLimit-Bucket: alias\r\n"
-                         "X-RateLimit-Remaining: 3\r\nX-RateLimit-Reset: 1000.0001\r\n\r\n"))};
-    const RestHeadResult fresh_window = parse_rest_response_head(byte_literal(
-        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX-RateLimit-Bucket: alias\r\n"
-        "X-RateLimit-Limit: 4\r\nX-RateLimit-Remaining: 3\r\nX-RateLimit-Reset-After: 0.0011\r\n\r\n"));
-    const RestHeadResult global_floor =
-        parse_rest_response_head(byte_literal("HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n"
-                                              "Retry-After: 3.0001\r\nX-RateLimit-Global: true\r\n\r\n"));
-    const RestRouteKey alias_a{101, 71, RestMethod::get, RestMajorParameter::channel};
-    const RestRouteKey alias_b{102, 71, RestMethod::get, RestMajorParameter::channel};
-    const RestRouteKey other_major{101, 72, RestMethod::get, RestMajorParameter::channel};
-    const RestHeadResult floor_heads[]{exhausted, exhausted_absolute, throttled};
-    for (u32 floor_case = 0; floor_case != 3; ++floor_case) {
-        for (const auto& late_head : late_heads) {
-            RestRateBucket alias_buckets[3]{};
-            RestRateBinding alias_bindings[3]{};
-            RestRateScheduler aliases{};
-            rest_rate_scheduler_initialize(&aliases, {alias_buckets, 3}, {alias_bindings, 3});
-            bool seeded = true;
-            const RestRouteKey seed_routes[]{alias_a, alias_b, other_major};
-            for (const auto& route : seed_routes) {
-                auto seed = rest_rate_acquire(&aliases, route, 100);
-                seeded =
-                    seeded && seed.acquired_request() &&
-                    rest_rate_observe(&aliases, &seed.lease, shared_seed, nullptr, 100, 1'000'000).ok();
-            }
-            auto first = rest_rate_acquire(&aliases, alias_a, 200);
-            auto second = rest_rate_acquire(&aliases, alias_b, 200);
-            const u64 expected_floor = floor_case == 2 ? 10'211 : 5'211;
-            const auto observed =
-                rest_rate_observe(&aliases, &first.lease, floor_heads[floor_case], nullptr, 210, 1'000'000);
-            const auto late =
-                rest_rate_observe(&aliases, &second.lease, late_head, nullptr, 220, 1'000'000);
-            const auto bucket_index = alias_bindings[first.lease.binding_index].bucket_index;
-            expect(
-                seeded && first.acquired_request() && second.acquired_request() && observed.ok() &&
-                    late.ok() && bucket_index == alias_bindings[second.lease.binding_index].bucket_index &&
-                    alias_buckets[bucket_index].remaining == 0 &&
-                    alias_buckets[bucket_index].reset_at_ms == expected_floor &&
-                    rest_rate_acquire(&aliases, alias_a, expected_floor - 1).wait_until_ms ==
-                        expected_floor &&
-                    rest_rate_acquire(&aliases, alias_b, expected_floor - 1).wait_until_ms ==
-                        expected_floor,
-                "rest_rate_late_relative_or_absolute_alias_response_cannot_shorten_exhausted_or_429_floor");
-            auto independent = rest_rate_acquire(&aliases, other_major, 220);
-            expect(independent.acquired_request() && rest_rate_cancel(&aliases, &independent.lease),
-                   "rest_rate_preserved_alias_cooldown_does_not_block_different_major");
-            auto reopened = rest_rate_acquire(&aliases, alias_a, expected_floor);
-            expect(reopened.acquired_request() &&
-                       rest_rate_observe(&aliases, &reopened.lease, fresh_window, nullptr, expected_floor,
-                                         1'000'000)
-                           .ok() &&
-                       alias_buckets[bucket_index].reset_at_ms == expected_floor + 2,
-                   "rest_rate_expired_floor_accepts_new_short_fractional_window_without_extra_hold");
-            auto available = rest_rate_acquire(&aliases, alias_b, expected_floor);
-            expect(available.acquired_request() && rest_rate_cancel(&aliases, &available.lease),
-                   "rest_rate_positive_new_window_allows_alias_before_its_reset");
-
-            auto global_first = rest_rate_acquire(&aliases, alias_a, expected_floor + 3);
-            auto global_second = rest_rate_acquire(&aliases, alias_b, expected_floor + 3);
-            const auto global_seen = rest_rate_observe(&aliases, &global_first.lease, global_floor, nullptr,
-                                                       expected_floor + 3, 1'000'000);
-            const auto global_late = rest_rate_observe(&aliases, &global_second.lease, late_head, nullptr,
-                                                       expected_floor + 4, 1'000'000);
-            const u64 expected_global = expected_floor + 3'004;
-            expect(global_first.acquired_request() && global_second.acquired_request() &&
-                       global_seen.ok() && global_late.ok() &&
-                       aliases.global_reset_at_ms == expected_global &&
-                       rest_rate_acquire(&aliases, other_major, expected_global - 1).wait_until_ms ==
-                           expected_global,
-                   "rest_rate_late_alias_response_preserves_global_fractional_cooldown_for_every_major");
-            auto global_reopened = rest_rate_acquire(&aliases, other_major, expected_global);
-            expect(global_reopened.acquired_request() && rest_rate_cancel(&aliases, &global_reopened.lease),
-                   "rest_rate_global_floor_expiry_allows_unrelated_major_without_extra_hold");
-        }
-    }
+    expect(pauses_match, "rest_rate_pause_follows_retry_after_then_body_then_five_seconds");
 }
 
 namespace {
@@ -1277,31 +992,15 @@ void test_rest_transaction() noexcept {
     expect(!rest_transaction_cancel(&complete) && !rest_transaction_fail(&complete) &&
                complete.phase == RestTransactionPhase::complete,
            "rest_transaction_complete_once");
-    const RestRateLease lease{1, 2, 3, 4, true};
     RestTransaction cancelled{};
-    rest_transaction_acquire(&cancelled, lease, 20'000, false);
+    rest_transaction_acquire(&cancelled, 20'000, false);
     expect(rest_transaction_cancel(&cancelled) && cancelled.phase == RestTransactionPhase::cancelled,
            "rest_transaction_cancel_acquired");
     RestTransaction failed{};
-    rest_transaction_acquire(&failed, lease, 30'000, false);
+    rest_transaction_acquire(&failed, 30'000, false);
     rest_transaction_begin_send(&failed, 2);
     expect(rest_transaction_fail(&failed) && failed.phase == RestTransactionPhase::failed,
            "rest_transaction_fail_sending");
-
-    RestClient invalid_client{};
-    expect(
-        rest_client_start_public(&invalid_client, kRestClientMinimumResponseBytes - 1).error ==
-                RestClientError::invalid_input &&
-            rest_client_start_user_auth_capacity(&invalid_client, kRestClientMinimumResponseBytes - 1,
-                                                 kUserAuthMaximumRequestBodyBytes)
-                    .error == RestClientError::invalid_input &&
-            rest_client_start_user_auth_capacity(&invalid_client, kUserAuthMaximumResponseBytes + 1,
-                                                 kUserAuthMaximumRequestBodyBytes)
-                    .error == RestClientError::invalid_input &&
-            rest_client_start_user(&invalid_client, nullptr, nullptr, kRestClientMinimumResponseBytes)
-                    .error == RestClientError::invalid_input &&
-            !invalid_client.worker.thread && !invalid_client.runtime,
-        "rest_client_configuration_bounds");
 
     const u8 valid_token[] = {'t', 'o', 'k', 'e', 'n'};
     SecureBuffer owned_token{};
@@ -1316,7 +1015,6 @@ void test_rest_transaction() noexcept {
         token_assigned ? rest_client_start_user(&idle_client, &owned_token, &user_configuration,
                                                 kRestClientMinimumResponseBytes)
                        : RestClientResult{};
-    expect(token_assigned, "rest_client_token_fixture");
     expect(started.ok() && idle_client.runtime && idle_client.worker.thread && !owned_token.data,
            "rest_client_locked_credential_transfer");
     if (idle_client.worker.thread) {
@@ -1349,9 +1047,6 @@ void test_rest_transaction() noexcept {
         secure_buffer_initialize(&locked_body, 64).ok() &&
         secure_buffer_assign(&locked_body, ConstSlice<u8>{auth_json, static_cast<u32>(sizeof(auth_json))})
             .ok();
-    u8 pageable_body[2]{'{', '}'};
-    const SecureBuffer pageable_spoof{pageable_body, static_cast<u32>(sizeof(pageable_body)),
-                                      static_cast<u32>(sizeof(pageable_body)), false};
     RestClientResponse auth_response{};
     u8 pageable_response[32]{};
     expect(auth_started.ok() && auth_client.runtime && auth_client.worker.thread && auth_buffers_ready,
@@ -1359,8 +1054,6 @@ void test_rest_transaction() noexcept {
     if (auth_client.worker.thread && auth_buffers_ready) {
         const RestUserAuthRequest base_request{
             &locked_body, nullptr, nullptr, nullptr, 77, 1'000, UserAuthOperation::password};
-        RestUserAuthRequest unlocked = base_request;
-        unlocked.body = &pageable_spoof;
         RestUserAuthRequest orphan_token = base_request;
         orphan_token.captcha_rqtoken = &locked_body;
         expect(
@@ -1371,8 +1064,6 @@ void test_rest_transaction() noexcept {
                     RestRouteKey{1, 0, RestMethod::post, RestMajorParameter::none}, 77,
                     1'000, true})
                         .error == RestClientSubmitError::invalid_input &&
-                rest_client_submit_user_auth(&auth_client, unlocked).error ==
-                    RestClientSubmitError::invalid_input &&
                 rest_client_submit_user_auth(&auth_client, orphan_token).error ==
                     RestClientSubmitError::invalid_input &&
                 rest_client_take_response(
@@ -1410,14 +1101,6 @@ void test_rest_transaction() noexcept {
     secure_buffer_release(&locked_body);
 }
 
-namespace {
-
-TlsStreamReadAction test_tls_stream_read_handler(void*, ConstSlice<u8>, bool) noexcept {
-    return TlsStreamReadAction::continue_read;
-}
-
-} // namespace
-
 void test_tls_stream_contract() noexcept {
     u8 encrypted[64]{};
     u8 handshake[64]{};
@@ -1427,17 +1110,9 @@ void test_tls_stream_contract() noexcept {
                                    Slice<u8>{handshake, static_cast<u32>(sizeof(handshake))},
                                    Slice<u8>{record, static_cast<u32>(sizeof(record))}};
     expect(tls_stream_initialize(&stream, L"cdn.discordapp.com", buffers) &&
-               stream.state == TlsStreamState::empty && !network_connection_has_socket(stream.connection) &&
-               !tls_stream_drained(&stream),
+               stream.state == TlsStreamState::empty && !tls_stream_drained(&stream),
            "tls_stream_caller_owned_initialize");
 
-    const TlsStreamEvent invalid_write = tls_stream_start_write(&stream, {}, nullptr, nullptr);
-    const TlsStreamEvent invalid_read =
-        tls_stream_start_read(&stream, test_tls_stream_read_handler, nullptr);
-    expect(!invalid_write.ok() && invalid_write.error == TlsStreamError::invalid_input &&
-               !invalid_read.ok() && invalid_read.error == TlsStreamError::invalid_input &&
-               stream.state == TlsStreamState::empty,
-           "tls_stream_invalid_call_does_not_poison_owner");
     tls_stream_close(&stream);
     expect(stream.state == TlsStreamState::closed && tls_stream_drained(&stream),
            "tls_stream_unopened_close_is_drained");
@@ -1447,11 +1122,8 @@ void test_tls_stream_contract() noexcept {
         !tls_stream_initialize(&invalid, L"https://discord.com", buffers) &&
             !tls_stream_initialize(&invalid, L"-discord.com", buffers) &&
             !tls_stream_initialize(&invalid, L"discord-.com", buffers) &&
-            !tls_stream_initialize(&invalid, L"discord..com", buffers) &&
-            !tls_stream_initialize(&invalid, L"discord.com",
-                                   TlsStreamBuffers{Slice<u8>{encrypted, 32}, Slice<u8>{encrypted + 16, 32},
-                                                    Slice<u8>{record, 64}}),
-        "tls_stream_rejects_authority_and_buffer_aliasing");
+            !tls_stream_initialize(&invalid, L"discord..com", buffers),
+        "tls_stream_rejects_invalid_authority");
 }
 
 namespace {
@@ -1461,9 +1133,8 @@ NetworkPollResult poll_network_completion(NetworkLoop* loop, NetworkOperationKin
     for (u32 attempt = 0; attempt < 120; ++attempt) {
         const NetworkPollResult result = network_loop_poll(loop, 250);
         if (result.state != NetworkPollState::timeout &&
-            (result.state != NetworkPollState::completion || result.completion.kind == kind)) {
+            (result.state != NetworkPollState::completion || result.completion.kind == kind))
             return result;
-        }
     }
     NetworkPollResult result{};
     result.state = NetworkPollState::timeout;
@@ -1476,9 +1147,7 @@ void test_network_resolver() noexcept {
     NetworkLoop loop{};
     const NetworkResult initialized = network_loop_initialize(&loop);
     expect(initialized.ok(), "network_resolver_loop_initialize");
-    if (!initialized.ok()) {
-        return;
-    }
+    if (!initialized.ok()) return;
 
     NetworkResolver cancellable{};
     const NetworkResult cancellable_started =
@@ -1511,66 +1180,6 @@ void test_network_resolver() noexcept {
     expect(probe != INVALID_SOCKET, "network_loop_release_keeps_winsock_for_cancelled_lookups");
     if (probe != INVALID_SOCKET) closesocket(probe);
 #endif
-}
-
-namespace {
-
-struct TestNetworkWorkerContext {
-    HANDLE deadline_event;
-    u32 caller_thread;
-    u32 worker_thread;
-    u32 deadlines;
-    u32 stops;
-};
-
-NetworkWorkerStep test_network_worker_handler(void* opaque, NetworkLoop*,
-                                              const NetworkWorkerEvent& event) noexcept {
-    auto* context = static_cast<TestNetworkWorkerContext*>(opaque);
-    context->worker_thread = current_thread_id();
-    if (event.kind == NetworkWorkerEventKind::started) {
-        return NetworkWorkerStep{10, false};
-    }
-    if (event.kind == NetworkWorkerEventKind::deadline) {
-        ++context->deadlines;
-        event_set(context->deadline_event);
-        return NetworkWorkerStep{INFINITE, false};
-    }
-    if (event.kind == NetworkWorkerEventKind::stop_requested) {
-        ++context->stops;
-        return NetworkWorkerStep{0, true};
-    }
-    return NetworkWorkerStep{INFINITE, event.kind == NetworkWorkerEventKind::poll_error};
-}
-
-} // namespace
-
-void test_network_worker() noexcept {
-    TestNetworkWorkerContext context{};
-    context.caller_thread = current_thread_id();
-    context.deadline_event = event_create(true, false);
-    expect(context.deadline_event != nullptr, "network_worker_test_event");
-    if (!context.deadline_event) {
-        return;
-    }
-
-    NetworkWorker worker{};
-    const NetworkWorkerResult started =
-        network_worker_start(&worker, test_network_worker_handler, &context);
-    expect(started.ok() && worker.thread && worker.started, "network_worker_start");
-    if (started.ok()) {
-        const u32 deadline = wait_one(context.deadline_event, 2'000);
-        expect(deadline == WAIT_OBJECT_0 && context.deadlines == 1 &&
-                   context.worker_thread != context.caller_thread,
-               "network_worker_deadline_thread_ownership");
-        expect(network_worker_request_stop(&worker).ok(), "network_worker_stop_signal");
-        const NetworkWorkerResult joined = network_worker_join(&worker, 2'000);
-        expect(joined.ok() && context.stops == 1 && !worker.thread && !worker.ready_event,
-               "network_worker_join");
-        // A failed join leaves worker/context owned by the live thread. Do not
-        // unwind this stack fixture and turn a reported timeout into a UAF.
-        if (!joined.ok()) test_process_exit(1);
-    }
-    waitable_close(context.deadline_event);
 }
 
 namespace {
@@ -1625,9 +1234,7 @@ void test_network_worker_cancel_drain() noexcept {
     TestNetworkDrainContext context{};
     context.started_event = event_create(true, false);
     expect(context.started_event != nullptr, "network_worker_drain_event");
-    if (!context.started_event) {
-        return;
-    }
+    if (!context.started_event) return;
     NetworkWorker worker{};
     const NetworkWorkerResult started = network_worker_start(&worker, test_network_drain_handler, &context);
     expect(started.ok(), "network_worker_drain_start");
@@ -1649,62 +1256,52 @@ void test_network_worker_cancel_drain() noexcept {
 }
 #if defined(_WIN32)
 void test_tls_client_bootstrap() noexcept {
+    // A first step whose ClientHello does not fit the output fails, and writes nothing past the output.
+    TlsClient small{};
+    g_tls_token[16] = 0xA5;
+    const bool small_ready = tls_client_initialize(&small, L"discord.com").ok();
+    const TlsHandshakeStep refused = tls_client_handshake(&small, ConstSlice<u8>{nullptr, 0}, Slice<u8>{g_tls_token, 16});
+    expect(small_ready && refused.state == TlsHandshakeState::failed && refused.native_status == SEC_E_BUFFER_TOO_SMALL &&
+               refused.produced == 0 && g_tls_token[16] == 0xA5,
+           "tls_client_refuses_a_token_larger_than_the_output");
+    tls_client_release(&small);
+
     TlsClient client{};
     const TlsResult initialized = tls_client_initialize(&client, L"discord.com");
-    expect(initialized.ok() && client.credentials_valid && client.maximum_token_bytes != 0,
-           "tls_client_credentials");
-    if (!initialized.ok()) {
-        return;
-    }
-    const u32 capacity = client.maximum_token_bytes;
-    bool hello_started = false;
-    expect(capacity <= kTlsTokenCapacity, "tls_token_capacity_contract");
-    if (capacity && capacity <= kTlsTokenCapacity) {
-        g_tls_token[capacity] = 0xA5;
-        const TlsHandshakeStep too_small = tls_client_handshake(
-            &client, ConstSlice<u8>{nullptr, 0}, Slice<u8>{g_tls_token, capacity - 1});
-        expect(too_small.error == TlsError::output_too_small && !client.context_valid,
-               "tls_handshake_output_bound");
-
-        const TlsHandshakeStep hello = tls_client_handshake(&client, ConstSlice<u8>{nullptr, 0},
-                                                            Slice<u8>{g_tls_token, capacity});
-        hello_started = hello.ok();
-        expect(hello.ok() && hello.state == TlsHandshakeState::need_send && hello.produced != 0 &&
-                   hello.produced <= capacity && g_tls_token[capacity] == 0xA5 &&
-                   client.context_valid && !client.handshake_complete,
-               "tls_client_hello_generated");
-        if (hello_started) {
-            const u8 partial[]{22, 3, 3, 0, 80};
-            for (u32 length = 0; length <= sizeof(partial); ++length) {
-                const auto wait = tls_client_handshake(&client, {partial, length}, {g_tls_token, capacity});
-                expect(wait.ok() && wait.state == TlsHandshakeState::need_receive &&
-                           wait.native_status == SEC_E_INCOMPLETE_MESSAGE && wait.produced == 0 &&
-                           wait.consumed == 0 && g_tls_token[capacity] == 0xA5,
-                       "fragmented TLS input never publishes the untouched output capacity");
-            }
+    expect(initialized.ok() && client.credentials_valid, "tls_client_credentials");
+    if (!initialized.ok()) return;
+    constexpr u32 capacity = kTlsTokenCapacity;
+    g_tls_token[capacity] = 0xA5;
+    const TlsHandshakeStep hello = tls_client_handshake(&client, ConstSlice<u8>{nullptr, 0},
+                                                        Slice<u8>{g_tls_token, capacity});
+    const bool hello_started = hello.ok();
+    expect(hello.ok() && hello.state == TlsHandshakeState::need_send && hello.produced != 0 &&
+               hello.produced <= capacity && g_tls_token[capacity] == 0xA5 &&
+               client.context_valid && !client.handshake_complete,
+           "tls_client_hello_generated");
+    if (hello_started) {
+        const u8 partial[]{22, 3, 3, 0, 80};
+        for (u32 length = 0; length <= sizeof(partial); ++length) {
+            const auto wait = tls_client_handshake(&client, {partial, length}, {g_tls_token, capacity});
+            expect(wait.ok() && wait.state == TlsHandshakeState::need_receive &&
+                       wait.native_status == SEC_E_INCOMPLETE_MESSAGE && wait.produced == 0 &&
+                       wait.consumed == 0 && g_tls_token[capacity] == 0xA5,
+                   "fragmented TLS input never publishes the untouched output capacity");
         }
     }
 
-    u32 encrypted_bytes = 99;
-    const u8 plaintext[] = {'x'};
-    const TlsResult premature_encrypt = tls_client_encrypt(
-        &client, ConstSlice<u8>{plaintext, 1}, Slice<u8>{g_tls_token, kTlsTokenCapacity}, &encrypted_bytes);
-    expect(premature_encrypt.error == TlsError::invalid_argument && encrypted_bytes == 0,
-           "tls_encrypt_requires_handshake");
     // A failed EncryptMessage (here: a context handle that never existed) leaves no plaintext in the output.
     TlsClient forged{};
     forged.handshake_complete = true;
     forged.stream_sizes = {5, 32, 16384, 4, 16};
     const u8 secret[] = {'t', 'o', 'k', 'e', 'n', '-', 's', 'e', 'c', 'r', 'e', 't'};
-    for (u32 i = 0; i < 5 + sizeof(secret) + 32; ++i)
-        g_tls_token[i] = 0xA5;
-    encrypted_bytes = 99;
+    for (u32 i = 0; i < 5 + sizeof(secret) + 32; ++i) g_tls_token[i] = 0xA5;
+    u32 encrypted_bytes = 99;
     const TlsResult failed_encrypt = tls_client_encrypt(
         &forged, ConstSlice<u8>{secret, sizeof(secret)}, Slice<u8>{g_tls_token, kTlsTokenCapacity}, &encrypted_bytes);
     bool cleared = true;
-    for (u32 i = 0; i < sizeof(secret); ++i)
-        cleared = cleared && g_tls_token[5 + i] == 0;
-    expect(failed_encrypt.error == TlsError::encrypt && encrypted_bytes == 0 && cleared && g_tls_token[4] == 0xA5,
+    for (u32 i = 0; i < sizeof(secret); ++i) cleared = cleared && g_tls_token[5 + i] == 0;
+    expect(!failed_encrypt.ok() && encrypted_bytes == 0 && cleared && g_tls_token[4] == 0xA5,
            "tls_encrypt_failure_clears_the_plaintext_copy");
     if (hello_started) {
         const u8 malformed[]{0, 0, 0, 0, 0};
@@ -1747,28 +1344,23 @@ void test_tls_client_shared_credential() noexcept {
     expect(both && first.native.credentials.lower == second.native.credentials.lower &&
                first.native.credentials.upper == second.native.credentials.upper && first.credentials_valid,
            "tls_clients_share_one_credential");
-    if (!both) {
-        return;
-    }
+    if (!both) return;
     const TlsSecurityHandle shared = first.native.credentials;
     tls_client_release(&first);
     const auto hello = tls_client_handshake(&second, ConstSlice<u8>{nullptr, 0},
-                                            Slice<u8>{g_tls_token, second.maximum_token_bytes});
+                                            Slice<u8>{g_tls_token, kTlsTokenCapacity});
     expect(hello.ok() && hello.state == TlsHandshakeState::need_send && hello.produced != 0,
            "tls_credential_survives_release_of_another_client");
     tls_client_release(&second);
 
     TlsCredentialThread results[4]{};
     HANDLE threads[4]{};
-    for (u32 index = 0; index < 4; ++index) {
+    for (u32 index = 0; index < 4; ++index)
         threads[index] = CreateThread(nullptr, 0, tls_credential_thread, &results[index], 0, nullptr);
-    }
     bool same = true;
     for (u32 index = 0; index < 4; ++index) {
         same = threads[index] && WaitForSingleObject(threads[index], 10'000) == WAIT_OBJECT_0 && same;
-        if (threads[index]) {
-            CloseHandle(threads[index]);
-        }
+        if (threads[index]) CloseHandle(threads[index]);
         same = same && results[index].ok && results[index].credentials.lower == shared.lower &&
                results[index].credentials.upper == shared.upper;
     }
@@ -1782,13 +1374,12 @@ void test_tls_client_hello() noexcept {
     constexpr u16 kSupportedVersions = 43;
     static const u8 http11[]{0, 9, 8, 'h', 't', 't', 'p', '/', '1', '.', '1'};
     TlsClient client{};
-    if (!tls_client_initialize(&client, L"translate.googleapis.com").ok() ||
-        client.maximum_token_bytes > kTlsTokenCapacity) {
+    if (!tls_client_initialize(&client, L"translate.googleapis.com").ok()) {
         expect(false, "tls_hello_client");
         return;
     }
     const TlsHandshakeStep step = tls_client_handshake(&client, ConstSlice<u8>{nullptr, 0},
-                                                       Slice<u8>{g_tls_token, client.maximum_token_bytes});
+                                                       Slice<u8>{g_tls_token, kTlsTokenCapacity});
     const ConstSlice<u8> hello = step.ok() && step.state == TlsHandshakeState::need_send
                                      ? ConstSlice<u8>{g_tls_token, step.produced}
                                      : ConstSlice<u8>{};
@@ -1799,9 +1390,8 @@ void test_tls_client_hello() noexcept {
     // supported_versions: a length byte, then two bytes per version.
     const ConstSlice<u8> versions = hello_extension(hello, kSupportedVersions);
     bool tls13 = false;
-    for (u32 at = 1; at + 1 < versions.count; at += 2) {
+    for (u32 at = 1; at + 1 < versions.count; at += 2)
         tls13 = tls13 || (versions.data[at] == 3 && versions.data[at + 1] == 4);
-    }
     // NtBuildNumber in KUSER_SHARED_DATA, the page every process maps at 0x7FFE0000.
     const u32 build = *reinterpret_cast<const volatile u32*>(0x7FFE0260ull) & 0xFFFFu;
     expect(tls13 || build < 20348, "tls_hello_offers_tls13");

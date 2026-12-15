@@ -17,30 +17,26 @@ void reaction_viewer_storage_release(ReactionViewerStorage* storage, ReactionVie
 bool reaction_viewer_storage_materialize(ReactionViewerStorage* storage, ReactionViewer* viewer,
                                          ReactionViewerController* controller) noexcept {
     // Ready storage stays bound to the one viewer and controller; a failed materialize releases what it took.
-    if (storage->ready)
-        return true;
+    if (storage->ready) return true;
     if (!stable_storage_initialize(&storage->users, kReactionViewerUserCapacity,
-                                   kReactionViewerUserCapacity, sizeof(ReactionViewerUser),
-                                   alignof(ReactionViewerUser)) ||
+                                   kReactionViewerUserCapacity, sizeof(ReactionViewerUser)) ||
         !stable_storage_initialize(&storage->text, kReactionViewerTextCapacity, kReactionViewerTextCapacity,
-                                   sizeof(char), alignof(char)) ||
+                                   sizeof(char)) ||
         !stable_storage_initialize(&storage->page_users, kReactionUsersMaximumPage,
-                                   kReactionUsersMaximumPage, sizeof(ReactionUser),
-                                   alignof(ReactionUser)) ||
+                                   kReactionUsersMaximumPage, sizeof(ReactionUser)) ||
         !reaction_viewer_initialize(
             viewer,
             Slice<ReactionViewerUser>{stable_storage_data<ReactionViewerUser>(storage->users),
                                       kReactionViewerUserCapacity},
-            Slice<char>{stable_storage_data<char>(storage->text), kReactionViewerTextCapacity}) ||
-        !reaction_viewer_controller_initialize(
-            controller, viewer,
-            Slice<ReactionUser>{stable_storage_data<ReactionUser>(storage->page_users),
-                                kReactionUsersMaximumPage})) {
+            Slice<char>{stable_storage_data<char>(storage->text), kReactionViewerTextCapacity})) {
         reaction_viewer_storage_release(storage, viewer, controller);
         return false;
     }
+    reaction_viewer_controller_initialize(
+        controller, viewer,
+        Slice<ReactionUser>{stable_storage_data<ReactionUser>(storage->page_users), kReactionUsersMaximumPage});
     storage->ready = true;
     return true;
 }
 
-} // namespace maicord
+}
