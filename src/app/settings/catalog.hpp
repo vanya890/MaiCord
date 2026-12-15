@@ -136,6 +136,7 @@ enum class SettingBinding : u16 {
     // in the Windows registry (os backend); tray and spellcheck are local.
     open_on_startup,
     start_minimized,
+    open_friends_on_startup,
     minimize_to_tray,
     protocol_handler,
     spellcheck,

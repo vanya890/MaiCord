@@ -14,11 +14,11 @@ constexpr u32 kChecksumOffset = 88;
 constexpr u8 kKnownFlags = 127;
 constexpr u32 kBuiltInFlags = 63;
 // Byte 79: the title bar's channel tabs, and on a touch screen double tap to react off, Data Saving Mode, Video
-// Uploads (bits 3 and 4) and the External Browser (bit 5).
+// Uploads (bits 3 and 4), the External Browser (bit 5), and Friends-on-startup (bit 6).
 #if defined(MAICORD_TOUCH_SHELL)
-constexpr u32 kKnown79 = 63;
+constexpr u32 kKnown79 = 127;
 #else
-constexpr u32 kKnown79 = 1;
+constexpr u32 kKnown79 = 65;
 #endif
 
 ClientPreferencesResult failure(ClientPreferencesError error, u32 native_error = 0) noexcept {
@@ -87,7 +87,7 @@ static_assert(!kDefaults.chat_font_size && !kDefaults.desaturation && kDefaults.
               !kDefaults.streamer_auto &&
               kDefaults.streamer_hide_personal && kDefaults.streamer_hide_invites && kDefaults.streamer_disable_sounds &&
               kDefaults.streamer_disable_notifications && !kDefaults.streamer_hide_window && !kDefaults.speak_messages &&
-              !kDefaults.tabs_enabled && !kDefaults.test_mode_application);
+              !kDefaults.tabs_enabled && kDefaults.open_friends_on_startup && !kDefaults.test_mode_application);
 }
 
 bool client_preferences_valid(const ClientPreferences& preferences) noexcept {
@@ -141,9 +141,9 @@ ClientPreferencesResult client_preferences_encode(const ClientPreferences& prefe
 #if defined(MAICORD_TOUCH_SHELL)
     out[79] = static_cast<u8>(preferences.tabs_enabled | !preferences.double_tap_react << 1 |
                               preferences.data_saving << 2 | preferences.video_uploads << 3 |
-                              preferences.external_browser << 5);
+                              preferences.external_browser << 5 | preferences.open_friends_on_startup << 6);
 #else
-    out[79] = preferences.tabs_enabled;
+    out[79] = static_cast<u8>(preferences.tabs_enabled | preferences.open_friends_on_startup << 6);
 #endif
     byte_store_le64(out + 80, preferences.test_mode_application);
     byte_store_le64(record.data + kChecksumOffset, hash64_bytes(kHash64Seed, record.data, kChecksumOffset));
@@ -156,7 +156,8 @@ ClientPreferencesResult client_preferences_decode(ConstSlice<u8> record,
         return failure(ClientPreferencesError::size);
     if (!bytes_equal(record.data, kMagic, sizeof(kMagic))) return failure(ClientPreferencesError::format);
     // Only the current version loads; callers treat any other like a missing file.
-    if (byte_load_le32(record.data + 8) != kClientPreferencesVersion)
+    const u32 version = byte_load_le32(record.data + 8);
+    if (version != kClientPreferencesVersion && version != 10)
         return failure(ClientPreferencesError::version);
     if (record.count != kClientPreferencesRecordBytes) return failure(ClientPreferencesError::size);
     if (byte_load_le32(record.data + 12) != kClientPreferencesRecordBytes)
@@ -167,7 +168,7 @@ ClientPreferencesResult client_preferences_decode(ConstSlice<u8> record,
         data[18] > 200 || (data[66] & ~127u) || (data[65] & ~kBuiltInFlags) ||
         data[67] >= kClientPreferencesGroupSpacingCount || (data[60] & ~3u) ||
         (data[61] && (data[61] < 2 || data[61] > 100)) || (data[62] && (data[62] < 5 || data[62] > 100)) ||
-        (data[76] & ~63u) || (data[77] & ~127u) || data[78] > client_speak_messages_all || (data[79] & ~kKnown79))
+        (data[76] & ~63u) || (data[77] & ~127u) || data[78] > client_speak_messages_all || (data[79] & ~(version == 10 ? (kKnown79 & ~0x40u) : kKnown79)))
         return failure(ClientPreferencesError::format);
 #if defined(MAICORD_TOUCH_SHELL)
     if ((data[79] >> 3 & 3) > client_video_uploads_data_saver)
@@ -203,8 +204,9 @@ ClientPreferencesResult client_preferences_decode(ConstSlice<u8> record,
     decoded.video_uploads = static_cast<u8>(data[79] >> 3 & 3);
     decoded.external_browser = (data[79] & 32) != 0;
 #else
-    decoded.tabs_enabled = data[79] != 0;
+    decoded.tabs_enabled = (data[79] & 1) != 0;
 #endif
+    decoded.open_friends_on_startup = version == 10 || (data[79] & 0x40) != 0;
     decoded.test_mode_application = byte_load_le64(data + 80);
     if (!decoded.image_zoom_factor) decoded.image_zoom_factor = kClientPreferencesDefaultZoomFactor;
     if (!decoded.image_zoom_size) decoded.image_zoom_size = kClientPreferencesDefaultZoomSize;

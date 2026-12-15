@@ -44,6 +44,8 @@ void test_client_preferences(void (*check)(bool, const char*) noexcept) noexcept
             value.theme = static_cast<ClientTheme>(theme);
             value.output_volume = static_cast<u8>(volume);
             value.selected_message_sounds_enabled = (volume & 1) != 0;
+            value.tabs_enabled = (volume & 2) != 0;
+            value.open_friends_on_startup = (volume & 4) != 0;
             value.speak_messages = static_cast<u8>(volume % 3);
             value.test_mode_application = volume * 0x0123456789ull;
             value.gradient = {{0xff0000, 0x00ff00, 0x0000ff, 0x102030, 0xffffff},
@@ -60,7 +62,7 @@ void test_client_preferences(void (*check)(bool, const char*) noexcept) noexcept
                                             static_cast<u8>((volume + i * 13) % 101)};
             round_trip = round_trip && round(value);
         }
-    check(round_trip,
+    check(round_trip && defaults.open_friends_on_startup,
           "preferences: all eight themes, exact volumes, five gradient stops and effects round trip");
     auto solid = defaults;
     solid.theme = ClientTheme::custom_gradient;
@@ -129,7 +131,7 @@ void test_client_preferences(void (*check)(bool, const char*) noexcept) noexcept
         checksum();
         return reject(ClientPreferencesError::format);
     };
-    check(reset() && record[8] == 10 && record[12] == kBytes && record[17] == 30 && record[18] == 100 &&
+    check(reset() && record[8] == 11 && record[12] == kBytes && record[17] == 30 && record[18] == 100 && record[79] == 0x40 &&
               byte_load_le32(record + 20) == 0x6935b8 && byte_load_le16(record + 40) == 120 &&
               record[42] == 3 && record[43] == 40,
           "preferences: portable fields use a trailing checksum without struct serialization");
@@ -138,18 +140,39 @@ void test_client_preferences(void (*check)(bool, const char*) noexcept) noexcept
     check(round(developer) && record[17] == (30 | 64), "preferences: v8 developer mode roundtrips as flag 64");
     decoded = sentinel;
     bool old_versions = true;
-    for (u32 version = 1; version < kClientPreferencesVersion; ++version)
+    for (u32 version = 1; version < kClientPreferencesVersion; ++version) if (version != 10)
         old_versions = old_versions && stale(version) && reject(ClientPreferencesError::version);
     // Older layouts were shorter; the header alone identifies them as stale.
     old_versions = old_versions && stale(4) && reject(ClientPreferencesError::version, 32) &&
                    stale(5) && reject(ClientPreferencesError::version, 64);
-    check(old_versions, "preferences: every older version is rejected without migration");
+    check(old_versions, "preferences: every older version except the supported v10 migration is rejected");
+    auto version10_value = defaults;
+    version10_value.theme = ClientTheme::ocean;
+    version10_value.output_volume = 77;
+    version10_value.message_group_spacing = 4;
+    version10_value.taskbar_flash = false;
+    version10_value.tabs_enabled = true;
+    version10_value.open_friends_on_startup = false;
+    bool version10 = client_preferences_encode(version10_value, {record, kBytes}).ok();
+    byte_store_le32(record + 8, 10);
+    record[79] &= static_cast<u8>(~0x40u);
+    checksum();
+    auto version10_expected = version10_value;
+    version10_expected.open_friends_on_startup = true;
+    version10 = version10 && client_preferences_decode({record, kBytes}, &decoded).ok() &&
+                client_preferences_equal(decoded, version10_expected);
+    check(version10, "preferences: version 10 preserves saved fields and migrates Friends-on-startup to enabled");
+    reset();
+    record[79] = 0x80;
+    checksum();
+    check(reject(ClientPreferencesError::format), "preferences: unknown startup flag bits are rejected");
+    decoded = sentinel;
     const auto tampered = [&](u32 offset, u8 mask, ClientPreferencesError error) noexcept {
         reset();
         record[offset] ^= mask;
         return reject(error);
     };
-    check(tampered(0, 1, ClientPreferencesError::format) && tampered(8, 1, ClientPreferencesError::version) &&
+    check(tampered(0, 1, ClientPreferencesError::format) && tampered(8, 4, ClientPreferencesError::version) &&
               tampered(12, kBytes ^ 32, ClientPreferencesError::format) &&
               tampered(kSum, 1, ClientPreferencesError::checksum) && tampered(17, 1, ClientPreferencesError::checksum),
           "preferences: a damaged magic, future version, wrong header length, checksum or value is refused intact");
@@ -254,6 +277,7 @@ void test_client_preferences(void (*check)(bool, const char*) noexcept) noexcept
     // Accessibility and Streamer Mode fields round trip at bytes 72..77; out-of-range values and unknown flag bits
     // cannot publish.
     auto access = defaults;
+    access.open_friends_on_startup = false;
     access.chat_font_size = 20;
     access.desaturation = 65;
     access.zoom = 125;

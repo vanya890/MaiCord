@@ -119,11 +119,13 @@ struct ClientPreferences {
     // Discord mobile's Web Browser: a web link opens in the External Browser instead of the In-App Browser (a Custom
     // Tab over MaiCord; src/platform/desktop/android/link_open.hpp).
     bool external_browser = false;
+    bool open_friends_on_startup = true;
     // Zero. With them every byte is a member.
-    u8 reserved[3] = {};
+    u8 reserved[2] = {};
 #else
+    bool open_friends_on_startup = true;
     // Zero. With them every byte is a member.
-    u8 reserved[6] = {};
+    u8 reserved[5] = {};
 #endif
     // Developer > Application Test Mode: the application in test mode (0 for none), kept across restarts.
     u64 test_mode_application = 0;
@@ -169,7 +171,7 @@ constexpr bool client_preferences_reduced_motion(const ClientPreferences& prefer
 inline constexpr u8 kClientPreferencesGroupSpacingCount = 6;
 inline constexpr u16 kClientPreferencesPaneWidthMinimum = 120;
 inline constexpr u16 kClientPreferencesPaneWidthMaximum = 1024;
-inline constexpr u32 kClientPreferencesVersion = 10;
+inline constexpr u32 kClientPreferencesVersion = 11;
 inline constexpr u32 kClientPreferencesRecordBytes = 96;
 
 enum class ClientPreferencesError : u8 {
@@ -207,6 +209,7 @@ constexpr ClientPreferences client_preferences_defaults() noexcept {
     preferences.reduced_motion_sync = preferences.display_name_styles = true;
     preferences.streamer_hide_personal = preferences.streamer_hide_invites = true;
     preferences.streamer_disable_sounds = preferences.streamer_disable_notifications = true;
+    preferences.open_friends_on_startup = true;
 #if defined(MAICORD_TOUCH_SHELL)
     preferences.double_tap_react = true;
 #endif

@@ -525,6 +525,7 @@ constexpr LocalToggle toggles[]{
     {SettingBinding::unread_badge, &ClientPreferences::unread_badge},
     {SettingBinding::taskbar_flash, &ClientPreferences::taskbar_flash},
     {SettingBinding::start_minimized, &ClientPreferences::start_minimized},
+    {SettingBinding::open_friends_on_startup, &ClientPreferences::open_friends_on_startup},
     {SettingBinding::minimize_to_tray, &ClientPreferences::minimize_to_tray},
     {SettingBinding::spellcheck, &ClientPreferences::spellcheck},
     {SettingBinding::role_colors_everywhere, &ClientPreferences::role_colors_everywhere},
@@ -589,6 +590,7 @@ SettingBackend settings_binding_backend(SettingBinding binding) noexcept {
     case SettingBinding::unread_badge:
     case SettingBinding::taskbar_flash:
     case SettingBinding::start_minimized:
+    case SettingBinding::open_friends_on_startup:
     case SettingBinding::minimize_to_tray:
     case SettingBinding::spellcheck:
     case SettingBinding::role_colors_everywhere:

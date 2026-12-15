@@ -195,6 +195,7 @@ void startup_shell_capture(const StartupShellStores& stores, const MessageStore*
 // account, then selects the saved channel (or the saved server, pending).
 // shell is a decoded one (its self_user_id is set). True when the selection
 // was placed.
-bool startup_shell_apply(const StartupShell& shell, const StartupShellStores& stores) noexcept;
+bool startup_shell_apply(const StartupShell& shell, const StartupShellStores& stores,
+                         bool open_friends_on_startup = false) noexcept;
 
 }
